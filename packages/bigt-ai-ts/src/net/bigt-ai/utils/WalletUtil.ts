@@ -74,9 +74,9 @@ export class WalletUtil {
             if (buys.length > 0) {
                 buys.sort((order1, order2) => {
                     // Compare prices in descending order (highest first)
-                    const price1 = order1.price ?? 0;
-                    const price2 = order2.price ?? 0;
-                    return price2 - price1;
+                    const price1 = order1.price ?? 0n;
+                    const price2 = order2.price ?? 0n;
+                    return price1 === price2 ? 0 : (price2 > price1 ? 1 : -1);
                 });
             }
 
@@ -84,9 +84,9 @@ export class WalletUtil {
             if (sells.length > 0) {
                 sells.sort((order1, order2) => {
                     // Compare prices in ascending order (lowest first)
-                    const price1 = order1.price ?? 0;
-                    const price2 = order2.price ?? 0;
-                    return price1 - price2;
+                    const price1 = order1.price ?? 0n;
+                    const price2 = order2.price ?? 0n;
+                    return price1 === price2 ? 0 : (price1 > price2 ? 1 : -1);
                 });
             }
 

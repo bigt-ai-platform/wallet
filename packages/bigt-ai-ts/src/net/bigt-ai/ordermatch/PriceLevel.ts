@@ -1,13 +1,15 @@
 import { Side } from '../core/Side';
 import { Order } from './Order';
 import { OrderBookListener } from './OrderBookListener';
+import { FillPolicy } from './FillPolicy';
 
 export class PriceLevel {
     private side: Side;
-    private price: number;
+    /** Price in scaled base units: a rate, bigint like the amounts, ordered by value. */
+    private price: bigint;
     private orders: Order[];
 
-    constructor(side: Side, price: number) {
+    constructor(side: Side, price: bigint) {
         this.side = side;
         this.price = price;
         this.orders = [];
@@ -17,7 +19,7 @@ export class PriceLevel {
         return this.side;
     }
 
-    public getPrice(): number {
+    public getPrice(): bigint {
         return this.price;
     }
 
@@ -25,33 +27,52 @@ export class PriceLevel {
         return this.orders.length === 0;
     }
 
-    public add(orderId: string, size: number): Order {
+    public add(orderId: string, size: bigint): Order {
         const order = new Order(this, orderId, size);
         this.orders.push(order);
         return order;
     }
 
-    public match(orderId: string, side: Side, quantity: number, listener: OrderBookListener): number {
-        while (quantity > 0 && this.orders.length > 0) {
-            const order = this.orders[0];
+    /**
+     * Match the incoming quantity against this price level.
+     *
+     * When a `FillPolicy` rejects a candidate fill, the resting order is left
+     * untouched and the walk moves to the next order at this level: a fill
+     * that rounds the base leg to zero must not consume the resting quantity.
+     */
+    public match(orderId: string, side: Side, quantity: bigint, listener: OrderBookListener, fillPolicy?: FillPolicy | null): bigint {
+        let index = 0;
+        while (quantity > 0n && index < this.orders.length) {
+            const order = this.orders[index];
+
             const orderQuantity = order.getRemainingQuantity();
+            const fill = orderQuantity < quantity ? orderQuantity : quantity;
+            if (fillPolicy !== null && fillPolicy !== undefined && !fillPolicy.payable(this.price, fill)) {
+                index++;
+                continue;
+            }
 
             if (orderQuantity > quantity) {
                 order.reduce(quantity);
+
                 listener.match(order.getId(), orderId, side, this.price, quantity, order.getRemainingQuantity());
-                quantity = 0;
+
+                quantity = 0n;
             } else {
-                this.orders.shift(); // Remove the first element
-                listener.match(order.getId(), orderId, side, this.price, orderQuantity, 0);
-                quantity -= orderQuantity;
+                this.orders.splice(index, 1);
+
+                listener.match(order.getId(), orderId, side, this.price, orderQuantity, 0n);
+
+                quantity = quantity - orderQuantity;
             }
         }
+
         return quantity;
     }
 
     public delete(order: Order): void {
         const index = this.orders.indexOf(order);
-        if (index > -1) {
+        if (index >= 0) {
             this.orders.splice(index, 1);
         }
     }

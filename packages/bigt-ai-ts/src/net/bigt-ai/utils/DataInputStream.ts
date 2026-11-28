@@ -9,6 +9,11 @@ export class DataInputStream {
         this.position = 0;
     }
 
+    /** Bytes left in the stream, mirroring Java `DataInputStream.available()`. */
+    public available(): number {
+        return Math.max(0, this.buffer.length - this.position);
+    }
+
     public read(buffer: Uint8Array, offset: number, length: number): number {
         const bytesToRead = Math.min(length, this.buffer.length - this.position);
         buffer.set(this.buffer.subarray(this.position, this.position + bytesToRead), offset);

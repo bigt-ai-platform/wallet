@@ -3,9 +3,9 @@ import { PriceLevel } from './PriceLevel';
 export class Order {
     private level: PriceLevel;
     private id: string;
-    private remainingQuantity: number;
+    private remainingQuantity: bigint;
 
-    constructor(level: PriceLevel, id: string, size: number) {
+    constructor(level: PriceLevel, id: string, size: bigint) {
         this.level = level;
         this.id = id;
         this.remainingQuantity = size;
@@ -19,15 +19,15 @@ export class Order {
         return this.id;
     }
 
-    public getRemainingQuantity(): number {
+    public getRemainingQuantity(): bigint {
         return this.remainingQuantity;
     }
 
-    public reduce(quantity: number): void {
-        this.remainingQuantity -= quantity;
+    public reduce(quantity: bigint): void {
+        this.remainingQuantity = this.remainingQuantity - quantity;
     }
 
-    public resize(size: number): void {
+    public resize(size: bigint): void {
         this.remainingQuantity = size;
     }
 }

@@ -2,6 +2,9 @@ import { Side } from '../core/Side';
 
 /**
  * The interface for outbound events from an order book.
+ *
+ * Quantities are money and the price is a scaled rate: both are `bigint`, so
+ * neither an amount nor a price is narrowed to 64 bits.
  */
 export interface OrderBookListener {
 
@@ -17,7 +20,7 @@ export interface OrderBookListener {
      * @param remainingQuantity the remaining quantity of the resting order
      */
     match(restingOrderId: string, incomingOrderId: string, incomingSide: Side,
-            price: number, executedQuantity: number, remainingQuantity: number): void;
+            price: bigint, executedQuantity: bigint, remainingQuantity: bigint): void;
 
     /**
      * Add an order to the order book.
@@ -27,7 +30,7 @@ export interface OrderBookListener {
      * @param price the limit price
      * @param size the size
      */
-    add(orderId: string, side: Side, price: number, size: number): void;
+    add(orderId: string, side: Side, price: bigint, size: bigint): void;
 
     /**
      * Cancel a quantity of an order.
@@ -36,6 +39,6 @@ export interface OrderBookListener {
      * @param canceledQuantity the canceled quantity
      * @param remainingQuantity the remaining quantity
      */
-    cancel(orderId: string, canceledQuantity: number, remainingQuantity: number): void;
+    cancel(orderId: string, canceledQuantity: bigint, remainingQuantity: bigint): void;
 
 }

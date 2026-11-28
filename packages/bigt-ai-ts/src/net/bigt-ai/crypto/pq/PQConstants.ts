@@ -23,6 +23,14 @@ export const PQConstants = {
   NETWORK_TESTNET: 1,
 
   BUNDLE_VERSION: 1,
+
+  /**
+   * Upper bounds for a serialized KeyBundle / SignatureBundle (two entries at
+   * most). Used to reject a declared length before allocating.
+   */
+  MAX_KEY_BUNDLE_BYTES: 8 * 1024,
+  MAX_SIGNATURE_BUNDLE_BYTES: 64 * 1024,
+
   TX_PQ_VERSION: 2,
 
   NEVER_ACTIVATE: -1,

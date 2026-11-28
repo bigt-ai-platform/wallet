@@ -6,7 +6,7 @@ import { SignedDataClass } from '../apps/data/SignedData';
 export interface MarketOrderItem {
   tokenName: string;
   type: string; // 'buy' or 'sell'
-  price: number | null;
+  price: bigint | null;
   orderRecord: OrderRecord;
   token: Token;
 }
@@ -15,14 +15,14 @@ export interface MarketOrderItem {
 export class MarketOrderItemImpl implements MarketOrderItem {
   tokenName: string;
   type: string;
-  price: number | null;
+  price: bigint | null;
   orderRecord: OrderRecord;
   token: Token;
 
   constructor(
     tokenName: string,
     type: string,
-    price: number | null,
+    price: bigint | null,
     orderRecord: OrderRecord,
     token: Token
   ) {

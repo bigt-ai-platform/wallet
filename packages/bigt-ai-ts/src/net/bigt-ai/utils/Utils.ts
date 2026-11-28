@@ -314,10 +314,20 @@ export class Utils {
     }
   }
 
-  public static readNBytes(dis: DataInputStream): Uint8Array | null {
+  public static readNBytes(dis: DataInputStream, maxLength?: number): Uint8Array | null {
     const hasValue = dis.readBoolean();
     if (hasValue) {
       const length = dis.readInt();
+      // Bounded variant (Java Utils.readNBytes(dis, maxLength)): reject a
+      // declared length that is negative, above the protocol cap, or larger
+      // than the bytes actually remaining, before allocating.
+      if (maxLength !== undefined) {
+        const remaining = dis.available();
+        if (length < 0 || length > maxLength || length > remaining) {
+          throw new Error("declared length " + length + " exceeds limit " + maxLength
+            + " or remaining " + remaining);
+        }
+      }
       const message = dis.readBytes(length);
       return message;
     } else {

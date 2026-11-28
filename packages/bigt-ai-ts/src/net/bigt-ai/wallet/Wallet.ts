@@ -949,7 +949,9 @@ export class Wallet extends WalletBase {
     if (remainder > 0n && !allowRemainder) {
       throw new Error("Invalid price and quantity value with remainder " + remainder);
     }
-    if (re < 1n || re > BigInt(Number.MAX_SAFE_INTEGER)) {
+    // Java Wallet.totalAmount does not narrow the result to a long: order money
+    // is bounded by OrderLimits (1 .. 2^256-1) at validation.
+    if (re < 1n) {
       throw new Error("Invalid target total value: " + re);
     }
     return re;
@@ -1018,7 +1020,7 @@ export class Wallet extends WalletBase {
     }
 
     const info = new OrderOpenInfo(
-      Number(targetValue),
+      targetValue,
       targetToken.getTokenid(),
       beneficiary.getPrefixedPublicKeyBytes(),
       validToTime,
@@ -1026,8 +1028,8 @@ export class Wallet extends WalletBase {
       Side.BUY,
       beneficiary.toAddress().toHex(),
       orderBaseToken,
-      Number(buyPrice),
-      Number(this.totalAmount(buyPrice, targetValue, targetToken.getDecimals() + priceshift, allowRemainder)),
+      buyPrice,
+      this.totalAmount(buyPrice, targetValue, targetToken.getDecimals() + priceshift, allowRemainder),
       orderBaseToken
     );
     tx.setData(info.toByteArray());
@@ -1105,7 +1107,7 @@ export class Wallet extends WalletBase {
 
     const targetvalue = this.totalAmount(sellPrice, offerValue, t.getDecimals() + priceshift, allowRemainder);
     const info = new OrderOpenInfo(
-      Number(targetvalue),
+      targetvalue,
       orderBaseToken,
       beneficiary.getPrefixedPublicKeyBytes(),
       validToTime,
@@ -1113,8 +1115,8 @@ export class Wallet extends WalletBase {
       Side.SELL,
       beneficiary.toAddress().toHex(),
       orderBaseToken,
-      Number(sellPrice),
-      Number(offerValue),
+      sellPrice,
+      offerValue,
       t.getTokenid()
     );
     tx.setData(info.toByteArray());
@@ -1144,8 +1146,13 @@ export class Wallet extends WalletBase {
     if (legitimatingKey == null) {
       throw new NoDataException("no keys");
     }
+    // The committed authorization is part of the data/hash under the hardened
+    // ORDER rule. The legacy dataSignature over the tx hash is still written so
+    // pre-activation validators accept the same block.
+    const authorization = await legitimatingKey.signWithAesKey(
+      OrderCancelInfo.authorizationHash(orderblockhash), null);
     const tx = new Transaction(this.params);
-    const info = new OrderCancelInfo(orderblockhash);
+    const info = new OrderCancelInfo(orderblockhash, legitimatingKey.getPubKey(), authorization.serialize());
     tx.setData(info.toByteArray());
     tx.setDataClassName("OrderCancelInfo");
     const sighash1 = tx.getHash();
@@ -1174,13 +1181,17 @@ export class Wallet extends WalletBase {
     if (legitimatingKey == null) {
       throw new NoDataException("no keys");
     }
+    // The owner authorization is part of the transaction data so the block
+    // hash commits to the exact bytes the consensus handler verifies;
+    // dataSignature alone is excluded from the tx hash.
+    const authorizationHash = ContractEventCancelInfo.authorizationHash(eventblockhash);
+    const authorization = await legitimatingKey.signWithAesKey(authorizationHash, null);
     const tx = new Transaction(this.params);
-    const info = new ContractEventCancelInfo(eventblockhash);
+    const info = new ContractEventCancelInfo(
+      eventblockhash, legitimatingKey.getPubKey(), authorization.serialize());
     tx.setData(info.toByteArray());
     tx.setDataClassName("ContractEventCancelInfo");
-    const sighash1 = tx.getHash();
-    const party1Signature = await legitimatingKey.signWithAesKey(sighash1, null);
-    tx.setDataSignature(party1Signature.serialize());
+    tx.setDataSignature(authorization.serialize());
     await this.submitTransaction(tx);
     if (this.getFee()) {
       await this.submitTransaction(await this.feeTransaction(aesKey));
@@ -1641,7 +1652,7 @@ export class Wallet extends WalletBase {
       const base = tokennames ? tokennames.get(matchResult.getBasetokenid()) : undefined;
       const priceshift = base ? this.getOrderPriceShift(matchResult.getBasetokenid()) : 0;
       const price = MonetaryFormat.FIAT.formatValue(
-        BigInt(matchResult.getPrice()),
+        matchResult.getPrice(),
         (base ? base.getDecimals() : 0) + priceshift
       );
       return parseFloat(price);

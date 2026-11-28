@@ -70,6 +70,57 @@ export abstract class NetworkParameters {
   abstract getGenesisPub(): string;
   abstract getPacketMagic(): number;
 
+  /**
+   * "Never" for a chainlength activation: far above any real height, so the
+   * rule stays inert until a chain pins its agreed rollout height (Java uses
+   * `Long.MAX_VALUE`).
+   */
+  static readonly NEVER_ACTIVATE_CHAINLENGTH = Number.MAX_SAFE_INTEGER;
+
+  /**
+   * First chainlength at which this chain's hardening rules bind. Default
+   * "never": a chain that has not opted in keeps computing the original
+   * result at every height.
+   */
+  protected hardeningChainlength: number = NetworkParameters.NEVER_ACTIVATE_CHAINLENGTH;
+
+  public getHardeningChainlength(): number {
+    return this.hardeningChainlength;
+  }
+
+  public setHardeningChainlength(chainlength: number): void {
+    this.hardeningChainlength = chainlength;
+  }
+
+  /** True when the hardening rules bind at `chainlength`. */
+  public isHardeningActive(chainlength: number): boolean {
+    return chainlength >= this.hardeningChainlength;
+  }
+
+  /**
+   * First chainlength at which the fixed-width (32-byte) order money format
+   * (version-3 `OrderOpenInfo`) is valid. Below it only v1/v2 payloads are
+   * accepted. Default 0: the wallet always builds v3.
+   */
+  protected moneyFormatChainlength: number = 0;
+
+  public getMoneyFormatChainlength(): number {
+    return this.moneyFormatChainlength;
+  }
+
+  public setMoneyFormatChainlength(chainlength: number): void {
+    this.moneyFormatChainlength = chainlength;
+  }
+
+  public isMoneyFormatActive(chainlength: number): boolean {
+    return chainlength >= this.moneyFormatChainlength;
+  }
+
+  /** Whether this chain settles an ORDER book (Java `orderSettlementChain()`). */
+  public orderSettlementChain(): boolean {
+    return false;
+  }
+
   protected readonly pqSuiteActivation: Map<number, number> = new Map<number, number>();
 
   public getPqSuites(): number[] {

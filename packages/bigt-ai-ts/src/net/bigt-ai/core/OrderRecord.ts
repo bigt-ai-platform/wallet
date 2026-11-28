@@ -1,18 +1,35 @@
 import { Sha256Hash } from "./Sha256Hash";
 import { SpentBlock } from "./SpentBlock";
 import { Side } from "./Side";
+import { bigIntToJsonString, jsonToBigInt } from "./BigIntegerJson";
 import {
   JsonProperty,
   JsonClassType,
+  JsonSerialize,
+  JsonDeserialize,
 } from "jackson-js";
 
+function toAmount(value: bigint | number | string | null | undefined): bigint {
+  if (value === null || value === undefined) {
+    return 0n;
+  }
+  return typeof value === 'bigint' ? value : BigInt(value.toString().trim());
+}
 
 export class OrderRecord extends SpentBlock {
   @JsonProperty()
   private issuingMatcherBlockHash: Sha256Hash | null = null;
-  @JsonProperty() offerValue: number = 0;
+  /** Money: serialized as a decimal string for JS clients, like the Java API. */
+  @JsonProperty()
+  @JsonSerialize({ using: bigIntToJsonString })
+  @JsonDeserialize({ using: jsonToBigInt })
+  offerValue: bigint = 0n;
   @JsonProperty() offerTokenid: string | null = null;
-  @JsonProperty() targetValue: number = 0;
+  /** Money: serialized as a decimal string for JS clients, like the Java API. */
+  @JsonProperty()
+  @JsonSerialize({ using: bigIntToJsonString })
+  @JsonDeserialize({ using: jsonToBigInt })
+  targetValue: bigint = 0n;
   @JsonProperty() targetTokenid: string | null = null;
   @JsonProperty() beneficiaryPubKey: Uint8Array | null = null;
   @JsonProperty() beneficiaryAddress: string | null = null;
@@ -22,19 +39,23 @@ export class OrderRecord extends SpentBlock {
   private side: Side | null = null;
   @JsonProperty() orderBaseToken: string | null = null;
   @JsonProperty() tokenDecimals: number = 0;
-  @JsonProperty() price: number | null = null;
+  /** Scaled rate, BigInteger like the amounts; serialized as a decimal string. */
+  @JsonProperty()
+  @JsonSerialize({ using: bigIntToJsonString })
+  @JsonDeserialize({ using: jsonToBigInt })
+  price: bigint | null = null;
   @JsonProperty() cancelPending: boolean = false;
   @JsonProperty() blockHashHex: string | null = null;
 
   constructor(
     initialBlockHash?: Sha256Hash,
     issuingMatcherBlockHash?: Sha256Hash,
-    offerValue?: number,
+    offerValue?: bigint | number | string,
     offerTokenid?: string,
     confirmed?: boolean,
     spent?: boolean,
     spenderBlockHash?: Sha256Hash,
-    targetValue?: number,
+    targetValue?: bigint | number | string,
     targetTokenid?: string,
     beneficiaryPubKey?: Uint8Array,
     validToTime?: number,
@@ -42,19 +63,19 @@ export class OrderRecord extends SpentBlock {
     side?: string,
     beneficiaryAddress?: string,
     orderBaseToken?: string,
-    price?: number,
+    price?: bigint | number | string | null,
     tokenDecimals?: number
   ) {
     super();
     if (initialBlockHash) this.setBlockHash(initialBlockHash);
     if (issuingMatcherBlockHash)
       this.issuingMatcherBlockHash = issuingMatcherBlockHash;
-    if (offerValue !== undefined) this.offerValue = offerValue;
+    if (offerValue !== undefined) this.offerValue = toAmount(offerValue);
     if (offerTokenid) this.offerTokenid = offerTokenid;
     if (confirmed !== undefined) this.setConfirmed(confirmed);
     if (spent !== undefined) this.setSpent(spent);
     if (spenderBlockHash) this.setSpenderBlockHash(spenderBlockHash);
-    if (targetValue !== undefined) this.targetValue = targetValue;
+    if (targetValue !== undefined) this.targetValue = toAmount(targetValue);
     if (targetTokenid) this.targetTokenid = targetTokenid;
     if (beneficiaryPubKey) this.beneficiaryPubKey = beneficiaryPubKey;
     if (validToTime !== undefined) this.validToTime = validToTime;
@@ -65,7 +86,7 @@ export class OrderRecord extends SpentBlock {
     }
     if (beneficiaryAddress) this.beneficiaryAddress = beneficiaryAddress;
     if (orderBaseToken) this.orderBaseToken = orderBaseToken;
-    if (price !== undefined) this.price = price;
+    if (price !== undefined && price !== null) this.price = toAmount(price);
     if (tokenDecimals !== undefined) this.tokenDecimals = tokenDecimals;
   }
 
@@ -86,16 +107,16 @@ export class OrderRecord extends SpentBlock {
       old.side ? old.side.toString() : undefined,
       old.beneficiaryAddress || undefined,
       old.getOrderBaseToken() || undefined,
-      old.getPrice() || undefined,
+      old.getPrice(),
       old.getTokenDecimals()
     );
   }
 
-  public getPrice(): number | null {
+  public getPrice(): bigint | null {
     return this.price;
   }
 
-  public setPrice(price: number | null): void {
+  public setPrice(price: bigint | null): void {
     this.price = price;
   }
 
@@ -117,11 +138,11 @@ export class OrderRecord extends SpentBlock {
     this.issuingMatcherBlockHash = issuingMatcherBlockHash;
   }
 
-  public getOfferValue(): number {
+  public getOfferValue(): bigint {
     return this.offerValue;
   }
 
-  public setOfferValue(offerValue: number): void {
+  public setOfferValue(offerValue: bigint): void {
     this.offerValue = offerValue;
   }
 
@@ -133,11 +154,11 @@ export class OrderRecord extends SpentBlock {
     this.offerTokenid = offerTokenid;
   }
 
-  public getTargetValue(): number {
+  public getTargetValue(): bigint {
     return this.targetValue;
   }
 
-  public setTargetValue(targetValue: number): void {
+  public setTargetValue(targetValue: bigint): void {
     this.targetValue = targetValue;
   }
 

@@ -152,8 +152,8 @@ describe('CoinTest', () => {
     test('testOrder', () => {
         const mf = MonetaryFormat.FIAT.withNoCode();
         const orderRecord = new OrderRecord();
-        orderRecord.setOfferValue(48);
-        orderRecord.setTargetValue(24);
+        orderRecord.setOfferValue(48n);
+        orderRecord.setTargetValue(24n);
         orderRecord.setOfferTokenid( NetworkParameters.BIGT_AI_TOKENID_STRING);
         // "SELL"
         const t = new Token();

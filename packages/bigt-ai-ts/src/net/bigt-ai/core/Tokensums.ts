@@ -48,7 +48,7 @@ export class Tokensums extends DataClass {
     public ordersum(): void {
         for (const orderRecord of this.orders) {
             if (orderRecord.getOfferTokenid() === this.tokenid) {
-                this.order = this.order + BigInt(orderRecord.getOfferValue().toString());
+                this.order = this.order + orderRecord.getOfferValue();
             }
         }
     }

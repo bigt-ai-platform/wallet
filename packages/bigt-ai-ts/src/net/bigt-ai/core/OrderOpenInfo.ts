@@ -5,11 +5,22 @@ import { DataInputStream } from '../utils/DataInputStream';
 import { UnsafeByteArrayOutputStream } from './UnsafeByteArrayOutputStream';
 import { JsonProperty } from "jackson-js";
 
+/**
+ * Version 3 of the order-open payload (Java `OrderOpenInfo`).
+ *
+ * `targetValue`, `price` and `offerValue` are money and are written as exactly
+ * 32 unsigned big-endian bytes so a value above `2^63` is not narrowed. v1/v2
+ * payloads are still decoded (signed `long` fields) and are the only payloads
+ * valid below `NetworkParameters.moneyFormatChainlength`.
+ */
 export class OrderOpenInfo extends DataClass {
     private static readonly FROMTIME = Math.floor(Date.now() / 1000) - 5;
 
+    /** 2^256 - 1: the largest unsigned 256-bit value (the wire field). */
+    private static readonly UINT256_MAX = (1n << 256n) - 1n;
+
     @JsonProperty()
-    private targetValue: number = 0;
+    private targetValue: bigint = 0n;
     @JsonProperty()
     private targetTokenid: string | null = null;
     @JsonProperty()
@@ -23,14 +34,14 @@ export class OrderOpenInfo extends DataClass {
     @JsonProperty()
     private orderBaseToken: string | null = null;
     @JsonProperty()
-    private price: number | null = null;
+    private price: bigint | null = null;
     @JsonProperty()
-    private offerValue: number = 0;
+    private offerValue: bigint = 0n;
     @JsonProperty()
     private offerTokenid: string | null = null;
-     
+
     constructor(
-        targetValue?: number,
+        targetValue?: bigint | number | string,
         targetTokenid?: string | null,
         beneficiaryPubKey?: Uint8Array,
         validToTimeMilli?: number,
@@ -38,13 +49,14 @@ export class OrderOpenInfo extends DataClass {
         side?: Side,
         beneficiaryAddress?: string,
         orderBaseToken?: string,
-        price?: number,
-        offerValue?: number,
+        price?: bigint | number | string,
+        offerValue?: bigint | number | string,
         offerTokenid?: string | null
     ) {
         super();
-        this.setVersion(2);
-        if (targetValue !== undefined) this.targetValue = targetValue;
+        // Java OrderOpenInfo now always builds version 3 (fixed-width money).
+        this.setVersion(3);
+        if (targetValue !== undefined) this.targetValue = OrderOpenInfo.toAmount(targetValue);
         if (targetTokenid) this.targetTokenid = targetTokenid;
         if (beneficiaryPubKey) this.beneficiaryPubKey = beneficiaryPubKey;
 
@@ -60,9 +72,76 @@ export class OrderOpenInfo extends DataClass {
         }
         if (beneficiaryAddress) this.beneficiaryAddress = beneficiaryAddress;
         if (orderBaseToken) this.orderBaseToken = orderBaseToken;
-        if (price !== undefined) this.price = price;
-        if (offerValue !== undefined) this.offerValue = offerValue;
+        if (price !== undefined && price !== null) this.price = OrderOpenInfo.toAmount(price);
+        if (offerValue !== undefined) this.offerValue = OrderOpenInfo.toAmount(offerValue);
         if (offerTokenid) this.offerTokenid = offerTokenid;
+    }
+
+    /** Accept the numeric forms a caller (or JSON) may hand us. */
+    private static toAmount(value: bigint | number | string): bigint {
+        return typeof value === 'bigint' ? value : BigInt(value.toString().trim());
+    }
+
+    /** A payload that predates the field writes zero, not a null reference. */
+    private static amount(value: bigint | null | undefined): bigint {
+        return value === null || value === undefined ? 0n : value;
+    }
+
+    /** Exactly 32 unsigned big-endian bytes: the fixed-width v3 money field. */
+    private static writeUint256(dos: UnsafeByteArrayOutputStream, value: bigint | null | undefined): void {
+        const v = OrderOpenInfo.amount(value);
+        if (v < 0n || v > OrderOpenInfo.UINT256_MAX) {
+            throw new Error("value does not fit an unsigned 256-bit field: " + v.toString());
+        }
+        const out = new Uint8Array(32);
+        let rest = v;
+        for (let i = 31; i >= 0 && rest > 0n; i--) {
+            out[i] = Number(rest & 0xFFn);
+            rest >>= 8n;
+        }
+        dos.write(out);
+    }
+
+    private static readUint256(dis: DataInputStream): bigint {
+        const raw = dis.readBytes(32);
+        if (raw.length !== 32) {
+            throw new Error("truncated unsigned 256-bit money field");
+        }
+        let value = 0n;
+        for (let i = 0; i < raw.length; i++) {
+            value = (value << 8n) | BigInt(raw[i]);
+        }
+        return value;
+    }
+
+    /** Signed 64-bit, mirroring Java `DataOutputStream.writeLong`. */
+    private static writeInt64(dos: UnsafeByteArrayOutputStream, value: bigint | null | undefined): void {
+        const v = OrderOpenInfo.amount(value);
+        if (v < -(1n << 63n) || v > (1n << 63n) - 1n) {
+            throw new Error("value does not fit a signed 64-bit field: " + v.toString());
+        }
+        const out = new Uint8Array(8);
+        let rest = v;
+        for (let i = 7; i >= 0; i--) {
+            out[i] = Number(rest & 0xFFn);
+            rest >>= 8n;
+        }
+        dos.write(out);
+    }
+
+    private static readInt64(dis: DataInputStream): bigint {
+        const raw = dis.readBytes(8);
+        if (raw.length !== 8) {
+            throw new Error("truncated signed 64-bit money field");
+        }
+        let value = 0n;
+        for (let i = 0; i < raw.length; i++) {
+            value = (value << 8n) | BigInt(raw[i]);
+        }
+        if ((raw[0] & 0x80) !== 0) {
+            value -= 1n << 64n;
+        }
+        return value;
     }
 
     public toByteArray(): Uint8Array {
@@ -70,7 +149,11 @@ export class OrderOpenInfo extends DataClass {
         try {
             dos.write(new Uint8Array(super.toByteArray()));
 
-            dos.writeLong(this.targetValue);
+            if (this.getVersion() >= 3) {
+                OrderOpenInfo.writeUint256(dos, this.targetValue);
+            } else {
+                OrderOpenInfo.writeInt64(dos, this.targetValue);
+            }
             dos.writeLong(this.validToTime || 0);
             dos.writeLong(this.validFromTime || 0);
             dos.writeInt(this.beneficiaryPubKey ? this.beneficiaryPubKey.length : 0);
@@ -97,8 +180,16 @@ export class OrderOpenInfo extends DataClass {
                 dos.writeInt(bytes.length);
                 dos.write(new Uint8Array(bytes));
             }
-            dos.writeLong(this.price || 0);
-            dos.writeLong(this.offerValue);
+            if (this.getVersion() >= 3) {
+                OrderOpenInfo.writeUint256(dos, this.price);
+            } else {
+                OrderOpenInfo.writeInt64(dos, this.price);
+            }
+            if (this.getVersion() >= 3) {
+                OrderOpenInfo.writeUint256(dos, this.offerValue);
+            } else {
+                OrderOpenInfo.writeInt64(dos, this.offerValue);
+            }
             dos.writeBoolean(this.offerTokenid !== null);
             if (this.offerTokenid !== null) {
                 const bytes = new TextEncoder().encode(this.offerTokenid);
@@ -106,15 +197,17 @@ export class OrderOpenInfo extends DataClass {
                 dos.write(new Uint8Array(bytes));
             }
             dos.close();
-            dos.close();
         } catch (e: any) {
            throw new Error(e);
         }
         return dos.toByteArray();
     }
+
     public parseDIS(dis: DataInputStream): this {
-        super.parseDIS(dis); 
-        this.targetValue = dis.readLong();
+        super.parseDIS(dis);
+        this.targetValue = this.getVersion() >= 3
+            ? OrderOpenInfo.readUint256(dis)
+            : OrderOpenInfo.readInt64(dis);
         this.validToTime = dis.readLong();
         this.validFromTime = dis.readLong();
         const size = dis.readInt();
@@ -123,8 +216,12 @@ export class OrderOpenInfo extends DataClass {
         this.beneficiaryAddress = dis.readNBytesString();
         if (this.getVersion() > 1) {
             this.orderBaseToken = dis.readNBytesString();
-            this.price = dis.readLong();
-            this.offerValue = dis.readLong();
+            this.price = this.getVersion() >= 3
+                ? OrderOpenInfo.readUint256(dis)
+                : OrderOpenInfo.readInt64(dis);
+            this.offerValue = this.getVersion() >= 3
+                ? OrderOpenInfo.readUint256(dis)
+                : OrderOpenInfo.readInt64(dis);
             this.offerTokenid = dis.readNBytesString();      
         } else {
             this.orderBaseToken = NetworkParameters.BIGT_AI_TOKENID_STRING;
@@ -187,11 +284,11 @@ export class OrderOpenInfo extends DataClass {
         this.orderBaseToken = orderBaseToken;
     }
 
-    public getPrice(): number | null {
+    public getPrice(): bigint | null {
         return this.price;
     }
 
-    public setPrice(price: number | null): void {
+    public setPrice(price: bigint | null): void {
         this.price = price;
     }
 
@@ -203,11 +300,11 @@ export class OrderOpenInfo extends DataClass {
         this.beneficiaryPubKey = beneficiaryPubKey;
     }
 
-    public getTargetValue(): number {
+    public getTargetValue(): bigint {
         return this.targetValue;
     }
 
-    public setTargetValue(targetValue: number): void {
+    public setTargetValue(targetValue: bigint): void {
         this.targetValue = targetValue;
     }
 
@@ -219,11 +316,11 @@ export class OrderOpenInfo extends DataClass {
         this.targetTokenid = targetTokenid;
     }
 
-    public getOfferValue(): number {
+    public getOfferValue(): bigint {
         return this.offerValue;
     }
 
-    public setOfferValue(offerValue: number): void {
+    public setOfferValue(offerValue: bigint): void {
         this.offerValue = offerValue;
     }
 

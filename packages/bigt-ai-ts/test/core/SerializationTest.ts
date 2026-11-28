@@ -8,6 +8,7 @@ import { Side } from '../../src/net/bigt-ai/core/Side';
 import { NetworkParameters } from '../../src/net/bigt-ai/params/NetworkParameters';
 import { ContractEventInfo } from '../../src/net/bigt-ai/core/ContractEventInfo';
 import { OrderCancelInfo } from '../../src/net/bigt-ai/core/OrderCancelInfo';
+import { ContractEventCancelInfo } from '../../src/net/bigt-ai/core/ContractEventCancelInfo';
 import { MyHomeAddress } from '../../src/net/bigt-ai/core/MyHomeAddress';
 import { RewardInfo } from '../../src/net/bigt-ai/core/RewardInfo';
 import { TokenInfo } from '../../src/net/bigt-ai/core/TokenInfo';
@@ -103,6 +104,130 @@ describe('SerializationTest', () => {
         expect(info1.getOfferValue()).toBe(info2.getOfferValue());
         expect(info1.getOfferTokenid()).toBe(info2.getOfferTokenid());
         console.log(Utils.HEX.encode(info1.toByteArray()));
+    });
+
+    test('testOrderOpenInfoV3Money', () => {
+        // Price and amount above 2^200, i.e. beyond any 64-bit field.
+        const amount = 1n << 200n;
+        const price = (1n << 255n) - 1n;
+        const info1 = new OrderOpenInfo(
+            amount,
+            'targettoken',
+            Buffer.from([2]),
+            1,
+            4,
+            Side.BUY,
+            'beneficiary',
+            NetworkParameters.BIGT_AI_TOKENID_STRING,
+            price,
+            amount + 12345n,
+            'offertoken',
+        );
+        expect(info1.getVersion()).toBe(3);
+
+        const bytes = info1.toByteArray();
+        const info2 = new OrderOpenInfo().parse(bytes);
+        expect(info2.getVersion()).toBe(3);
+        expect(info2.getTargetValue()).toBe(amount);
+        expect(info2.getPrice()).toBe(price);
+        expect(info2.getOfferValue()).toBe(amount + 12345n);
+        expect(Buffer.compare(bytes, info2.toByteArray())).toBe(0);
+
+        // Exactly 32 unsigned big-endian bytes, not a two's-complement field.
+        const priceBytes = Utils.HEX.decode(price.toString(16).padStart(64, '0'));
+        expect(Utils.HEX.encode(bytes)).toContain(Utils.HEX.encode(priceBytes));
+    });
+
+    test('testOrderOpenInfoV2StillParses', () => {
+        const info1 = new OrderOpenInfo(
+            3,
+            'targettoken',
+            Buffer.from([2]),
+            1,
+            4,
+            Side.SELL,
+            'beneficiary',
+            NetworkParameters.BIGT_AI_TOKENID_STRING,
+            5,
+            2,
+            'offertoken',
+        );
+        info1.setVersion(2);
+        const bytes = info1.toByteArray();
+        const info2 = new OrderOpenInfo().parse(bytes);
+        expect(info2.getVersion()).toBe(2);
+        expect(info2.getTargetValue()).toBe(3n);
+        expect(info2.getPrice()).toBe(5n);
+        expect(info2.getOfferValue()).toBe(2n);
+        expect(Buffer.compare(bytes, info2.toByteArray())).toBe(0);
+    });
+
+    test('testOrderOpenInfoRejectsAboveUint256', () => {
+        const info = new OrderOpenInfo();
+        info.setTargetValue(1n << 256n);
+        expect(() => info.toByteArray()).toThrow();
+    });
+
+    test('testOrderCancelInfoCommittedAuthorization', () => {
+        const hash = getRandomSha256Hash();
+        const signerPubKey = new Uint8Array([5, 1, 2, 3, 4]);
+        const authorization = new Uint8Array([9, 8, 7, 6]);
+        const info1 = new OrderCancelInfo(hash, signerPubKey, authorization);
+        const info2 = new OrderCancelInfo().parse(info1.toByteArray());
+
+        expect(Buffer.compare(info1.toByteArray(), info2.toByteArray())).toBe(0);
+        expect(info2.getBlockHash()!.equals(hash)).toBe(true);
+        expect(Array.from(info2.getSignerPubKey()!)).toEqual(Array.from(signerPubKey));
+        expect(Array.from(info2.getAuthorization()!)).toEqual(Array.from(authorization));
+
+        const expected = Sha256Hash.of(
+            new TextEncoder().encode('order-cancel:' + hash.toString()),
+        );
+        expect(OrderCancelInfo.authorizationHash(hash).equals(expected)).toBe(true);
+
+        // A legacy target-only payload still parses.
+        const legacy = new OrderCancelInfo(hash);
+        const parsedLegacy = new OrderCancelInfo().parse(legacy.toByteArray());
+        expect(parsedLegacy.getBlockHash()!.equals(hash)).toBe(true);
+        expect(parsedLegacy.getSignerPubKey()).toBeNull();
+    });
+
+    test('testContractEventCancelInfoCommittedAuthorization', () => {
+        const hash = getRandomSha256Hash();
+        const signerPubKey = new Uint8Array([5, 1, 2, 3, 4]);
+        const authorization = new Uint8Array([9, 8, 7, 6]);
+        const info1 = new ContractEventCancelInfo(hash, signerPubKey, authorization);
+        const info2 = new ContractEventCancelInfo().parse(info1.toByteArray());
+
+        expect(Buffer.compare(info1.toByteArray(), info2.toByteArray())).toBe(0);
+        expect(info2.getBlockHash()!.equals(hash)).toBe(true);
+        expect(Array.from(info2.getAuthorization()!)).toEqual(Array.from(authorization));
+
+        const expected = Sha256Hash.of(
+            new TextEncoder().encode('contract-event-cancel:' + hash.toString()),
+        );
+        expect(ContractEventCancelInfo.authorizationHash(hash).equals(expected)).toBe(true);
+
+        const legacy = new ContractEventCancelInfo(hash);
+        const parsedLegacy = new ContractEventCancelInfo().parse(legacy.toByteArray());
+        expect(parsedLegacy.getSignerPubKey()).toBeNull();
+    });
+
+    test('testOrderCancelInfoRejectsOversizedAuthorization', () => {
+        const hash = getRandomSha256Hash();
+        const bytes = new Uint8Array(32 + 1 + 1 + 4);
+        bytes.set(hash.getBytes(), 0);
+        bytes[32] = 1; // has authorization
+        bytes[33] = 1; // signer key present
+        new DataView(bytes.buffer).setInt32(34, 8 * 1024 + 1, false); // declared key too long
+        expect(() => new OrderCancelInfo().parse(bytes)).toThrow();
+
+        const eventBytes = new Uint8Array(32 + 1 + 1 + 4);
+        eventBytes.set(hash.getBytes(), 0);
+        eventBytes[32] = 1;
+        eventBytes[33] = 1;
+        new DataView(eventBytes.buffer).setInt32(34, 8 * 1024 + 1, false);
+        expect(() => new ContractEventCancelInfo().parse(eventBytes)).toThrow();
     });
 
     test('testContractEventInfoSerialization', () => {

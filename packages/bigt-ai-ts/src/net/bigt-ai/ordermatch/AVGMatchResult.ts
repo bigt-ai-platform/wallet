@@ -1,10 +1,18 @@
+import { JsonProperty, JsonSerialize, JsonDeserialize } from 'jackson-js';
+import { bigIntToJsonString, jsonToBigInt } from '../core/BigIntegerJson';
 import { MatchResult } from './MatchResult';
 
 export class AVGMatchResult extends MatchResult {
-    private avgprice: string | null = null; // Using string for BigDecimal
-    private matchday: string | null = null;
-    private hignprice: number = 0;
-    private lowprice: number = 0;
+    @JsonProperty() private avgprice: string | null = null; // Using string for BigDecimal
+    @JsonProperty() private matchday: string | null = null;
+    @JsonProperty()
+    @JsonSerialize({ using: bigIntToJsonString })
+    @JsonDeserialize({ using: jsonToBigInt })
+    private hignprice: bigint = 0n;
+    @JsonProperty()
+    @JsonSerialize({ using: bigIntToJsonString })
+    @JsonDeserialize({ using: jsonToBigInt })
+    private lowprice: bigint = 0n;
 
     public getAvgprice(): string | null {
         return this.avgprice;
@@ -22,19 +30,19 @@ export class AVGMatchResult extends MatchResult {
         this.matchday = matchday;
     }
 
-    public getHignprice(): number {
+    public getHignprice(): bigint {
         return this.hignprice;
     }
 
-    public setHignprice(hignprice: number): void {
+    public setHignprice(hignprice: bigint): void {
         this.hignprice = hignprice;
     }
 
-    public getLowprice(): number {
+    public getLowprice(): bigint {
         return this.lowprice;
     }
 
-    public setLowprice(lowprice: number): void {
+    public setLowprice(lowprice: bigint): void {
         this.lowprice = lowprice;
     }
 }
