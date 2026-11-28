@@ -195,6 +195,14 @@ export interface P2pPaymentInstructions {
   remark: string;
   /** Unix seconds: last moment the remark is guaranteed to be valid. */
   payBy: number;
+  /**
+   * The engine's clock at response time. `serverNowMs` is exact; `serverNow`
+   * (whole seconds) is kept for wire compatibility and treated conservatively.
+   * Used to translate `payBy` into the device clock with elapsed time only, so
+   * a skewed phone clock cannot keep stale payment details on screen.
+   */
+  serverNow?: number;
+  serverNowMs?: number;
 }
 
 /** The seller's saved collection profile (PII — never leaves the party scope). */

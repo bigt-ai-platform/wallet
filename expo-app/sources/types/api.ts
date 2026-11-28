@@ -230,18 +230,25 @@ export interface MarketOrder {
   status?: 'pending' | 'active' | 'filled' | 'cancelled';
 }
 
+/**
+ * Raw order money as the Java API emits it: a BigInteger serialized as a
+ * decimal string (an older server may still send a JSON number). Parse with
+ * `toRawOrderValue` instead of `Number` so a value above 2^53 stays exact.
+ */
+export type RawOrderValue = string | number;
+
 export interface OrderRecordResponse {
   blockHashHex?: string;
-  offerValue: number;
+  offerValue: RawOrderValue;
   offerTokenid: string;
-  targetValue: number;
+  targetValue: RawOrderValue;
   targetTokenid: string;
   beneficiaryAddress?: string;
   validToTime?: number;
   validFromTime?: number;
   side?: 'BUY' | 'SELL';
   orderBaseToken?: string;
-  price?: number;
+  price?: RawOrderValue;
   tokenDecimals?: number;
   confirmed?: boolean;
   spent?: boolean;
@@ -345,16 +352,16 @@ export interface TrackedRecord {
  */
 export interface OrderInfo {
   blockHashHex?: string;
-  offerValue: number;
+  offerValue: RawOrderValue;
   offerTokenid: string;
-  targetValue: number;
+  targetValue: RawOrderValue;
   targetTokenid: string;
   beneficiaryAddress?: string;
   validToTime?: number;
   validFromTime?: number;
   side?: 'BUY' | 'SELL';
   orderBaseToken?: string;
-  price?: number;
+  price?: RawOrderValue;
   tokenDecimals?: number;
   cancelPending?: boolean;
 }
@@ -370,12 +377,14 @@ export interface OrderBookData {
 
 /** A single executed match from the L1 `getOrdersTicker` endpoint. */
 export interface RecentTrade {
-  price: number;
-  executedQuantity: number;
+  price: RawOrderValue;
+  executedQuantity: RawOrderValue;
   inserttime: number;
   txhash?: string;
   tokenid?: string;
   basetokenid?: string;
+  lastdayprice?: RawOrderValue;
+  lastdayQuantity?: RawOrderValue;
 }
 
 /** Ticker response (`getOrdersTicker`) with matches and token metadata. */

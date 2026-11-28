@@ -19,12 +19,14 @@ import { httpService } from '@/services/http';
 import { payOnLayer1 } from '@/services/transaction';
 import { notifySystemMessage } from '@/services/systemMessages';
 import {
-  accountFromPrivateKey, getErc20Balance, getIncomingNativeTransfers, sendTokenTransfer,
+  accountFromPrivateKey, FeeExceedsApprovalError, getErc20Balance, getIncomingNativeTransfers,
+  prepareTokenTransfer, sendTokenTransfer, type PreparedTransfer,
 } from '@/services/eth';
 import {
-  getBridgeDeposits, getBridgeSettings, getDepositAddress, getIssuerAssets, isBridgeConfigured,
+  getBridgeDeposits, getBridgeSettings, getDepositAddress, getIssuerAssets,
   type BridgeDeposit, type DepositAddress,
 } from '@/services/ethBridge';
+import { checkRedeemReadiness } from '@/lib/redeemReadiness';
 import {
   clearPendingRedemptionFunding, loadPendingRedemptionFundings, matchingPendingRedemptionFunding,
   redemptionMemo, savePendingRedemptionFunding, type PendingRedemptionFunding,
@@ -91,6 +93,10 @@ export default function DepositScreen() {
   const [network, setNetwork] = React.useState<DepositNetwork | null>(initialNetwork ?? null);
   const [search, setSearch] = React.useState('');
   const [target, setTarget] = React.useState<DepositAddress | null>(null);
+  // Identity of the lookup that produced `target`: account|coin|network. A
+  // response for another selection must never be shown or copied.
+  const [targetKey, setTargetKey] = React.useState('');
+  const targetRequest = React.useRef(0);
   const [targetError, setTargetError] = React.useState('');
   const [loading, setLoading] = React.useState(false);
 
@@ -101,6 +107,12 @@ export default function DepositScreen() {
   const [sending, setSending] = React.useState(false);
   const [notice, setNotice] = React.useState('');
   const [error, setError] = React.useState('');
+  // Fee preview for "pay from this wallet" (mirrors /withdraw): the amount the
+  // user approves includes a maximum fee they can actually see, whatever
+  // authentication path the confirm sheet takes.
+  const [prepared, setPrepared] = React.useState<PreparedTransfer | null>(null);
+  const [preparing, setPreparing] = React.useState(false);
+  const [feeTick, setFeeTick] = React.useState(0);
 
   const [redeemAmount, setRedeemAmount] = React.useState('');
   const [redeemDestination, setRedeemDestination] = React.useState('');
@@ -110,6 +122,7 @@ export default function DepositScreen() {
   const [pendingFundings, setPendingFundings] = React.useState<PendingRedemptionFunding[]>([]);
   const [redemptionAddress, setRedemptionAddress] = React.useState('');
   const [redeeming, setRedeeming] = React.useState(false);
+  const redeemInFlight = React.useRef(false);
   const [redeemError, setRedeemError] = React.useState('');
   const [redeemNotice, setRedeemNotice] = React.useState('');
 
@@ -120,31 +133,93 @@ export default function DepositScreen() {
   // The wallet signs/reads on one configured EVM chain; a network on another
   // chain would show a contract that does not exist there.
   const ethChainId = getEthChain().id;
+  // The address/QR is valid only for this exact beneficiary, asset and network.
+  // A bridge deposit is attributed to the **L1** account (the issuer keys its
+  // per-user address by that id); native ETH is paid to our own EVM account.
+  const beneficiary = network?.direct ? account : (publicInfo?.address ?? '');
+  const currentTargetKey = beneficiary && network
+    ? `${beneficiary}|${coin}|${network.id}|${network.direct ? 'direct' : 'bridge'}`
+    : '';
+  const activeTarget = target && targetKey && targetKey === currentTargetKey
+    && isAddress(target.address)
+    ? target
+    : null;
+
+  const clearTarget = React.useCallback(() => {
+    // Invalidate any in-flight lookup as well: a late response is stale.
+    targetRequest.current += 1;
+    setTarget(null);
+    setTargetKey('');
+    setTargetError('');
+    setLoading(false);
+  }, []);
 
   const loadAddress = React.useCallback(async () => {
-    if (!account) return;
+    if (!network) {
+      clearTarget();
+      return;
+    }
+    const requestKey = network.direct
+      ? (account ? `${account}|${coin}|${network.id}|direct` : '')
+      : (publicInfo?.address
+        ? `${publicInfo.address}|${coin}|${network.id}|bridge`
+        : '');
+    if (!requestKey) {
+      clearTarget();
+      if (!network.direct) setTargetError(t('deposit.notConfigured'));
+      return;
+    }
+    const generation = ++targetRequest.current;
+    setTarget(null);
+    setTargetKey('');
+    setTargetError('');
     // Direct assets (native ETH) are paid to our own address; no issuer.
-    if (network?.direct) {
-      setTarget({ address: account, source: 'static' });
-      setTargetError('');
+    if (network.direct) {
+      if (!account || !isAddress(account)) {
+        clearTarget();
+        setTargetError(t('eth.errAddress'));
+        return;
+      }
+      setLoading(false);
+      setTarget({ address: toChecksumAddress(account), source: 'static' });
+      setTargetKey(requestKey);
       return;
     }
     setLoading(true);
-    setTargetError('');
     try {
       // The issuer keys a per-user address by the L1 account (the same id
       // `/deposits` uses), so a Binance-style allocation is stable per wallet.
-      // Falling back to the EVM account keeps static issuers working.
-      const next = await getDepositAddress(publicInfo?.address ?? account, coin.toLowerCase());
+      // There is no EVM-account fallback: crediting is matched by the L1
+      // beneficiary, not by whichever 0x key happens to sign.
+      if (!publicInfo?.address) {
+        setTarget(null);
+        setTargetKey('');
+        setTargetError(t('deposit.notConfigured'));
+        return;
+      }
+      const next = await getDepositAddress(publicInfo.address, coin.toLowerCase());
+      if (generation !== targetRequest.current) return;
       setTarget(next);
+      setTargetKey(next ? requestKey : '');
       if (!next) setTargetError(t('deposit.notConfigured'));
     } catch (e) {
+      if (generation !== targetRequest.current) return;
       setTarget(null);
+      setTargetKey('');
       setTargetError((e as Error).message || t('deposit.notConfigured'));
     } finally {
-      setLoading(false);
+      if (generation === targetRequest.current) setLoading(false);
     }
-  }, [account, publicInfo?.address, network?.direct, network?.id, coin, t]);
+  }, [account, publicInfo?.address, network, coin, t, clearTarget]);
+
+  // Switching asset/network must never leave the previous destination visible
+  // (or copyable) while the new lookup is in flight.
+  React.useEffect(() => {
+    clearTarget();
+    setHistory([]);
+    setPrepared(null);
+    setAmount('');
+  }, [account, coin, network?.id, clearTarget]);
 
   const loadBalancesAndHistory = React.useCallback(async () => {
     if (!account || !network) return;
@@ -178,15 +253,17 @@ export default function DepositScreen() {
         setL1Balances([]);
       }
     }
-    try {
-      const remote = await getBridgeDeposits(publicInfo?.address ?? account, coin.toLowerCase());
-      // Keep locally-sent deposits the issuer has not reported yet.
-      setHistory((prev) => {
-        const localOnly = prev.filter((p) => !remote.some((r) => r.hash === p.hash));
-        return [...remote, ...localOnly];
-      });
-    } catch {
-      /* keep the local history when the API is unreachable */
+    if (publicInfo?.address) {
+      try {
+        const remote = await getBridgeDeposits(publicInfo.address, coin.toLowerCase());
+        // Keep locally-sent deposits the issuer has not reported yet.
+        setHistory((prev) => {
+          const localOnly = prev.filter((p) => !remote.some((r) => r.hash === p.hash));
+          return [...remote, ...localOnly];
+        });
+      } catch {
+        /* keep the local history when the API is unreachable */
+      }
     }
   }, [account, network, wallet, l1Chain, publicInfo?.address, coin, locale, t]);
 
@@ -198,9 +275,63 @@ export default function DepositScreen() {
     if (step === 'address') void loadBalancesAndHistory();
   }, [step, loadBalancesAndHistory]);
 
+  // Estimate the ERC-20 transfer fee for the pay-from-wallet card. Re-runs when
+  // the amount, destination or preset changes, and after a rejected fee.
+  React.useEffect(() => {
+    let cancelled = false;
+    setPrepared(null);
+    setPreparing(false);
+    if (!network || network.direct || !activeTarget || !privateKey || !amount) return undefined;
+    if (!network.tokenAddress || !isAddress(activeTarget.address)) return undefined;
+    let raw: bigint;
+    try {
+      raw = parseUnits(amount, network.decimals);
+    } catch {
+      return undefined;
+    }
+    if (raw <= 0n) return undefined;
+    setPreparing(true);
+    void (async () => {
+      try {
+        const next = await prepareTokenTransfer({
+          privateKeyHex: privateKey,
+          token: { address: network.tokenAddress, symbol: coin, decimals: network.decimals },
+          to: activeTarget.address,
+          amount: raw,
+          chain: getEthChain(),
+          preset: 'standard',
+        });
+        if (!cancelled) setPrepared(next);
+      } catch {
+        if (!cancelled) setPrepared(null);
+      } finally {
+        if (!cancelled) setPreparing(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [amount, activeTarget?.address, network?.id, network?.tokenAddress, network?.decimals, coin, privateKey, feeTick]);
+
   // The issuer publishes the L1 address a redemption must pay and the
   // canonical token id; without them the card cannot fund the intent and stays
-  // disabled (fail closed).
+  // disabled (fail closed). Both come from the SAME catalog row, resolved by
+  // the stable asset id so a same-named token can never be selected.
+  const refreshIssuerUsdt = React.useCallback(async (): Promise<{
+    l1TokenId: string;
+    redemptionAddress: string;
+  }> => {
+    if (!bridge.apiUrl) return { l1TokenId: '', redemptionAddress: '' };
+    const items = await getIssuerAssets();
+    const row = items.find(a => a.assetId.toLowerCase() === 'usdt');
+    const tokenId = row?.l1TokenId ?? '';
+    const next = { l1TokenId: tokenId, redemptionAddress: row?.redemptionAddress ?? '' };
+    setIssuerUsdtTokenId(next.l1TokenId);
+    setRedemptionAddress(next.redemptionAddress);
+    return next;
+  }, [bridge.apiUrl]);
+
   React.useEffect(() => {
     if (!bridge.apiUrl) {
       setRedemptionAddress('');
@@ -210,12 +341,7 @@ export default function DepositScreen() {
     let cancelled = false;
     void (async () => {
       try {
-        const items = await getIssuerAssets();
-        const usdt = items.find((a) => a.assetId.toLowerCase() === 'usdt');
-        if (!cancelled) {
-          setRedemptionAddress(usdt?.redemptionAddress ?? '');
-          setIssuerUsdtTokenId(usdt?.l1TokenId ?? '');
-        }
+        if (!cancelled) await refreshIssuerUsdt();
       } catch {
         if (!cancelled) {
           setRedemptionAddress('');
@@ -224,7 +350,7 @@ export default function DepositScreen() {
       }
     })();
     return () => { cancelled = true; };
-  }, [bridge.apiUrl]);
+  }, [bridge.apiUrl, refreshIssuerUsdt]);
 
   // A funding payment sent before a reload/rejection must be reused, not sent twice.
   React.useEffect(() => {
@@ -270,19 +396,21 @@ export default function DepositScreen() {
   };
 
   // Exchange style: the QR is the bare address, readable by any wallet/exchange.
+  // Never fall back to an unvalidated string: a malformed issuer response must
+  // not become a copy/scan target.
   const displayAddress = React.useMemo(() => {
-    if (!target) return '';
+    if (!activeTarget) return '';
     try {
-      return toChecksumAddress(target.address);
+      return toChecksumAddress(activeTarget.address);
     } catch {
-      return target.address;
+      return '';
     }
-  }, [target]);
+  }, [activeTarget]);
 
   const minDeposit = network && !network.direct && min > 0 ? bridge.minUsdt : '';
 
   const submitFromWallet = async () => {
-    if (!target || !network || !privateKey || sending) return;
+    if (!activeTarget || !network || !privateKey || sending) return;
     let raw: bigint;
     try {
       raw = parseUnits(amount, network.decimals);
@@ -302,28 +430,49 @@ export default function DepositScreen() {
       setError(t('eth.errInsufficient'));
       return;
     }
-    if (!isAddress(target.address)) {
+    if (!isAddress(activeTarget.address)) {
       setError(t('eth.errAddress'));
       return;
     }
-    const ok = await confirmTx({
-      title: t('deposit.title'),
-      subtitle: t('deposit.confirmSubtitle', {
-        amount: formatUnits(raw, network.decimals, locale),
-        coin,
-        to: shortAddress(target.address),
-      }),
-    });
-    if (!ok) return;
+    // The fee is part of what the user approves. Without a fresh estimate there
+    // is no ceiling to bind, so refuse instead of sending with an open fee.
+    if (!prepared) {
+      setError(t('eth.feeUnknown'));
+      return;
+    }
+    // Claim the action before the approval sheet so a second tap cannot start a
+    // second transfer while the first is being confirmed.
     setSending(true);
     setError('');
     try {
+      const token = { address: network.tokenAddress, symbol: coin, decimals: network.decimals };
+      const chain = getEthChain();
+      const approved = await confirmTx({
+        title: t('deposit.title'),
+        // The sheet repeats the amount, full destination, network and fee
+        // ceiling, so every authentication path (device unlock, WebAuthn,
+        // password) approves the same numbers shown on the card.
+        subtitle: `${t('deposit.confirmSubtitle', {
+          amount: formatUnits(raw, network.decimals, locale),
+          coin,
+          to: activeTarget.address,
+        })}\n${t('deposit.infoNetwork')}: ${network.name}\n${t('transaction.networkFee', {
+          fee: formatUnits(prepared.maxFeeWei, 18, locale),
+          token: chain.nativeSymbol,
+        })}`,
+      });
+      if (!approved) {
+        setSending(false);
+        return;
+      }
       const sent = await sendTokenTransfer({
         privateKeyHex: privateKey,
-        token: { address: network.tokenAddress, symbol: coin, decimals: network.decimals },
-        to: target.address,
+        token,
+        to: activeTarget.address,
         amount: raw,
-        chain: getEthChain(),
+        chain,
+        // Bind the send to the fee the user just approved.
+        maxFeeWei: prepared.maxFeeWei,
       });
       const row: BridgeDeposit = {
         hash: sent.hash,
@@ -340,6 +489,13 @@ export default function DepositScreen() {
       setAmount('');
       void loadBalancesAndHistory();
     } catch (e) {
+      if (e instanceof FeeExceedsApprovalError) {
+        // The estimate rose above the sheet; nothing was broadcast. Re-estimate
+        // so the next review shows the higher fee the user must approve.
+        setError(t('withdraw.errFeeChanged'));
+        setFeeTick((n) => n + 1);
+        return;
+      }
       setError((e as Error).message || t('eth.errSend'));
     } finally {
       setSending(false);
@@ -347,7 +503,16 @@ export default function DepositScreen() {
   };
 
   const submitRedeem = async () => {
-    if (redeeming) return;
+    if (redeemInFlight.current) return;
+    redeemInFlight.current = true;
+    setRedeeming(true);
+    try { await reviewRedeem(); } finally {
+      redeemInFlight.current = false;
+      setRedeeming(false);
+    }
+  };
+
+  const reviewRedeem = async () => {
     setRedeemError('');
     setRedeemNotice('');
     if (!wallet || !publicInfo?.address) {
@@ -382,26 +547,41 @@ export default function DepositScreen() {
         publicInfo.address, 'usdt', amountRaw, redeemNetwork,
       );
     let fundingTx = providedFunding || saved?.txHash || '';
+    // Address a NEW payment goes to. Re-read below: the page may have been open
+    // since before the issuer paused redemption or reissued the token.
+    let payAddress = redemptionAddress;
+    let fundingTokenId = '';
+    let expectedTokenId = '';
 
     if (!fundingTx) {
       if (!l1Chain) {
         setRedeemError(t('deposit.redeemUnavailable'));
         return;
       }
-      if (!issuerUsdtTokenId) {
-        // A new payment needs the issuer's canonical token id; name matching
-        // could send a same-named token the issuer does not accept.
-        setRedeemError(t('deposit.redeemNoTokenId'));
+      // The L1 return is irreversible and the issuer funds nothing after it, so
+      // confirm the offer is still live *now* rather than when the page opened.
+      let fresh: { l1TokenId: string; redemptionAddress: string };
+      try {
+        fresh = await refreshIssuerUsdt();
+      } catch {
+        setRedeemError(t('deposit.redeemNotConfigured'));
         return;
       }
-      if (!l1Usdt) {
+      const readiness = checkRedeemReadiness({ expectedTokenId: issuerUsdtTokenId || fresh.l1TokenId, fresh });
+      if (!readiness.ok) {
+        setRedeemError(t(readiness.reason === 'token-changed'
+          ? 'deposit.redeemNoTokenId'
+          : 'deposit.redeemNoRedemption'));
+        return;
+      }
+      payAddress = fresh.redemptionAddress;
+      expectedTokenId = fresh.l1TokenId;
+      const balance = l1Balances.find(b => b.tokenid?.toLowerCase() === fresh.l1TokenId.toLowerCase());
+      if (!balance || balance.decimals !== (l1Usdt?.decimals ?? 6)) {
         setRedeemError(t('deposit.redeemNoL1'));
         return;
       }
-      if (!redemptionAddress) {
-        setRedeemError(t('deposit.redeemNoRedemption'));
-        return;
-      }
+      fundingTokenId = balance.tokenid;
     }
 
     let destination: string;
@@ -420,24 +600,47 @@ export default function DepositScreen() {
 
     // Claim the action before the approval sheet: a second tap must not start a
     // second L1 transfer while the first is being confirmed.
-    setRedeeming(true);
     const approved = await confirmTx({
       title: t('deposit.redeemTitle'),
       subtitle: fundingTx
-        ? t('deposit.redeemConfirmExisting', {
+        ? `${t('deposit.redeemConfirmExisting', {
           amount: redeemAmount,
-          destination: shortAddress(destination),
-        })
-        : t('deposit.redeemConfirm', {
+          destination,
+        })}\n${t('deposit.infoNetwork')}: ${t('eth.title')}`
+        : `${t('deposit.redeemConfirm', {
           amount: redeemAmount,
           token: 'USDT',
-          address: shortAddress(redemptionAddress),
-          destination: shortAddress(destination),
-        }),
+          address: payAddress,
+          destination,
+        })}\n${t('deposit.infoNetwork')}: ${t('eth.title')}`,
     });
     if (!approved) {
       setRedeeming(false);
       return;
+    }
+
+    // The sheet can stay open for a while (device unlock, password, WebAuthn).
+    // Re-check the offer the user actually approved: a pause or an address
+    // rotation during approval must not send the return to a stale address.
+    if (!fundingTx) {
+      let after: { l1TokenId: string; redemptionAddress: string };
+      try {
+        after = await refreshIssuerUsdt();
+      } catch {
+        setRedeemError(t('deposit.redeemNotConfigured'));
+        return;
+      }
+      const stillValid = checkRedeemReadiness({
+        expectedTokenId,
+        expectedAddress: payAddress,
+        fresh: after,
+      });
+      if (!stillValid.ok) {
+        setRedeemError(t(stillValid.reason === 'token-changed'
+          ? 'deposit.redeemNoTokenId'
+          : 'deposit.redeemNoRedemption'));
+        return;
+      }
     }
 
     try {
@@ -451,12 +654,26 @@ export default function DepositScreen() {
           keyType: key.keyType,
           keys: signingKeys(wallet),
           l1Url: httpService.l1Bases(l1Chain!.url)[0] ?? l1Chain!.url,
-          toAddress: redemptionAddress,
+          toAddress: payAddress,
           amount: raw,
-          tokenId: l1Usdt!.tokenid,
+          tokenId: fundingTokenId,
           // Binds the L1 return to the account signing this intent; the issuer
           // recomputes and requires this exact memo.
           memo,
+          // Persist the signed return before it is submitted: a lost response
+          // or reload must resume this outpoint, never send a second transfer.
+          beforeBroadcast: ({ txHash }) => {
+            setRedeemFundingTx(txHash);
+            savePendingRedemptionFunding({
+              txHash,
+              account: publicInfo.address,
+              assetId: 'usdt',
+              amountRaw,
+              memo,
+              network: redeemNetwork,
+            });
+            setPendingFundings(loadPendingRedemptionFundings());
+          },
         });
         setRedeemFundingTx(fundingTx);
         savePendingRedemptionFunding({
@@ -662,7 +879,7 @@ export default function DepositScreen() {
               </View>
             ) : null}
 
-            {target ? (
+            {activeTarget ? (
               <View style={s.card} testID="deposit-address-card">
                 <Text style={s.cardTitle}>{t('deposit.addressTitle', { coin })}</Text>
                 <View style={s.qrBox}>
@@ -673,10 +890,10 @@ export default function DepositScreen() {
                 <TouchableOpacity style={s.btnSmall} onPress={() => void copy(displayAddress)} testID="deposit-copy-address">
                   <Text style={s.btnSmallText}>{t('eth.copyAddress')}</Text>
                 </TouchableOpacity>
-                {target.memo ? (
+                {activeTarget.memo ? (
                   <View style={s.memoBox} testID="deposit-memo">
                     <Text style={s.label}>{t('deposit.memoLabel')}</Text>
-                    <Text style={s.address} selectable>{target.memo}</Text>
+                    <Text style={s.address} selectable>{activeTarget.memo}</Text>
                     <Text style={s.warn}>{t('deposit.memoWarning')}</Text>
                   </View>
                 ) : null}
@@ -694,14 +911,14 @@ export default function DepositScreen() {
                   {t('eth.depositWarn', { symbol: coin, network: network.name })}
                 </Text>
                 {network.direct ? null : (
-                  <Text style={s.meta}>{target.source === 'api' ? t('deposit.issuerPerUser') : t('deposit.issuerStatic')}</Text>
+                  <Text style={s.meta}>{activeTarget.source === 'api' ? t('deposit.issuerPerUser') : t('deposit.issuerStatic')}</Text>
                 )}
                 {minDeposit ? <Text style={s.meta}>{t('deposit.min', { amount: minDeposit })}</Text> : null}
                 {network.direct ? <Text style={s.meta}>{t('deposit.directNote')}</Text> : null}
               </View>
             ) : null}
 
-            {target && !network.direct ? (
+            {activeTarget && !network.direct ? (
               <View style={s.card} testID="deposit-pay-card">
                 <Text style={s.cardTitle}>{t('deposit.payFromWallet')}</Text>
                 <Text style={s.meta}>{t('eth.available', { amount: formatUnits(sourceBalance, network.decimals, locale), symbol: coin })}</Text>
@@ -713,10 +930,20 @@ export default function DepositScreen() {
                   keyboardType="decimal-pad"
                   testID="deposit-amount"
                 />
+                <Text style={s.meta} testID="deposit-fee">
+                  {preparing
+                    ? t('eth.estimating')
+                    : prepared
+                      ? t('eth.feeLine', {
+                        fee: formatUnits(prepared.maxFeeWei, 18, locale),
+                        gas: prepared.gasLimit.toString(),
+                      })
+                      : t('eth.feeUnknown')}
+                </Text>
                 <TouchableOpacity
-                  style={[s.btn, sending && s.btnDisabled]}
+                  style={[s.btn, (sending || !prepared) && s.btnDisabled]}
                   onPress={() => void submitFromWallet()}
-                  disabled={sending}
+                  disabled={sending || !prepared}
                   accessibilityRole="button"
                   testID="deposit-submit"
                 >
@@ -866,7 +1093,7 @@ function AssetBadge({ coin }: { coin: string }) {
 function Header({ title, onBack }: { title: string; onBack: () => void }) {
   return (
     <View style={s.header}>
-      <TouchableOpacity onPress={onBack} style={s.backBtn} accessibilityRole="button">
+      <TouchableOpacity onPress={onBack} style={s.backBtn} accessibilityRole="button" testID="deposit-back">
         <Text style={s.backText}>←</Text>
       </TouchableOpacity>
       <Text style={s.pageTitle}>{title}</Text>

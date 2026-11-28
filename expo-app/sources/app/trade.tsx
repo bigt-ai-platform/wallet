@@ -11,7 +11,9 @@ import { useWallet } from '@/state/wallet';
 import { httpService } from '@/services/http';
 import { orderOnLayer1 } from '@/services/transaction';
 import { recordOrder } from '@/services/tracking';
-import { BC_DECIMALS, decimalsFor, orderPriceDecimals, orderRawEncodable } from '@/lib/tokenformat';
+import { getIssuerAssets } from '@/services/ethBridge';
+import { discoverIssuerQuotes } from '@/lib/issuerQuote';
+import { BC_DECIMALS, decimalsFor, orderPriceDecimals, orderRawEncodable, toRawOrderValue } from '@/lib/tokenformat';
 import { parseUnits } from '@/lib/eth/units';
 import { quoteSymbols } from '@/lib/markets';
 import { includeNativeBig } from '@/lib/tokenSearch';
@@ -31,9 +33,10 @@ const PERCENTS = [25, 50, 75, 100] as const;
 
 /**
  * Quote assets the screen can price a token against: the chain base "bc"
- * plus the fixed tokens that exist on the L1 order chain, matched by name at
- * runtime (see the quote discovery effect). Binance-style pair labels keep
- * the traded token on the left and the quote on the right, e.g. BTC/CNY.
+ * plus the fixed tokens that exist on the L1 order chain. Issuer-backed
+ * symbols are resolved by their canonical token id (lib/issuerQuote), the rest
+ * by name. Binance-style pair labels keep the traded token on the left and the
+ * quote on the right, e.g. BTC/CNY.
  */
 const QUOTE_SYMBOLS = quoteSymbols();
 
@@ -150,6 +153,13 @@ export default function TradeScreen() {
   const [balances, setBalances] = React.useState<WalletAccountItem[]>([]);
   const [quote, setQuote] = React.useState<QuoteToken>(BC_QUOTE);
   const [quotes, setQuotes] = React.useState<QuoteToken[]>([BC_QUOTE]);
+  /**
+   * True once the quote list resolved. The default-market effect must wait for
+   * it: running with the BC-only placeholder would pick a different pair and
+   * then re-select (overwriting whatever the user tapped) when the real list
+   * arrives, and it would fire the chart/market requests twice.
+   */
+  const [quotesReady, setQuotesReady] = React.useState(false);
 
   // Raw order prices are scaled by the **quote** token's decimals plus the
   // quote shift (Wallet.java:1868-1872). The traded token's decimals scale only
@@ -157,7 +167,10 @@ export default function TradeScreen() {
   const priceDecimals = orderPriceDecimals(quote.decimals, quote.tokenid);
 
   /** Raw long → human number using the token's decimals. */
-  const toHuman = (raw: number | undefined, dec: number) => (Number(raw) || 0) / Math.pow(10, dec);
+  // Raw order values arrive as decimal strings (BigInteger); parse them
+  // exactly before scaling for display.
+  const toHuman = (raw: string | number | bigint | null | undefined, dec: number) =>
+    Number(toRawOrderValue(raw)) / Math.pow(10, dec);
   const trim = (v: number) => (Number.isFinite(v) ? String(Number(v.toFixed(8))) : '');
 
   const searchTokens = async (keyword: string) => {
@@ -179,23 +192,47 @@ export default function TradeScreen() {
     finally { setSearching(false); }
   };
 
-  // Resolve the known quote assets (BC plus CNY when this L1 chain has it).
+  // Resolve the known quote assets (BC plus the issuer-backed stablecoins).
+  // A symbol the issuer publishes is resolved by its canonical L1 token id, so
+  // a token that merely shares the name cannot become the market's quote.
+  const loadQuotes = React.useCallback(async (): Promise<QuoteToken[]> => {
+    const found = await discoverIssuerQuotes({
+      symbols: QUOTE_SYMBOLS,
+      loadIssuerAssets: getIssuerAssets,
+      findById: (tokenid) => httpService.findExchangeTokenById(tokenid),
+      findByName: (symbol) => httpService.findExchangeToken(symbol),
+    });
+    const quotes: QuoteToken[] = [BC_QUOTE];
+    for (const entry of found) {
+      if (entry.tokenid === BC_QUOTE.tokenid) continue;
+      if (quotes.some((q) => q.tokenid === entry.tokenid)) continue;
+      quotes.push({
+        tokenid: entry.tokenid,
+        tokenname: entry.tokenname,
+        decimals: entry.decimals ?? 0,
+      });
+    }
+    return quotes;
+  }, []);
+
   React.useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const found: QuoteToken[] = [BC_QUOTE];
-      for (const symbol of QUOTE_SYMBOLS) {
-        try {
-          const tk = await httpService.findExchangeToken(symbol);
-          if (tk?.tokenid && tk.tokenid !== BC_QUOTE.tokenid) {
-            found.push({ tokenid: tk.tokenid, tokenname: symbol, decimals: tk.decimals ?? 0 });
-          }
-        } catch { /* chain has no such quote token */ }
+    void (async () => {
+      let found: QuoteToken[] = [BC_QUOTE];
+      try {
+        found = await loadQuotes();
+      } catch {
+        /* keep the BC quote; token search still works */
+      } finally {
+        // Even a failed discovery must release the default-market effect.
+        if (!cancelled) {
+          setQuotes(found);
+          setQuotesReady(true);
+        }
       }
-      if (!cancelled) setQuotes(found);
     })();
     return () => { cancelled = true; };
-  }, []);
+  }, [loadQuotes]);
 
   const selectQuote = (next: QuoteToken) => {
     if (next.tokenid === quote.tokenid) return;
@@ -365,18 +402,17 @@ export default function TradeScreen() {
   // from Home / Predict owns the selection instead.
   React.useEffect(() => {
     if (typeof params.tokenid === 'string' && params.tokenid) return undefined;
+    // The quote list must be resolved before a pair is chosen (see
+    // `quotesReady`); the effect then runs exactly once for the real list.
+    if (!quotesReady) return undefined;
     let cancelled = false;
     (async () => {
       try {
-        let defaultQuote = BC_QUOTE;
-        for (const symbol of QUOTE_SYMBOLS) {
-          const q = await httpService.findExchangeToken(symbol);
-          if (cancelled) return;
-          if (q && q.tokenid !== BC_QUOTE.tokenid) {
-            defaultQuote = { tokenid: q.tokenid, tokenname: symbol, decimals: q.decimals ?? 0 };
-            break;
-          }
-        }
+        // Same resolver as the quote list: issuer-backed symbols are bound to
+        // the canonical token id, never to a same-named one.
+        const available = quotes;
+        if (cancelled) return;
+        const defaultQuote = available.find((q) => q.tokenid !== BC_QUOTE.tokenid) ?? BC_QUOTE;
         const findToken = async (name: string, firstIfNoExact = false) => {
           const res = await httpService.searchExchangeTokens(name);
           if (!res.success || !res.data || res.data.length === 0) return undefined;
@@ -391,7 +427,8 @@ export default function TradeScreen() {
       } catch { /* no default market available */ }
     })();
     return () => { cancelled = true; };
-  }, [params.tokenid]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.tokenid, quotesReady, quotes]);
 
   React.useEffect(() => { loadBalances(); }, [loadBalances]);
 
@@ -455,7 +492,10 @@ export default function TradeScreen() {
     const sideLabel = kind === 'buy' ? t('order.buy') : t('order.sell');
     const approved = await confirmImportant({
       subtitle: t('order.placeOrder', { side: sideLabel }),
-      reason: `${sideLabel} ${amountOf(kind)} ${selected.tokenname} @ ${price}`,
+      // Full pair and quote-denominated price: a bare number is ambiguous
+      // between the base and quote token.
+      reason: `${sideLabel} ${amountOf(kind)} ${selected.tokenname} @ ${price} ${quote.tokenname}`
+        + ` (${selected.tokenname}/${quote.tokenname})`,
     });
     if (!approved) { Alert.alert(t('transaction.error'), t('confirm.cancelled')); return; }
 
@@ -521,13 +561,13 @@ export default function TradeScreen() {
     const askMap = new Map<number, number>();
     const bidMap = new Map<number, number>();
     for (const o of orders) {
-      const rawPrice = Number(o.price) || 0;
-      if (rawPrice <= 0) continue;
+      const rawPrice = toRawOrderValue(o.price);
+      if (rawPrice <= 0n) continue;
       const s = (o.side || '').toUpperCase();
       const isBuy = s === 'BUY' || (s !== 'SELL' && o.offerTokenid === (o.orderBaseToken || quote.tokenid));
       const levelPrice = toHuman(rawPrice, priceDecimals);
       const amountRaw = isBuy ? o.targetValue : o.offerValue;
-      const levelAmount = toHuman(Number(amountRaw), tokenDecimals);
+      const levelAmount = toHuman(amountRaw, tokenDecimals);
       const map = isBuy ? bidMap : askMap;
       map.set(levelPrice, (map.get(levelPrice) || 0) + levelAmount);
     }
@@ -565,7 +605,7 @@ export default function TradeScreen() {
           price: toHuman(tr.price, priceDecimals),
           amount: toHuman(tr.executedQuantity, tokenDecimals),
           time: Number(tr.inserttime) * 1000,
-          up: !prev || Number(tr.price) >= Number(prev.price),
+          up: !prev || toRawOrderValue(tr.price) >= toRawOrderValue(prev.price),
         };
       }),
     [trades, tokenDecimals, priceDecimals],
@@ -765,8 +805,8 @@ export default function TradeScreen() {
       </View>
       {myOrders.map((o, i) => {
         const isBuy = (o.side || '').toUpperCase() === 'BUY';
-        const amount = toHuman(Number(isBuy ? o.targetValue : o.offerValue), tokenDecimals);
-        const price = toHuman(Number(o.price), priceDecimals);
+        const amount = toHuman(isBuy ? o.targetValue : o.offerValue, tokenDecimals);
+        const price = toHuman(o.price, priceDecimals);
         // Total notional of the order: price × amount, in the quote token.
         const total = Number(price) * Number(amount);
         return (

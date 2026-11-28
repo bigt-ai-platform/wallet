@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import { isCapacitorNative } from '@/lib/platform';
 import { nodeNames, proxyBaseForNode } from '@/lib/chainstatus';
 import { p2pEngineUrl } from '@/lib/p2pEngineUrl';
+import { issuerApiUrl } from '@/lib/issuerApiUrl';
 
 /**
  * App version shown in Settings/About. Baked at build time from the release
@@ -173,8 +174,20 @@ export const DEFAULT_L1_CHAINS_TESTNET = [
  * Operator/deployment values, not user settings: baked in at build time like the
  * RPC proxy so a fresh install can deposit without configuring anything. The
  * Settings card remains only as an override (see services/ethBridge.ts).
+ *
+ * The issuer is a host-side service, so its base URL follows the same platform
+ * split as the P2P engine: `deploy/tag.sh` bakes the same-origin `/issuer` into
+ * the web image, and the Capacitor app has no such proxy, so it uses the apex
+ * vhost directly (`PROD_ISSUER_URL`). `EXPO_PUBLIC_ISSUER_API_URL` overrides
+ * both. A deployment without the issuer fails closed — every read 404s, so no
+ * deposit address is shown and the issuer-backed market is omitted.
  */
-export const ISSUER_API_URL = process.env.EXPO_PUBLIC_ISSUER_API_URL ?? '';
+export const PROD_ISSUER_URL = 'https://wallet.bigt.ai/issuer';
+export const ISSUER_API_URL = issuerApiUrl({
+  env: process.env.EXPO_PUBLIC_ISSUER_API_URL,
+  isWebBrowser: IS_WEB_BROWSER,
+  prodUrl: PROD_ISSUER_URL,
+});
 export const ISSUER_DEPOSIT_ADDRESS = process.env.EXPO_PUBLIC_ISSUER_DEPOSIT_ADDRESS ?? '';
 export const ISSUER_MIN_USDT = process.env.EXPO_PUBLIC_ISSUER_MIN_USDT ?? '';
 /** Bearer token for the issuer API (`AUTH_MODE=bearer`); baked at build time. */

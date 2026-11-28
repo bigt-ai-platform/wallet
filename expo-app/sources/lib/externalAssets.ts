@@ -6,8 +6,8 @@
  *
  * - **Tradable** (`orderTrading.enabled`): a token on `L1-order` that the order
  *   book can escrow. Four of them — HKD, USD, GOLD and the custodial ETH token —
- *   each backed 1:1 by its own reserve and all at **6 decimals** (one constant;
- *   the `long` price ceiling in `OrderOpenInfo` makes 18 unusable and 2 awkward).
+ *   each backed 1:1 by its own reserve and all at **6 decimals** (one constant,
+ *   shared by every market so a raw price has a single scale).
  * - **Rail only** (`orderTrading.enabled === false`): an external instrument we
  *   integrate but never wrap. HKDAP/PAXG/USDC live here — deposit/convert into
  *   one of the four, never an L1 token of their own. Wrapping a third-party

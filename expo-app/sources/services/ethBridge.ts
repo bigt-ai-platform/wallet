@@ -8,18 +8,21 @@
  * pays the same amount of the L1-order USDT token from its own L1 wallet to the
  * user's L1 address.
  *
- * Two address models are supported, matching the exchange practice:
+ * Two address models exist in the issuer, matching exchange practice:
  *  - `apiUrl` set: `GET <api>/deposit-address?account=<l1>` returns the user's
  *    **own** deposit address (HD-derived per user, like Binance) — crediting is
- *    then matched by address; `memo` is only used by shared-address chains.
- *  - no API: a single configured `issuerAddress` is shown (the vmproject
- *    model), and the issuer tracks deposits by its own balance delta.
+ *    then matched by that address, which is the only attribution key an ERC-20
+ *    transfer carries (there is no memo).
+ *  - no API: no address is offered. A static shared custody address cannot be
+ *    attributed to an account and is never credited, so showing one would
+ *    invite funds that are lost in custody.
  *
  * Status: `GET <api>/deposits?account=<l1>` ->
  *   `{ items: [{ hash, amount, status: 'pending'|'credited'|'failed' }] }`.
  */
 
 import { device } from '@/storage';
+import { requireAddress } from '@/lib/eth/address';
 import {
   ISSUER_API_TOKEN,
   ISSUER_API_URL,
@@ -32,7 +35,11 @@ const KEY = ['eth', 'bridge'];
 export interface BridgeSettings {
   /** Issuer status/address API (no trailing slash needed). */
   apiUrl: string;
-  /** Static issuer address used when no API is configured. */
+  /**
+   * Legacy shared custody address. Kept so an old configuration still parses,
+   * but it is **not** a deposit destination: the issuer cannot attribute a
+   * transfer to a shared ERC-20 address, so `getDepositAddress` never returns it.
+   */
   issuerAddress: string;
   /** Minimum deposit in whole USDT (display units). */
   minUsdt: string;
@@ -89,7 +96,9 @@ export function setBridgeSettings(patch: Partial<BridgeSettings>): void {
 
 export function isBridgeConfigured(): boolean {
   const s = getBridgeSettings();
-  return !!(s.apiUrl || s.issuerAddress);
+  // The API is what allocates a per-user address; a stored legacy address does
+  // not make a deposit possible.
+  return !!s.apiUrl;
 }
 
 function trimBase(url: string): string {
@@ -101,8 +110,31 @@ function authHeaders(token: string): Record<string, string> {
 }
 
 /**
- * Deposit address for this account: the issuer API's per-user address when it
- * is configured, else the static issuer address.
+ * Every issuer call sits on a screen's critical path (Home/Trade resolve the
+ * issuer-backed quote there, the deposit page its address), so it must never
+ * hang: a blackholed host would otherwise leave the market list or the address
+ * spinner pending forever. Same pattern as `services/p2p.ts`; shorter, because
+ * Home/Trade await this before they can show any market.
+ */
+const ISSUER_TIMEOUT_MS = 10_000;
+
+async function issuerFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ISSUER_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (e) {
+    if (controller.signal.aborted) throw new Error('issuer request timed out');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Deposit address for this account. Only the issuer API can attribute a
+ * deposit (per-user address), so there is no static fallback: `null` means the
+ * page must not offer a deposit.
  */
 export async function getDepositAddress(
   account: string,
@@ -110,18 +142,39 @@ export async function getDepositAddress(
 ): Promise<DepositAddress | null> {
   const s = getBridgeSettings();
   if (s.apiUrl) {
-    const res = await fetch(
+    const res = await issuerFetch(
       `${trimBase(s.apiUrl)}/deposit-address?account=${encodeURIComponent(account)}`
         + `&assetId=${encodeURIComponent(assetId)}`,
       { headers: authHeaders(s.apiToken) }
     );
-    if (!res.ok) throw new Error(`Deposit address API HTTP ${res.status}`);
+    if (!res.ok) {
+      // Surface the issuer's reason (e.g. "static EVM deposits are not
+      // creditable: enable per-user"), not just an HTTP status the user cannot
+      // act on.
+      let detail = '';
+      try {
+        const body = (await res.json()) as { error?: string };
+        detail = typeof body.error === 'string' ? body.error.trim() : '';
+      } catch {
+        /* no JSON body */
+      }
+      throw new Error(detail || `Deposit address API HTTP ${res.status}`);
+    }
     const body = (await res.json()) as { address?: string; memo?: string };
     if (body.address) {
-      return { address: body.address, memo: body.memo || undefined, source: 'api' };
+      // Validate (and normalize to EIP-55) before the caller can render it as
+      // a QR/copy target. A poisoned or malformed allocation must fail here,
+      // not send funds to a string the user cannot verify.
+      const address = requireAddress(body.address);
+      return { address, memo: body.memo || undefined, source: 'api' };
     }
+    return null;
   }
-  return s.issuerAddress ? { address: s.issuerAddress, source: 'static' } : null;
+  // No API: there is no per-user address, and the issuer no longer credits a
+  // shared/static address (an ERC-20 transfer carries no memo, so it cannot
+  // be attributed). Returning a static address here would show a QR and let
+  // the user send USDT that is never credited — fail closed instead.
+  return null;
 }
 
 /** Issuer-reported deposit status; an unconfigured API simply returns none. */
@@ -131,7 +184,7 @@ export async function getBridgeDeposits(
 ): Promise<BridgeDeposit[]> {
   const s = getBridgeSettings();
   if (!s.apiUrl) return [];
-  const res = await fetch(
+  const res = await issuerFetch(
     `${trimBase(s.apiUrl)}/deposits?account=${encodeURIComponent(account)}`
       + `&assetId=${encodeURIComponent(assetId)}`,
     { headers: authHeaders(s.apiToken) }
@@ -163,7 +216,7 @@ export interface IssuerAsset {
 export async function getIssuerAssets(): Promise<IssuerAsset[]> {
   const s = getBridgeSettings();
   if (!s.apiUrl) return [];
-  const res = await fetch(`${trimBase(s.apiUrl)}/assets`, { headers: authHeaders(s.apiToken) });
+  const res = await issuerFetch(`${trimBase(s.apiUrl)}/assets`, { headers: authHeaders(s.apiToken) });
   if (!res.ok) throw new Error(`Issuer assets API HTTP ${res.status}`);
   const body = (await res.json()) as { items?: IssuerAsset[] };
   return (body.items ?? []).filter(

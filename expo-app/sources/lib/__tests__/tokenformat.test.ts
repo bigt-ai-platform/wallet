@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { formatTokenAmount, orderPriceDecimals, orderRawEncodable, orderRawTotal, parseTokenAmount } from '../tokenformat';
+import {
+  ORDER_MAX_RAW,
+  formatTokenAmount,
+  orderPriceDecimals,
+  orderRawEncodable,
+  orderRawTotal,
+  parseTokenAmount,
+  toRawOrderValue,
+} from '../tokenformat';
 
 describe('tokenformat', () => {
   it('formatTokenAmount trims trailing zeros like Java MonetaryFormat', () => {
@@ -28,14 +36,29 @@ describe('tokenformat', () => {
     expect(orderPriceDecimals(2, 'usdt')).toBe(8);
   });
 
-  it('rejects raw order fields the JS-number SDK cannot encode exactly', () => {
-    const max = BigInt(Number.MAX_SAFE_INTEGER);
+  it('parses the Java decimal-string money form exactly', () => {
+    expect(toRawOrderValue('123456789012345678901234567890')).toBe(123456789012345678901234567890n);
+    expect(toRawOrderValue(42)).toBe(42n);
+    expect(toRawOrderValue(42n)).toBe(42n);
+    expect(toRawOrderValue('')).toBe(0n);
+    expect(toRawOrderValue(undefined)).toBe(0n);
+  });
+
+  it('accepts every raw order field inside the OrderLimits bound', () => {
     // 10 USDT per whole zero-decimal token → 10 USDT (6dp) for one unit.
     const price = 10n * 10n ** 12n;
     expect(orderRawTotal(price, 1n, 0, 'usdt')).toBe(10n ** 7n);
     expect(orderRawEncodable(price, 1n, 0, 'usdt')).toBe(true);
-    expect(orderRawEncodable(max + 1n, 1n, 0, 'usdt')).toBe(false);
-    expect(orderRawEncodable(max, max, 0, 'usdt')).toBe(false);
+
+    // The v3 field is 32 unsigned bytes, so a value above 2^53 is valid.
+    const aboveLong = 1n << 200n;
+    expect(orderRawEncodable(aboveLong, 1n, 0, 'bc')).toBe(true);
+    expect(orderRawEncodable(ORDER_MAX_RAW, 1n, 0, 'bc')).toBe(true);
+
+    expect(orderRawEncodable(0n, 1n, 0, 'usdt')).toBe(false);
+    expect(orderRawEncodable(ORDER_MAX_RAW + 1n, 1n, 0, 'usdt')).toBe(false);
+    expect(orderRawEncodable(1n, ORDER_MAX_RAW + 1n, 0, 'usdt')).toBe(false);
+    expect(orderRawEncodable(ORDER_MAX_RAW, ORDER_MAX_RAW, 0, 'usdt')).toBe(false);
   });
 
   it('round-trips formatTokenAmount', () => {

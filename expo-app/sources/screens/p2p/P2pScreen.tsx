@@ -16,18 +16,36 @@ import { CloseIcon, HelpIcon, SearchIcon } from '@/components/Icons';
 import PhoneVerifyCard from './PhoneVerifyCard';
 import { p2pPdfUrl, tzRegion } from '@/lib/docs';
 import { deviceVerifyDue } from '@/lib/p2pDeviceRead';
+import {
+  instructionsVisibility,
+  localInstructionsDeadline,
+  monotonicNow,
+  toCachedInstructions,
+  type CachedInstructions,
+} from '@/lib/p2pInstructions';
 import { p2pIdentityFromWallet, shortDid } from '@/lib/p2pIdentity';
 import { formatDateTimeZone } from '@/lib/timeformat';
 import { exceedsBalance, findBalance, amountToRaw, perUnitPrice, totalAmount, sellerEscrowDeposit } from '@/lib/p2pBalance';
 import { checkP2pFill, filterP2pOrders } from '@/lib/p2pOrderBook';
+import { mergeSwaps } from '@/lib/p2pSwapMerge';
 import { railLabel } from '@/lib/p2pRails';
 import { P2P_BIG_FEE, escrowDepositFee } from 'p2p-protocol';
-import { txFeeRaw } from '@/lib/txFee';
+import { txFeeAmount, txFeeRaw } from '@/lib/txFee';
+import { formatTokenAmount } from '@/lib/tokenformat';
 import { BIG_TOKEN, includeNativeBig } from '@/lib/tokenSearch';
 import { buildEscrowSighash, escrowVault, signEscrow, vaultEnginePubkey, vaultMatchesAddress, type EscrowHistoryOutput } from '@/lib/p2pEscrow';
 import { httpService } from '@/services/http';
-import { payOnLayer0 } from '@/services/transaction';
+import { broadcastLayer0Fee, broadcastPreparedLayer0, prepareLayer0Payment } from '@/services/transaction';
+import {
+  clearEscrowFunding,
+  escrowHistoryLookup,
+  loadEscrowFunding,
+  resolveEscrowFunding,
+  saveEscrowFunding,
+} from '@/services/p2pEscrowFunding';
 import type { TokenItem, WalletAccountItem } from '@/types/api';
+/** A shareable instruction-read outcome: callers decide whether to notify. */
+type InstructionLoadResult = { ok: boolean; error?: string; discarded?: boolean };
 import {
   cancelOrder, confirmPayment, cosignEscrow, createOrder, escrowContext, fetchInstructions, getCapabilities,
   getMyProfiles, getSwap, listOpenOrders, matchOrder, mySwaps, openDispute, p2pConfigured, presignEscrow,
@@ -109,7 +127,26 @@ export default function P2pScreen() {
     const timer = setTimeout(() => setNotice(null), 10000);
     return () => clearTimeout(timer);
   }, [notice]);
-  const [instructions, setInstructions] = React.useState<Record<string, P2pPaymentInstructions>>({});
+  const [instructions, setInstructions] = React.useState<Record<string, CachedInstructions>>({});
+  /** swapId → a user-initiated instruction read is in flight (button state only). */
+  const [instructionLoading, setInstructionLoading] = React.useState<Record<string, boolean>>({});
+  /**
+   * Bumped on every suspension. Cards use it to revalidate a stale copy once
+   * per suspension — including when the screen remounts after an unlock.
+   */
+  const [suspensionEpoch, setSuspensionEpoch] = React.useState(0);
+  /**
+   * Suspension generation. Every request captures it and a response whose
+   * generation is stale is dropped — a fetch that began before the app was
+   * suspended must never repopulate a payable panel afterwards.
+   */
+  const instructionLifecycle = React.useRef(0);
+  /** swapId → the in-flight read (dedupes a resume, a retry and a double tap). */
+  const instructionReads = React.useRef(
+    new Map<string, Promise<InstructionLoadResult>>(),
+  );
+  /** swapId → token of the current manual load (guards its own cleanup). */
+  const instructionLoadTokens = React.useRef<Record<string, object>>({});
 
   // BIG is the market base on wallet.bigt.ai/p2p: sellers list BIG, buyers pay
   // fiat and receive BIG. Default fiat is CNY on the WeChat rail.
@@ -196,13 +233,76 @@ export default function P2pScreen() {
     [keyHex, keyType],
   );
 
+  /**
+   * Wallet lifecycle. A request or state row from one wallet must never apply
+   * to another: the ref is the authoritative identity for every guard, and a
+   * switch to a **different** wallet clears wallet-scoped state and invalidates
+   * in-flight work. A lock/unlock of the same wallet keeps the scoped state so
+   * the stale copy on the cards can be revalidated on return.
+   */
+  const walletDidRef = React.useRef<string | null>(null);
+  /**
+   * Last wallet that was actually unlocked. A lock sets `identity` to null but
+   * must not make the app forget which wallet owned the cached swaps: the same
+   * wallet then unlocks again (keep the stale copy for revalidation), whereas a
+   * different wallet must clear it. Resetting this on lock would miss the
+   * A → locked → B sequence and leave A's payable QR on B's screen.
+   */
+  const lastWalletDid = React.useRef<string | null>(null);
+  /** Bumped on every wallet switch so a profile read for the old one is dropped. */
+  const profileLoad = React.useRef({ generation: 0 });
+  React.useEffect(() => {
+    const did = identity?.did ?? null;
+    walletDidRef.current = did;
+    // Locked: keep the scoped state and the last non-null identity. The next
+    // unlock decides whether this is the same wallet or a switch.
+    if (!did) return;
+    const switched =
+      !!lastWalletDid.current && lastWalletDid.current !== did;
+    lastWalletDid.current = did;
+    if (!switched) return;
+    swapsLoad.current.generation += 1;
+    instructionLifecycle.current += 1;
+    instructionReads.current.clear();
+    instructionLoadTokens.current = {};
+    profileLoad.current.generation += 1;
+    setSwaps([]);
+    setInstructions({});
+    setInstructionLoading({});
+    // Collection details are wallet-scoped: a form left over from A must never
+    // be saved as B's WeChat/Alipay account.
+    setProfiles([]);
+    setProfileName('');
+    setProfileAccount('');
+    setProfileBank('');
+  }, [identity?.did]);
+
   const loadOrders = React.useCallback(async () => {
     setOrders(await listOpenOrders());
   }, []);
 
+  /**
+   * The swap list is safety state (status, dispute, arbitration outcome), so a
+   * late response must not move a swap backwards: only the newest load may
+   * replace membership/order, and a still-successful superseded load may only
+   * advance content (higher `seq` wins).
+   */
+  const swapsLoad = React.useRef({ generation: 0 });
   const loadSwaps = React.useCallback(async () => {
-    if (!identity) { setSwaps([]); return; }
-    setSwaps(await mySwaps(identity));
+    if (!identity) {
+      setSwaps([]);
+      return;
+    }
+    const did = identity.did;
+    // A stale caller captured before a wallet switch must not even request.
+    if (walletDidRef.current && walletDidRef.current !== did) return;
+    const generation = ++swapsLoad.current.generation;
+    const list = await mySwaps(identity);
+    if (walletDidRef.current && walletDidRef.current !== did) return;
+    const newest = swapsLoad.current.generation === generation;
+    setSwaps((prev) =>
+      mergeSwaps(prev, list, { replaceMembership: newest }),
+    );
   }, [identity]);
 
   // Advisory balances for the sell form (L0 + the active L1 chain, matching the
@@ -262,6 +362,35 @@ export default function P2pScreen() {
     };
   }, [identity, tab, refreshSilently]);
 
+  // A suspended app can lose elapsed time (a monotonic clock may stall) and its
+  // wall clock may be corrected; no cached payment deadline survives that
+  // untouched. Mark every cached destination stale so the panel hides the
+  // account/QR, clear the in-flight reads (a new life starts fresh) and let
+  // each pending card revalidate on resume.
+  React.useEffect(() => {
+    if (!identity || !p2pConfigured()) return undefined;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') return;
+      instructionLifecycle.current += 1;
+      setSuspensionEpoch(instructionLifecycle.current);
+      instructionReads.current.clear();
+      // A read invalidated by the suspension must not keep its button state
+      // until it settles: the buyer needs Retry immediately on return.
+      instructionLoadTokens.current = {};
+      setInstructionLoading({});
+      setInstructions((m) => {
+        let changed = false;
+        const next: Record<string, CachedInstructions> = {};
+        for (const [swapId, ins] of Object.entries(m)) {
+          next[swapId] = ins.stale ? ins : { ...ins, stale: true };
+          if (next[swapId] !== ins) changed = true;
+        }
+        return changed ? next : m;
+      });
+    });
+    return () => sub.remove();
+  }, [identity]);
+
   // Capability report (public, unsigned) once at mount. getCapabilities()
   // resolves null rather than throwing, so an older engine without
   // /capabilities keeps the screen exactly as before.
@@ -296,10 +425,20 @@ export default function P2pScreen() {
 
   const loadProfiles = React.useCallback(async () => {
     if (!identity) { setProfiles([]); return; }
+    const did = identity.did;
+    // A stale caller captured before a wallet switch must not even request.
+    if (walletDidRef.current && walletDidRef.current !== did) return;
+    const generation = ++profileLoad.current.generation;
     try {
       const list = await getMyProfiles(identity);
+      // A late response for wallet A must never fill wallet B's collection form.
+      if (profileLoad.current.generation !== generation) return;
+      if (walletDidRef.current && walletDidRef.current !== did) return;
+      if (lastWalletDid.current && lastWalletDid.current !== did) return;
       setProfiles(list);
     } catch {
+      if (profileLoad.current.generation !== generation) return;
+      if (walletDidRef.current && walletDidRef.current !== did) return;
       setProfiles([]);
     }
   }, [identity]);
@@ -535,19 +674,122 @@ export default function P2pScreen() {
     }
   };
 
+  /**
+   * Read this swap's instructions and cache them with a locally derived
+   * deadline. Deduped per swap; a response from before a suspension is dropped;
+   * the network result is shared but **notification is the caller's choice**, so
+   * a silent resume read never swallows a manual Retry's error.
+   */
+  const loadInstructions = React.useCallback(
+    (
+      id: P2pIdentity,
+      swapId: string,
+      opts: { silent?: boolean } = {},
+    ): Promise<InstructionLoadResult> => {
+      const existing = instructionReads.current.get(swapId);
+      if (existing) return existing;
+      // A stale caller captured before a wallet switch must not even request.
+      if (walletDidRef.current && walletDidRef.current !== id.did)
+        return Promise.resolve({ ok: false, discarded: true });
+      // Never start a read in the background: a request that spans a suspension
+      // must not later satisfy the foreground revalidation.
+      const appState = AppState.currentState;
+      if (appState && appState !== 'active')
+        return Promise.resolve({ ok: true, discarded: true });
+      const generation = instructionLifecycle.current;
+      /** Still the same app life, wallet and foreground when the answer arrived? */
+      const current = () =>
+        generation === instructionLifecycle.current &&
+        (!walletDidRef.current || walletDidRef.current === id.did) &&
+        (!AppState.currentState || AppState.currentState === 'active');
+      const run = (async (): Promise<InstructionLoadResult> => {
+        let result: InstructionLoadResult;
+        try {
+          // Anchor the deadline translation at the request, not the response:
+          // the panel may only expire early, never late. Both a monotonic and a
+          // wall anchor are kept, so a clock change cannot extend the window and
+          // deep sleep (which can stall a monotonic clock) cannot keep it open.
+          const requestedAtWall = Date.now();
+          const requestedAtMono = monotonicNow();
+          const ins = await fetchInstructions(id, swapId);
+          // A suspension (or any backgrounded moment) since the request makes
+          // the elapsed time unknown: drop it rather than repopulate the panel.
+          if (!current()) return { ok: true, discarded: true };
+          const deadline = localInstructionsDeadline({
+            payBy: ins.payBy,
+            serverNow: ins.serverNow,
+            serverNowMs: ins.serverNowMs,
+            requestedAtWall,
+            requestedAtMono,
+          });
+          // Whitelisted copy: a response field named `deadline` is ignored, and
+          // the local one is always set (undefined when the engine clock is
+          // unusable → the retry state, never an untrusted device clock).
+          setInstructions((m) => ({
+            ...m,
+            [swapId]: toCachedInstructions(ins, deadline),
+          }));
+          result = { ok: true };
+        } catch (err) {
+          // A late failure of a discarded read must not paint an error over a
+          // newer retry's valid instructions.
+          if (!current()) return { ok: false, discarded: true };
+          result = {
+            ok: false,
+            error: err instanceof Error ? err.message : t('p2p.actionFailed'),
+          };
+        }
+        // The list refresh is a separate operation: its failure must not turn a
+        // successfully loaded destination into an error for the buyer.
+        if (result.ok && !opts.silent) await loadSwaps().catch(() => undefined);
+        return result;
+      })();
+      instructionReads.current.set(swapId, run);
+      void run.finally(() => {
+        if (instructionReads.current.get(swapId) === run)
+          instructionReads.current.delete(swapId);
+      });
+      return run;
+    },
+    [loadSwaps, t],
+  );
+
   const showInstructions = async (swap: P2pSwap) => {
     const id = requireIdentity();
     if (!id) return;
-    setBusy(true);
+    // Loading is tracked per swap: an instruction read must never disable the
+    // signed actions (above all "I have paid", which may be the buyer's only
+    // recourse just before the window closes).
+    const token = {};
+    instructionLoadTokens.current[swap.swapId] = token;
+    setInstructionLoading((m) => ({ ...m, [swap.swapId]: true }));
     try {
-      const ins = await fetchInstructions(id, swap.swapId);
-      setInstructions((m) => ({ ...m, [swap.swapId]: ins }));
-      await loadSwaps();
-    } catch (e) {
-      setNotice({ ok: false, text: e instanceof Error ? e.message : t('p2p.actionFailed') });
+      const result = await loadInstructions(id, swap.swapId);
+      if (!result.ok && !result.discarded) {
+        setNotice({
+          ok: false,
+          text: result.error ?? t('p2p.actionFailed'),
+        });
+      }
     } finally {
-      setBusy(false);
+      // Only this load may clear its own flag: a read invalidated by a
+      // suspension is cleared immediately, and a newer retry owns the button.
+      if (instructionLoadTokens.current[swap.swapId] === token) {
+        delete instructionLoadTokens.current[swap.swapId];
+        setInstructionLoading((m) => {
+          const next = { ...m };
+          delete next[swap.swapId];
+          return next;
+        });
+      }
     }
+  };
+
+  /** Resume revalidation: silent, deduped, and never blocks signed actions. */
+  const revalidateInstructions = (swap: P2pSwap) => {
+    const id = requireIdentity();
+    if (!id) return;
+    void loadInstructions(id, swap.swapId, { silent: true });
   };
 
   const submitPaid = async (swap: P2pSwap) => {
@@ -647,9 +889,10 @@ export default function P2pScreen() {
   };
 
   /** escrow_lock, then arm the settlement hook (presign both spend paths). */
-  const lockAndPresign = async (swap: P2pSwap, txHashArg?: string) => {
+  const lockAndPresign = async (swap: P2pSwap, txHashArg?: string): Promise<boolean> => {
     const id = requireIdentity();
-    if (!id) return;
+    if (!id) return false;
+    let lockOk = false;
     setBusy(true);
     try {
       const txHash = (txHashArg ?? txHashes[swap.swapId] ?? '').trim();
@@ -673,6 +916,7 @@ export default function P2pScreen() {
         }
       }
       if (lastLockError) throw lastLockError;
+      lockOk = true;
       // Always attempt the presign: the engine rejects it when it has no chain
       // client, and an old `/capabilities` (or a failed fetch) must not leave a
       // freshly locked escrow unarmed. Retry because the app's selected L0 node
@@ -700,6 +944,34 @@ export default function P2pScreen() {
       await reload();
       setBusy(false);
     }
+    return lockOk;
+  };
+
+  /** Poll a broadcast funding tx until L0 reports CONFIRMED. */
+  const waitForFundingConfirmed = async (txHash: string): Promise<boolean> => {
+    for (let i = 0; i < 50; i += 1) {
+      const st = await httpService.getTransactionStatus(txHash).catch(() => null);
+      if (!!st?.success && String(st.data?.status ?? '').toUpperCase() === 'CONFIRMED') return true;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    return false;
+  };
+
+  /** A successful history read, or an explicit "unavailable" (never "empty"). */
+  const lookupEscrowFunding = async (
+    address: string,
+    tokenId: string,
+    minRaw: bigint,
+  ) => {
+    try {
+      const res = await httpService.getOutputsHistory({ toAddress: address });
+      return escrowHistoryLookup(res, tokenId, minRaw);
+    } catch (e) {
+      return {
+        state: 'unavailable' as const,
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
   };
 
   /**
@@ -718,44 +990,115 @@ export default function P2pScreen() {
       setNotice({ ok: false, text: t('p2p.actionFailed') });
       return;
     }
-    const balances = await httpService
-      .getBalancesForKeys(signingKeys(unlocked))
-      .catch(() => null);
-    const l0 = balances?.success && balances.data ? balances.data : l0Balances;
-    const item = findBalance(l0, { tokenId: swap.giveToken, tokenName: swap.giveToken });
     const giveAmount = swap.giveAmount ?? '';
-    // The escrow spend burns the BIG fee out of the locked UTXO
-    // (`escrowSpendAmount`), so the seller locks the advertised amount plus the
-    // fee and the buyer receives exactly `giveAmount`.
-    const deposit = sellerEscrowDeposit(giveAmount, swap.giveToken, item?.tokenid, item?.tokenname);
-    const raw = item && giveAmount ? amountToRaw(giveAmount, item.decimals) : null;
-    const depositRaw = item && deposit ? amountToRaw(deposit, item.decimals) : null;
-    if (!item || raw === null || depositRaw === null) {
-      setNotice({
-        ok: false,
-        text: t('p2p.overBalance', { amount: `0 ${swap.giveToken}` }),
-      });
-      return;
-    }
     // A previous click may already have funded the escrow (the send succeeds
-    // even if the lock step times out). Reuse that payment — never send twice.
-    // The advertised amount is enough to reuse: a deposit made before this fee
-    // rule holds exactly that much, and one escrow outpoint is spent at
-    // settlement, so re-sending would only strand the first UTXO.
-    const already = await fundedEscrowTx(swap.escrowAddress, item.tokenid, raw);
-    if (already) setTxHashes((m) => ({ ...m, [swap.swapId]: already }));
+    // even if the lock step times out). Resume that broadcast — never send a
+    // second payment — BEFORE requiring a current token balance: after a full
+    // send the balance is (temporarily) zero while the transfer is in flight.
+    const saved = loadEscrowFunding(id.did, swap.swapId);
+    let already = saved?.txHash || null;
+    let tokenId = saved?.tokenId || swap.giveToken || '';
+    let deposit = sellerEscrowDeposit(giveAmount, swap.giveToken, tokenId);
+    let depositRaw = saved?.amountRaw ? BigInt(saved.amountRaw) : null;
+    let item: WalletAccountItem | null = null;
+    let l0: WalletAccountItem[] = l0Balances;
 
+    if (!already && saved) {
+      // A legacy pre-broadcast record has no hash. Only a verified history read
+      // may decide that it never made it on chain; unavailable = fail closed.
+      const lookup = await lookupEscrowFunding(
+        saved.escrowAddress, saved.tokenId, BigInt(saved.amountRaw),
+      );
+      const decision = resolveEscrowFunding(saved, lookup);
+      if (decision.action === 'refuse') {
+        setNotice({ ok: false, text: `${t('p2p.actionFailed')}: ${decision.error}` });
+        return;
+      }
+      if (decision.action === 'resume') {
+        already = decision.txHash;
+        saveEscrowFunding({
+          walletDid: id.did,
+          swapId: swap.swapId,
+          txHash: already,
+          escrowAddress: saved.escrowAddress,
+          tokenId: saved.tokenId,
+          amountRaw: saved.amountRaw,
+        });
+      }
+    }
+
+    if (!already) {
+      const balances = await httpService
+        .getBalancesForKeys(signingKeys(unlocked))
+        .catch(() => null);
+      l0 = balances?.success && balances.data ? balances.data : l0Balances;
+      item = findBalance(l0, { tokenId: swap.giveToken, tokenName: swap.giveToken });
+      const raw = item && giveAmount ? amountToRaw(giveAmount, item.decimals) : null;
+      deposit = sellerEscrowDeposit(giveAmount, swap.giveToken, item?.tokenid, item?.tokenname);
+      depositRaw = item && deposit ? amountToRaw(deposit, item.decimals) : null;
+      if (!item || raw === null || depositRaw === null) {
+        setNotice({
+          ok: false,
+          text: t('p2p.overBalance', { amount: `0 ${swap.giveToken}` }),
+        });
+        return;
+      }
+      tokenId = item.tokenid;
+      const lookup = await lookupEscrowFunding(swap.escrowAddress, tokenId, raw);
+      const decision = resolveEscrowFunding(saved && !saved.txHash ? saved : null, lookup);
+      if (decision.action === 'refuse') {
+        setNotice({
+          ok: false,
+          text: `${t('p2p.actionFailed')}: ${decision.error}`,
+        });
+        return;
+      }
+      if (decision.action === 'resume') {
+        already = decision.txHash;
+        saveEscrowFunding({
+          walletDid: id.did,
+          swapId: swap.swapId,
+          txHash: already,
+          escrowAddress: swap.escrowAddress,
+          tokenId,
+          amountRaw: depositRaw.toString(),
+        });
+      }
+    }
+
+    if (already) {
+      setTxHashes((m) => ({ ...m, [swap.swapId]: already! }));
+      // A non-BIG funding attempt also has a separate BIG fee transaction. If
+      // the principal was accepted but that fee broadcast was lost, re-submit
+      // the same signed fee (same hash) while resuming the principal.
+      if (saved?.feeRawTx) {
+        void broadcastLayer0Fee(saved.feeRawTx).catch(() => { /* poll decides */ });
+      }
+    }
+    const fundingFee = txFeeAmount(0);
+    const isBig = tokenId.trim().toLowerCase() === 'bc';
+    const totalDebit = isBig && depositRaw !== null && item
+      ? `${formatTokenAmount(depositRaw + txFeeRaw(0), item.decimals)} BIG`
+      : `${deposit} ${swap.giveToken} + ${fundingFee} BIG`;
     const approved = await confirmImportant({
       subtitle: t('p2p.aFundLock'),
       reason: already
-        ? t('p2p.aLock') + ` ${swap.escrowAddress}`
-        : `${deposit} ${swap.giveToken} → ${swap.escrowAddress}`,
+        ? `${t('p2p.aLock')} ${swap.escrowAddress}\n${already}`
+        // The sheet must show the full destination, the extra funding fee and
+        // the total debit — not only the advertised escrow amount.
+        : `${deposit} ${swap.giveToken} → ${swap.escrowAddress}\n`
+          + `${t('transaction.networkFee', { fee: fundingFee, token: 'BIG' })}\n`
+          + t('transaction.totalDebit', { total: totalDebit, token: '' }).trim(),
     });
     if (!approved) { setNotice({ ok: false, text: t('confirm.cancelled') }); return; }
     setBusy(true);
     try {
       let txHash = already;
       if (!txHash) {
+        if (!item || depositRaw === null) {
+          setNotice({ ok: false, text: t('p2p.overBalance', { amount: `0 ${swap.giveToken}` }) });
+          return;
+        }
         const rawOf = (it: WalletAccountItem | null): bigint | null => {
           if (!it) return null;
           try {
@@ -791,8 +1134,11 @@ export default function P2pScreen() {
           setNotice({ ok: false, text: t('transaction.insufficientFee') });
           return;
         }
-        setNotice({ ok: true, text: t('p2p.fundingEscrow', { amount: deposit, token: swap.giveToken }) });
-        txHash = await payOnLayer0({
+        // Build and SIGN first, persist the transaction identity, and only
+        // then broadcast. If the node accepts the transfer but the response (or
+        // the separate BIG fee submission) is lost, the next tap resumes this
+        // exact hash instead of signing and sending a second payment.
+        const prepared = await prepareLayer0Payment({
           privateKeyHex: unlocked.wallet.privateKey,
           keyType: unlocked.wallet.keyType,
           keys: signingKeys(unlocked),
@@ -800,21 +1146,40 @@ export default function P2pScreen() {
           amount: depositRaw,
           tokenId: item.tokenid,
         });
+        saveEscrowFunding({
+          walletDid: id.did,
+          swapId: swap.swapId,
+          txHash: prepared.txHash,
+          rawTx: prepared.rawTx,
+          ...(prepared.fee ? { feeTxHash: prepared.fee.txHash, feeRawTx: prepared.fee.rawTx } : {}),
+          escrowAddress: swap.escrowAddress,
+          tokenId: item.tokenid,
+          amountRaw: depositRaw.toString(),
+        });
+        setNotice({ ok: true, text: t('p2p.fundingEscrow', { amount: deposit, token: swap.giveToken }) });
+        txHash = await broadcastPreparedLayer0(prepared);
+        saveEscrowFunding({
+          walletDid: id.did,
+          swapId: swap.swapId,
+          txHash,
+          rawTx: prepared.rawTx,
+          ...(prepared.fee ? { feeTxHash: prepared.fee.txHash, feeRawTx: prepared.fee.rawTx } : {}),
+          escrowAddress: swap.escrowAddress,
+          tokenId: item.tokenid,
+          amountRaw: depositRaw.toString(),
+        });
         setTxHashes((m) => ({ ...m, [swap.swapId]: txHash! }));
-        // The engine accepts only a CONFIRMED funding tx; poll L0 before locking.
-        let confirmed = false;
-        for (let i = 0; i < 50 && !confirmed; i += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 3000));
-          const st = await httpService.getTransactionStatus(txHash).catch(() => null);
-          confirmed = !!st?.success && String(st.data?.status ?? '').toUpperCase() === 'CONFIRMED';
-        }
-        if (!confirmed) {
-          setNotice({ ok: false, text: t('p2p.fundPending', { hash: txHash }) });
-          return;
-        }
       }
       if (!txHash) { setNotice({ ok: false, text: t('p2p.actionFailed') }); return; }
-      await lockAndPresign(swap, txHash);
+      // The engine accepts only a CONFIRMED funding tx; poll L0 before locking.
+      // A saved hash resumes this same poll — it never triggers a new send.
+      const confirmed = await waitForFundingConfirmed(txHash);
+      if (!confirmed) {
+        setNotice({ ok: false, text: t('p2p.fundPending', { hash: txHash }) });
+        return;
+      }
+      const locked = await lockAndPresign(swap, txHash);
+      if (locked) clearEscrowFunding(id.did, swap.swapId);
     } catch (e) {
       setNotice({ ok: false, text: e instanceof Error ? e.message : t('p2p.actionFailed') });
     } finally {
@@ -823,26 +1188,6 @@ export default function P2pScreen() {
     }
   };
 
-  /** A confirmed, unspent escrow output already covering this swap's amount. */
-  const fundedEscrowTx = async (address: string, tokenId: string, minRaw: bigint): Promise<string | null> => {
-    const res = await httpService.getOutputsHistory({ toAddress: address }).catch(() => null);
-    const rows = res?.success && res.data ? (res.data as any[]) : [];
-    for (const u of rows) {
-      if (u.spent === true || u.confirmed === false) continue;
-      const coin = u.value;
-      const value = coin && typeof coin === 'object' ? coin.value : coin;
-      const token = u.tokenId ?? u.tokenid ?? (coin && typeof coin === 'object' ? coin.tokenHex : undefined);
-      if (String(token ?? '').toLowerCase() !== tokenId.toLowerCase()) continue;
-      try {
-        if (BigInt(String(value ?? '0')) >= minRaw) {
-          return String(u.hashHex ?? u.txhash ?? '') || null;
-        }
-      } catch {
-        /* malformed row: keep looking */
-      }
-    }
-    return null;
-  };
 
   /** Buyer: repair the release address when the engine lost it (old rebuild). */
   const fixReceiveAddress = async (swap: P2pSwap, address: string) => {
@@ -1437,6 +1782,9 @@ export default function P2pScreen() {
                 onPresign={() => presignNow(sw)}
                 onCancel={() => runTransition(sw, 'cancel')}
                 onInstructions={() => showInstructions(sw)}
+                onRevalidate={() => revalidateInstructions(sw)}
+                instructionsBusy={!!instructionLoading[sw.swapId]}
+                suspensionEpoch={suspensionEpoch}
                 onPaid={() => submitPaid(sw)}
                 onConfirm={() => confirmReceived(sw)}
                 onDispute={() => doDispute(sw)}
@@ -1490,39 +1838,119 @@ function Field({ label, value, onChange, placeholder, keyboardType, mono, testID
   );
 }
 
-function SwapCard({ swap, myDid, busy, txHash, onTxHash, txId, onTxId, onCopy, defaultReceiveAddress, onFixAddress, onLock, onFundLock, onExpire, onRefund, onRelease, onPresign, onCancel, onInstructions, onPaid, onConfirm, onDispute, onVerify, instruction, index, autoReleaseOn }: {
-  swap: P2pSwap; myDid?: string; busy: boolean; txHash: string; onTxHash: (v: string) => void;
+function SwapCard({ swap, myDid, busy, instructionsBusy, suspensionEpoch, txHash, onTxHash, txId, onTxId, onCopy, defaultReceiveAddress, onFixAddress, onLock, onFundLock, onExpire, onRefund, onRelease, onPresign, onCancel, onInstructions, onRevalidate, onPaid, onConfirm, onDispute, onVerify, instruction, index, autoReleaseOn }: {
+  swap: P2pSwap; myDid?: string; busy: boolean; instructionsBusy: boolean; suspensionEpoch: number; txHash: string; onTxHash: (v: string) => void;
   txId: string; onTxId: (v: string) => void; onCopy: (v: string) => void;
   defaultReceiveAddress: string; onFixAddress: (address: string) => void;
   onLock: () => void; onFundLock: () => void; onExpire: () => void; onRefund: () => void;
   onRelease: () => void; onPresign: () => void; onCancel: () => void;
-  onInstructions: () => void; onPaid: () => void; onConfirm: () => void; onDispute: () => void;
+  onInstructions: () => void; onRevalidate: () => void; onPaid: () => void; onConfirm: () => void; onDispute: () => void;
   onVerify: () => void;
-  instruction?: P2pPaymentInstructions; index: number; autoReleaseOn: P2pAutoReleasePolicy;
+  instruction?: CachedInstructions; index: number; autoReleaseOn: P2pAutoReleasePolicy;
 }) {
   const { t } = useTranslation();
   const { theme } = useUnistyles();
   const [recvDraft, setRecvDraft] = React.useState(defaultReceiveAddress);
+  // The resume revalidation needs the latest handler without re-subscribing on
+  // every parent render.
+  const onRevalidateRef = React.useRef(onRevalidate);
+  React.useEffect(() => { onRevalidateRef.current = onRevalidate; });
   const isSeller = !!myDid && swap.sellerDid === myDid;
   const isBuyer = !!myDid && swap.buyerDid === myDid;
   const isParty = isSeller || isBuyer;
   const cny = isCnyRail(swap.wantRail);
   const st = swap.status;
+  // The engine refuses confirm over an open dispute or a refund arbitration
+  // (`frozen`), so the action must not be offered there.
+  const confirmFrozen =
+    (!!swap.dispute && swap.dispute !== 'RESOLVED') || swap.disputeOutcome === 'refund';
   // The seller funds `giveAmount` + the BIG escrow-spend fee so the buyer
   // receives the full amount (the spend burns the fee out of the UTXO).
   const deposit = sellerEscrowDeposit(swap.giveAmount ?? '', swap.giveToken);
   const depositFee = escrowDepositFee(swap.giveToken);
   // Re-render once a minute so the delayed-release action appears without a
-  // manual refresh.
-  const [now, setNow] = React.useState(() => Date.now());
+  // manual refresh. Times are read at render (not from state): a response that
+  // lands just after the deadline must render as expired immediately.
+  const [, setClockTick] = React.useState(0);
+  const now = Date.now();
+  const nowMono = monotonicNow();
   React.useEffect(() => {
     if (!(isBuyer && cny)) return;
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    const timer = setInterval(() => setClockTick((n) => n + 1), 60_000);
     return () => clearInterval(timer);
   }, [isBuyer, cny]);
+  // A payment deadline must not wait for the once-a-minute re-render: re-render
+  // at the earliest of the two device deadlines (re-arming if the timer fires a
+  // hair early), and again on foreground (timers do not run while suspended).
+  React.useEffect(() => {
+    const deadline = instruction?.deadline;
+    if (!deadline) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      const remaining = Math.min(
+        deadline.monoMs - monotonicNow(),
+        deadline.wallMs - Date.now(),
+      );
+      // A malformed cached deadline is already rendered as the retry state;
+      // never arm a timer with NaN (setTimeout would fire continuously).
+      if (!Number.isFinite(remaining)) return;
+      if (remaining <= 0) {
+        setClockTick((n) => n + 1);
+        return;
+      }
+      timer = setTimeout(arm, Math.min(remaining, 2_000_000_000));
+    };
+    arm();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [instruction?.deadline?.monoMs, instruction?.deadline?.wallMs]);
+  React.useEffect(() => {
+    // Only cards that actually hold payment details need the foreground check
+    // (one listener per payable swap, not per swap in the list).
+    if (!instruction) return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      setClockTick((n) => n + 1);
+      // The app may have been suspended since this copy was fetched, so its
+      // deadline must be revalidated before it is shown again. The silent path
+      // does not block signed actions; a failed refetch leaves the entry stale
+      // → the retry state (never a payable QR).
+      if (st === 'PAYMENT_PENDING') onRevalidateRef.current();
+    });
+    return () => sub.remove();
+  }, [instruction, st]);
+  // A card that mounts with a stale copy (for example after an encrypted wallet
+  // was unlocked and this screen remounted) revalidates once per suspension —
+  // but only while the app is active. A read must never start in the background
+  // and later pass for a foreground check.
+  const revalidatedEpoch = React.useRef(0);
+  React.useEffect(() => {
+    if (!instruction?.stale) return;
+    if (st !== 'PAYMENT_PENDING') return;
+    if (revalidatedEpoch.current === suspensionEpoch) return;
+    const appState = AppState.currentState;
+    if (appState && appState !== 'active') return;
+    revalidatedEpoch.current = suspensionEpoch;
+    onRevalidateRef.current();
+  }, [instruction?.stale, st, suspensionEpoch]);
   // Optional evidence only: a buyer on a readable rail, after the seller is
   // overdue on the release, or while a dispute is open.
   const canDeviceVerify = isBuyer && deviceVerifyDue(swap, 'buyer', now);
+  // The engine refuses to re-serve instructions past payBy and on a frozen
+  // swap; the cached copy the screen already has must behave the same way. The
+  // deadline is the dual-clock one translated at request time, so neither a
+  // clock change nor a suspended device can extend it.
+  const instructionsState = instruction
+    ? instructionsVisibility({
+        deadline: instruction.deadline,
+        stale: instruction.stale,
+        status: st,
+        frozen: confirmFrozen,
+        nowMono,
+        nowWall: now,
+      })
+    : 'payable';
 
   return (
     <View style={s.card} testID={`p2p-swap-${index}`}>
@@ -1587,15 +2015,43 @@ function SwapCard({ swap, myDid, busy, txHash, onTxHash, txId, onTxId, onCopy, d
       {isBuyer && instruction && (st === 'PAYMENT_PENDING' || st === 'PAYMENT_CLAIMED') ? (
         <View style={s.instructions} testID={`p2p-swap-${index}-instructions-panel`}>
           <Text style={s.instructionsTitle}>{t('p2p.instructionsTitle')}</Text>
-          <Text style={s.instrLine}>{t('p2p.profileName')}: {instruction.accountName}</Text>
-          <Text style={s.instrLine}>
-            {instruction.bankName ? `${t('p2p.profileBank')}: ${instruction.bankName} · ` : ''}
-            {t('p2p.profileAccount')}: {instruction.account}
-          </Text>
-          <Text style={s.instrAmount}>{instruction.amount} {instruction.currency}</Text>
-          <Text style={s.instrLine}>{t('p2p.remark')}: {instruction.remark}</Text>
-          <Text style={s.sub}>{t('p2p.payBy')}: {formatDateTimeZone(instruction.payBy)}</Text>
-          {instruction.qr ? <Image source={{ uri: instruction.qr }} style={s.instrQr} /> : null}
+          {/* Past payBy the sweep may refund at any moment, and a dispute
+              freezes the trade: never invite a new payment in either case. A
+              buyer who already claimed keeps the details (their claim is what
+              matters then). */}
+          {instructionsState === 'paused' ? (
+            <Text style={s.warn} testID={`p2p-swap-${index}-instructions-paused`}>{t('p2p.instructionsPaused')}</Text>
+          ) : instructionsState === 'invalid' ? (
+            <>
+              <Text style={s.warn} testID={`p2p-swap-${index}-instructions-invalid`}>{t('p2p.instructionsUnavailable')}</Text>
+              {/* The cached copy is unusable, so "refresh the swap list" cannot
+                  recover it: refetch this swap's instructions explicitly. */}
+              <Action
+                label={t('p2p.aInstructions')}
+                color={theme.colors.accent.emerald}
+                onPress={onInstructions}
+                disabled={instructionsBusy}
+                testID={`p2p-swap-${index}-instructions-retry`}
+              />
+            </>
+          ) : instructionsState === 'expired' ? (
+            <>
+              <Text style={s.warn} testID={`p2p-swap-${index}-instructions-expired`}>{t('p2p.instructionsExpired')}</Text>
+              <Text style={s.sub}>{t('p2p.payBy')}: {formatDateTimeZone(instruction.payBy)}</Text>
+            </>
+          ) : (
+            <>
+              <Text style={s.instrLine}>{t('p2p.profileName')}: {instruction.accountName}</Text>
+              <Text style={s.instrLine}>
+                {instruction.bankName ? `${t('p2p.profileBank')}: ${instruction.bankName} · ` : ''}
+                {t('p2p.profileAccount')}: {instruction.account}
+              </Text>
+              <Text style={s.instrAmount}>{instruction.amount} {instruction.currency}</Text>
+              <Text style={s.instrLine}>{t('p2p.remark')}: {instruction.remark}</Text>
+              <Text style={s.sub}>{t('p2p.payBy')}: {formatDateTimeZone(instruction.payBy)}</Text>
+              {instruction.qr ? <Image source={{ uri: instruction.qr }} style={s.instrQr} /> : null}
+            </>
+          )}
         </View>
       ) : null}
 
@@ -1644,7 +2100,11 @@ function SwapCard({ swap, myDid, busy, txHash, onTxHash, txId, onTxId, onCopy, d
           {st === 'ESCROW_LOCKED' || st === 'PAYMENT_PENDING' ? (
             <Action label={t('p2p.aExpire')} color={theme.colors.accent.red} onPress={onExpire} disabled={busy} testID={`p2p-swap-${index}-expire`} />
           ) : null}
-          {cny && st === 'PAYMENT_CLAIMED' ? (
+          {/* The seller may confirm as soon as the money is visible on their
+              own statement — the buyer's “I have paid” claim is not required
+              (`POST /swaps/:id/confirm` accepts PAYMENT_PENDING, and that is
+              the rescue hatch for a paid-but-unclaimed transfer). */}
+          {cny && !confirmFrozen && (st === 'PAYMENT_CLAIMED' || st === 'PAYMENT_PENDING') ? (
             <>
               <Text style={s.warn} testID={`p2p-swap-${index}-confirm-warn`}>{t('p2p.confirmWarn')}</Text>
               <Action label={t('p2p.aConfirm')} color={theme.colors.accent.emerald} onPress={onConfirm} disabled={busy} testID={`p2p-swap-${index}-confirm`} />
@@ -1668,7 +2128,7 @@ function SwapCard({ swap, myDid, busy, txHash, onTxHash, txId, onTxId, onCopy, d
 
       {isBuyer && st === 'ESCROW_LOCKED' ? (
         <View style={s.actions}>
-          <Action label={t('p2p.aInstructions')} color={theme.colors.accent.emerald} onPress={onInstructions} disabled={busy} testID={`p2p-swap-${index}-instructions`} />
+          <Action label={t('p2p.aInstructions')} color={theme.colors.accent.emerald} onPress={onInstructions} disabled={instructionsBusy} testID={`p2p-swap-${index}-instructions`} />
           <Action label={t('p2p.aCancel')} color={theme.colors.text.secondary} onPress={onCancel} disabled={busy} testID={`p2p-swap-${index}-cancel`} />
         </View>
       ) : null}
@@ -1691,7 +2151,7 @@ function SwapCard({ swap, myDid, busy, txHash, onTxHash, txId, onTxId, onCopy, d
         <View>
           {!instruction ? (
             <View style={s.actions}>
-              <Action label={t('p2p.aInstructions')} color={theme.colors.accent.emerald} onPress={onInstructions} disabled={busy} testID={`p2p-swap-${index}-instructions`} />
+              <Action label={t('p2p.aInstructions')} color={theme.colors.accent.emerald} onPress={onInstructions} disabled={instructionsBusy} testID={`p2p-swap-${index}-instructions`} />
             </View>
           ) : null}
           <Field label={t('p2p.txId')} value={txId} onChange={onTxId} testID={`p2p-swap-${index}-txid`} />

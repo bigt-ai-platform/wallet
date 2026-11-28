@@ -44,8 +44,27 @@ export function orderPriceDecimals(quoteDecimals: number, quoteTokenId: string):
   return quoteDecimals + orderPriceShift(quoteTokenId);
 }
 
-/** The SDK serializes order longs through a JS `number`. */
-const MAX_SIGNED_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+/**
+ * The single ORDER numeric bound (Java `OrderLimits`): every raw order amount
+ * and price is `1 .. 2^256-1`, the same bound the v3 wire field carries.
+ */
+export const ORDER_MAX_RAW = (1n << 256n) - 1n;
+
+/**
+ * Parse a raw order value exactly. The Java API serializes money as a decimal
+ * string (`BigInteger`); an older server may still send a JSON number.
+ */
+export function toRawOrderValue(value: string | number | bigint | null | undefined): bigint {
+  if (value === null || value === undefined) return 0n;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? BigInt(Math.trunc(value)) : 0n;
+  }
+  const text = value.trim();
+  // Display helper: a malformed server value renders as zero rather than
+  // crashing the screen. Order submission uses `parseTokenAmount`, not this.
+  return /^-?[0-9]+$/.test(text) ? BigInt(text) : 0n;
+}
 
 /** The raw quote amount the SDK will compute for a price/quantity pair. */
 export function orderRawTotal(
@@ -59,10 +78,10 @@ export function orderRawTotal(
 }
 
 /**
- * True when every raw field the SDK will convert to `number` is exactly
- * representable. The SDK checks the total against MAX_SAFE_INTEGER; price and
- * quantity are converted with `Number(...)` without a check, so reject them
- * before approval rather than signing a rounded order.
+ * True when every raw field is inside the on-chain ORDER bound (`OrderLimits`:
+ * `1 .. 2^256-1`). The v3 payload carries the fields as fixed 32-byte
+ * unsigned values and the SDK keeps them as `bigint` end to end, so a value
+ * above 2^53 no longer has to be rejected.
  */
 export function orderRawEncodable(
   priceRaw: bigint,
@@ -71,9 +90,9 @@ export function orderRawEncodable(
   quoteTokenId: string,
 ): boolean {
   if (priceRaw <= 0n || amountRaw <= 0n) return false;
-  if (priceRaw > MAX_SIGNED_INTEGER || amountRaw > MAX_SIGNED_INTEGER) return false;
+  if (priceRaw > ORDER_MAX_RAW || amountRaw > ORDER_MAX_RAW) return false;
   const total = orderRawTotal(priceRaw, amountRaw, tokenDecimals, quoteTokenId);
-  return total >= 1n && total <= MAX_SIGNED_INTEGER;
+  return total >= 1n && total <= ORDER_MAX_RAW;
 }
 
 /**

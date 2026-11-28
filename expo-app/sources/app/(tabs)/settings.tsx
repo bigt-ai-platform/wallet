@@ -87,7 +87,6 @@ export default function SettingsScreen() {
   const [ethNetwork, setEthNetworkState] = React.useState(() => getEthSettings().network);
   const [ethRpc, setEthRpcState] = React.useState(() => getEthSettings().rpcUrl);
   const bridgeSettings = React.useMemo(() => getBridgeSettings(), []);
-  const [bridgeIssuer, setBridgeIssuer] = React.useState(bridgeSettings.issuerAddress);
   const [bridgeApi, setBridgeApi] = React.useState(bridgeSettings.apiUrl);
   const [bridgeMin, setBridgeMin] = React.useState(bridgeSettings.minUsdt);
   // Operator config, not a user setting: collapsed by default and normally
@@ -153,7 +152,6 @@ export default function SettingsScreen() {
     setEthNetwork(ethNetwork);
     setEthRpcUrl(ethRpc);
     setBridgeSettings({
-      issuerAddress: bridgeIssuer,
       apiUrl: bridgeApi,
       minUsdt: bridgeMin,
     });
@@ -313,9 +311,6 @@ export default function SettingsScreen() {
           <TextInput style={s.input} value={bridgeApi} onChangeText={setBridgeApi}
             placeholder={t('settings.bridgeApiPh')} placeholderTextColor={s.placeholder.color}
             autoCapitalize="none" autoCorrect={false} keyboardType="url" testID="bridge-api-input" />
-          <TextInput style={s.input} value={bridgeIssuer} onChangeText={setBridgeIssuer}
-            placeholder={t('settings.bridgeIssuerPh')} placeholderTextColor={s.placeholder.color}
-            autoCapitalize="none" autoCorrect={false} testID="bridge-issuer-input" />
           <TextInput style={s.input} value={bridgeMin} onChangeText={setBridgeMin}
             placeholder={t('settings.bridgeMinPh')} placeholderTextColor={s.placeholder.color}
             keyboardType="decimal-pad" testID="bridge-min-input" />

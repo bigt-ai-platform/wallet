@@ -1055,7 +1055,7 @@ export class HttpService {
    * Get the full open-order book for a market (L1 `getOrders`). The server
    * expects the plural `tokenids` array; the legacy singular `tokenid` is
    * silently treated as an empty filter. `tokennames` carries the metadata
-   * decimals used to scale the raw long price/amount fields.
+   * decimals used to scale the raw price/amount fields (decimal strings).
    */
   async getOrderBook(tokenId?: string): Promise<ApiResponse<OrderBookData>> {
     const response = await this.requestL1<any>(
@@ -1194,6 +1194,31 @@ export class HttpService {
    * can have different decimals and a different id (USDT@BIG is decimals 0,
    * the wrapped USDT is decimals 6). Fall back to L1 for native quotes (CNY).
    */
+  /**
+   * Exact token-id lookup across the same providers as
+   * {@link findExchangeToken}. No symbol matching: an issuer-backed market must
+   * bind to the canonical token, not to whatever shares its name.
+   */
+  async findExchangeTokenById(tokenid: string): Promise<TokenItem | undefined> {
+    const wanted = (tokenid ?? '').trim();
+    if (!wanted) return undefined;
+    for (const search of [
+      this.searchExchangeTokensOnL0.bind(this),
+      this.searchExchangeTokens.bind(this),
+    ]) {
+      try {
+        const res = await search(wanted);
+        const hit = res.success && res.data
+          ? res.data.find((tk) => tk.tokenid === wanted)
+          : undefined;
+        if (hit) return hit;
+      } catch {
+        // Try the next provider.
+      }
+    }
+    return undefined;
+  }
+
   async findExchangeToken(name: string): Promise<TokenItem | undefined> {
     return findExchangeTokenIn(name, [
       this.searchExchangeTokensOnL0.bind(this),

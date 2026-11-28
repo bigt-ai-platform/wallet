@@ -23,9 +23,12 @@ interface Ticker {
 }
 
 /** Compact number for the value column: up to 6 decimals, thousands grouped. */
-function fmtNumber(v: number): string {
-  if (!Number.isFinite(v)) return '0';
-  return v.toLocaleString(undefined, { maximumFractionDigits: 6 });
+function fmtNumber(v: number | string | bigint): string {
+  // Raw order money arrives as a decimal string (BigInteger); display values
+  // are numbers, so parse before formatting.
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return '0';
+  return n.toLocaleString(undefined, { maximumFractionDigits: 6 });
 }
 
 /**

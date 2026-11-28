@@ -8,7 +8,9 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useWallet } from '@/state/wallet';
 import ExternalAssetsCard from '@/components/ExternalAssetsCard';
 import { httpService } from '@/services/http';
-import { BC_DECIMALS, decimalsFor, orderPriceDecimals, shortTokenId } from '@/lib/tokenformat';
+import { getIssuerAssets } from '@/services/ethBridge';
+import { discoverIssuerQuotes } from '@/lib/issuerQuote';
+import { BC_DECIMALS, decimalsFor, orderPriceDecimals, shortTokenId, toRawOrderValue } from '@/lib/tokenformat';
 import {
   BellIcon, ChartIcon, MarketIcon, QrScanIcon, SearchIcon, SendIcon, SwapIcon,
 } from '@/components/Icons';
@@ -20,10 +22,11 @@ import { markSystemMessagesRead } from '@/services/systemMessages';
  *  24h-ago price and the 24h traded quantity the L1 adds for a market row. */
 interface TickerRow {
   tokenid?: string;
-  price?: number;
-  executedQuantity?: number;
-  lastdayprice?: number;
-  lastdayQuantity?: number;
+  /** Raw money: the Java API sends BigInteger as a decimal string. */
+  price?: string | number;
+  executedQuantity?: string | number;
+  lastdayprice?: string | number;
+  lastdayQuantity?: string | number;
   inserttime?: number;
 }
 
@@ -49,8 +52,8 @@ interface QuickAction {
   route: string;
 }
 
-const toHuman = (raw: number | undefined, decimals: number): number =>
-  (Number(raw) || 0) / Math.pow(10, decimals);
+const toHuman = (raw: string | number | bigint | null | undefined, decimals: number): number =>
+  Number(toRawOrderValue(raw)) / Math.pow(10, decimals);
 
 function fmtPrice(v: number): string {
   if (!Number.isFinite(v) || v === 0) return '0';
@@ -103,14 +106,21 @@ export default function HomeScreen() {
 
   const load = React.useCallback(async () => {
     try {
-      // Quote bases: BC plus the fixed USDT/CNY tokens when the L1 has them.
+      // Quote bases: BC plus the issuer-backed stablecoins. A symbol the issuer
+      // publishes resolves by canonical token id, so a same-named token cannot
+      // supply the prices shown here.
       const bases: { id: string; name: string; decimals: number }[] = [
         { id: 'bc', name: 'BC', decimals: BC_DECIMALS },
       ];
-      for (const symbol of ['USDT', 'CNY']) {
-        const tk = await httpService.findExchangeToken(symbol);
-        if (tk?.tokenid && !bases.some((b) => b.id === tk.tokenid)) {
-          bases.push({ id: tk.tokenid, name: symbol, decimals: tk.decimals ?? 0 });
+      const quotes = await discoverIssuerQuotes({
+        symbols: ['USDT', 'CNY'],
+        loadIssuerAssets: getIssuerAssets,
+        findById: (tokenid) => httpService.findExchangeTokenById(tokenid),
+        findByName: (symbol) => httpService.findExchangeToken(symbol),
+      });
+      for (const quote of quotes) {
+        if (!bases.some((b) => b.id === quote.tokenid)) {
+          bases.push({ id: quote.tokenid, name: quote.tokenname, decimals: quote.decimals ?? 0 });
         }
       }
       const names: Record<string, { tokenname?: string; decimals?: number }> = {};

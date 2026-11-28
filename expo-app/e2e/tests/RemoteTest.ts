@@ -9,9 +9,20 @@ import { TokenIndexResponse } from "bigt-ai-ts/dist/net/bigt-ai/response/TokenIn
 import { OkHttp3Util } from "bigt-ai-ts/dist/net/bigt-ai/utils/OkHttp3Util";
 import { Json } from "bigt-ai-ts/dist/net/bigt-ai/utils/Json";
 import { WalletUtil } from "bigt-ai-ts/dist/net/bigt-ai/utils/WalletUtil";
+
+/** Reconstruct the Java test keys: a 32-byte fixture is a seed, not a
+ *  serialized ML-DSA private key (decoding it raw is truncated). */
+export function createKeyFromHex(hex: string): PQKey {
+  const bytes = new Uint8Array(Utils.HEX.decode(hex));
+  if (bytes.length >= 64) return PQKey.fromKeyMaterial(bytes);
+  const padded = new Uint8Array(64);
+  padded.set(bytes, 0);
+  return PQKey.fromKeyMaterial(padded);
+}
+
 export abstract class RemoteTest {
   public objectMapper = new ObjectMapper();
-  public contextRoot = "http://localhost:8088/";
+  public contextRoot = process.env.TEST_CONTEXT_ROOT || "http://localhost:8088/";
 
   /*
    * default wallet which has key testpriv and yuanTokenPriv
@@ -44,9 +55,13 @@ export abstract class RemoteTest {
   }
 
   public setUp() {
+    // Matches Java RemoteTest.setUp and the package remote suite: the genesis
+    // signer is ML-DSA-87 seeded with 32 bytes of 0x01. A 32-byte hex fixture
+    // passed to the serialized-key decoder is truncated, so never reconstruct
+    // this key from `testPriv`.
     this.wallet = Wallet.fromKeysURL(
       this.networkParameters,
-      [PQKey.fromPrivateKey(Utils.HEX.decode(RemoteTest.testPriv))],
+      [PQKey.fromMLDSA(new Uint8Array(32).fill(0x01))],
       this.contextRoot
     );
   }

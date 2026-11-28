@@ -18,7 +18,7 @@ import {
 import { TokenType } from "bigt-ai-ts/dist/net/bigt-ai/core/TokenType";
 import { ReqCmd } from "bigt-ai-ts/dist/net/bigt-ai/params/ReqCmd";
 import { GetOutputsResponse } from "bigt-ai-ts/dist/net/bigt-ai/response/GetOutputsResponse";
-import { RemoteTest } from "./RemoteTest";
+import { RemoteTest, createKeyFromHex } from "./RemoteTest";
 import { MemoInfo } from "bigt-ai-ts/dist/net/bigt-ai/core/MemoInfo";
 import { OkHttp3Util } from "bigt-ai-ts/dist/net/bigt-ai/utils/OkHttp3Util";
 import { WalletUtil } from "bigt-ai-ts/dist/net/bigt-ai/utils/WalletUtil";
@@ -38,9 +38,7 @@ class RemoteFromAddressTests extends RemoteTest {
   userkeys: PQKey[] = [];
 
   public async testUserpay() {
-    this.tokenid = PQKey.fromPrivateKey(
-      Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv),
-    ).getPublicKeyAsHex();
+    this.tokenid = createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv).getPublicKeyAsHex();
 
     // Use test wallet seeds instead of hardcoded keys
     this.userkeys = getAllUserKeys();
@@ -56,7 +54,7 @@ class RemoteFromAddressTests extends RemoteTest {
 
     await this.payBigTo(
       [
-        PQKey.fromPrivateKey(Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv)),
+        createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv),
         ...this.userkeys,
       ],
       CoinConstants.FEE_DEFAULT.getValue() * BigInt(1000) * BigInt(10000),
@@ -68,11 +66,11 @@ class RemoteFromAddressTests extends RemoteTest {
     // Now create yuanWallet after token creation so it can access the created tokens
     this.yuanWallet = await Wallet.fromKeysURL(
       this.networkParameters,
-      [PQKey.fromPrivateKey(Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv))],
+      [createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv)],
       this.contextRoot,
     );
     this.checkBalance(NetworkParameters.BIGT_AI_TOKENID_STRING, [
-      PQKey.fromPrivateKey(Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv)),
+      createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv),
     ]);
     this.checkBalance(NetworkParameters.BIGT_AI_TOKENID_STRING, [
       this.userkeys[0],
@@ -193,9 +191,7 @@ class RemoteFromAddressTests extends RemoteTest {
 
   public async testTokens() {
     const domain = "";
-    const fromPrivate = PQKey.fromPrivateKey(
-      Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv),
-    );
+    const fromPrivate = createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv);
 
     await this.testCreateMultiSigToken(
       fromPrivate,
@@ -245,9 +241,7 @@ class RemoteFromAddressTests extends RemoteTest {
   }
 
   public getAddress(): PQAddress {
-    return PQKey.fromPrivateKey(
-      Utils.HEX.decode(RemoteFromAddressTests.yuanTokenPriv),
-    ).toAddressWithParams(this.networkParameters);
+    return createKeyFromHex(RemoteFromAddressTests.yuanTokenPriv).toAddressWithParams(this.networkParameters);
   }
 
   // create a token with multi sign
@@ -275,7 +269,7 @@ class RemoteFromAddressTests extends RemoteTest {
         TokenType.currency,
         this.tokenid,
       );
-      const signkey = PQKey.fromPrivateKey(Utils.HEX.decode(RemoteTest.testPriv));
+      const signkey = createKeyFromHex(RemoteTest.testPriv);
       await this.wallet.multiSign(this.tokenid, signkey, null);
     }
   }

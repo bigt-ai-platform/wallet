@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   MARKETS,
   MAX_ORDER_RAW,
-  checkLongBounds,
+  checkOrderBounds,
   defaultMarketFor,
   findMarket,
-  fitsLong,
+  fitsOrderRaw,
   marketsFor,
   maxDisplayAmount,
   maxDisplayPrice,
@@ -53,15 +53,18 @@ describe('market definitions', () => {
   });
 });
 
-describe('long ceilings', () => {
+describe('order ceilings', () => {
   it('uses shift 0 for bc and 6 for every token quote', () => {
     expect(orderPriceDecimals(6, 'bc')).toBe(6);
     expect(orderPriceDecimals(6, 'hkd')).toBe(12);
     expect(orderPriceDecimals(6, 'usd')).toBe(12);
   });
 
+  it('uses the shared OrderLimits bound (2^256-1), not a long', () => {
+    expect(MAX_ORDER_RAW).toBe((1n << 256n) - 1n);
+  });
+
   it('keeps a 6-decimal asset far below the amount ceiling', () => {
-    // 9.22e18 raw / 1e6 = 9.22e12 whole units.
     expect(maxDisplayAmount(6)).toBe(MAX_ORDER_RAW / 1_000_000n);
     expect(maxDisplayAmount(6)).toBeGreaterThan(9_000_000_000_000n);
   });
@@ -72,13 +75,15 @@ describe('long ceilings', () => {
     expect(ceiling).toBeGreaterThan(30_000n); // ETH ~30k HKD is representable
   });
 
-  it('rejects raw values that overflow the on-chain long', () => {
-    expect(fitsLong(0n)).toBe(true);
-    expect(fitsLong(MAX_ORDER_RAW)).toBe(true);
-    expect(fitsLong(MAX_ORDER_RAW + 1n)).toBe(false);
-    expect(fitsLong(-1n)).toBe(false);
-    expect(checkLongBounds(MAX_ORDER_RAW + 1n, 'price')).toBe('errPrice');
-    expect(checkLongBounds(MAX_ORDER_RAW + 1n, 'amount')).toBe('errAmount');
-    expect(checkLongBounds(10n, 'amount')).toBeNull();
+  it('rejects raw values outside 1 .. 2^256-1', () => {
+    expect(fitsOrderRaw(0n)).toBe(false);
+    expect(fitsOrderRaw(1n)).toBe(true);
+    expect(fitsOrderRaw(1n << 200n)).toBe(true); // above the old long ceiling
+    expect(fitsOrderRaw(MAX_ORDER_RAW)).toBe(true);
+    expect(fitsOrderRaw(MAX_ORDER_RAW + 1n)).toBe(false);
+    expect(fitsOrderRaw(-1n)).toBe(false);
+    expect(checkOrderBounds(MAX_ORDER_RAW + 1n, 'price')).toBe('errPrice');
+    expect(checkOrderBounds(MAX_ORDER_RAW + 1n, 'amount')).toBe('errAmount');
+    expect(checkOrderBounds(10n, 'amount')).toBeNull();
   });
 });

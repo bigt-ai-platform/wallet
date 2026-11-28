@@ -418,10 +418,18 @@ async function signLocalInputs(tx: any, signKey: ECKey | PQKey): Promise<void> {
  * key is PQ, so it selects across every key and signs each input with its owner.
  * Change returns to the key that owned the first selected BIG input.
  */
-async function submitBigFee(params: {
+/** A signed L0 payment ready to broadcast (fee transaction optional). */
+export interface PreparedLayer0Payment {
+  txHash: string;
+  rawTx: string;
+  /** Separate BIG fee transaction for a non-BIG transfer. */
+  fee?: { txHash: string; rawTx: string };
+}
+
+async function buildBigFee(params: {
   netParams: NetworkParameters;
   tagged: Array<{ row: any; key: SigningKey }>;
-}): Promise<string> {
+}): Promise<{ txHash: string; rawTx: string }> {
   const { netParams, tagged } = params;
   const bigId = NetworkParameters.BIGT_AI_TOKENID_STRING;
   const fee = Coin.FEE_DEFAULT.getValue();
@@ -460,11 +468,7 @@ async function submitBigFee(params: {
     selected.map(({ key }) => keyFromPrivateKey(key.privateKeyHex, key.keyType))
   );
 
-  const result = await broadcastTransaction(bytesToHex(tx.bitcoinSerialize()));
-  if (!result.success) {
-    throw new Error(result.error || i18n.t('errors.broadcast'));
-  }
-  return tx.getHash().toString();
+  return { txHash: tx.getHash().toString(), rawTx: bytesToHex(tx.bitcoinSerialize()) };
 }
 
 /**
@@ -481,7 +485,7 @@ async function submitBigFee(params: {
  * old EC address that still holds BIG, plus the new PQ key). Each input is
  * signed with its owner and change returns to the first selected input's owner.
  */
-export async function payOnLayer0(params: {
+export async function prepareLayer0Payment(params: {
   privateKeyHex: string;
   keyType?: 'PQ' | 'EC';
   toAddress: string;
@@ -490,7 +494,7 @@ export async function payOnLayer0(params: {
   memo?: string;
   /** Every key of the wallet; defaults to the single key above. */
   keys?: SigningKey[];
-}): Promise<string> {
+}): Promise<PreparedLayer0Payment> {
   const { privateKeyHex, keyType, toAddress, amount, tokenId, memo } = params;
   const netParams = getNetParams();
 
@@ -549,19 +553,53 @@ export async function payOnLayer0(params: {
   // 4. Sign each input with its owner.
   await signInputsWithOwners(tx, owners);
 
-  // 5. Broadcast the raw transaction to the L0 server.
-  const txHex = bytesToHex(tx.bitcoinSerialize());
-  const broadcastResult = await broadcastTransaction(txHex);
+  return {
+    txHash: tx.getHash().toString(),
+    rawTx: bytesToHex(tx.bitcoinSerialize()),
+    // A non-BIG transfer still owes the BIG fee: sign it now too, so the whole
+    // payment (principal + fee) has a durable identity before any broadcast.
+    ...(!isBig ? { fee: await buildBigFee({ netParams, tagged }) } : {}),
+  };
+}
+
+/** Broadcast a previously prepared payment. Re-broadcasting the same bytes is
+ *  harmless (same transaction hash); callers persist the identity first. */
+export async function broadcastPreparedLayer0(payment: PreparedLayer0Payment): Promise<string> {
+  const broadcastResult = await broadcastTransaction(payment.rawTx);
   if (!broadcastResult.success) {
     throw new Error(broadcastResult.error || i18n.t('errors.broadcast'));
   }
-
-  // 6. A non-BIG transfer still owes the BIG fee: submit it as its own tx.
-  if (!isBig) {
-    await submitBigFee({ netParams, tagged });
+  if (payment.fee) {
+    const feeResult = await broadcastTransaction(payment.fee.rawTx);
+    if (!feeResult.success) {
+      throw new Error(feeResult.error || i18n.t('errors.broadcast'));
+    }
   }
+  return payment.txHash;
+}
 
-  return tx.getHash().toString();
+/** Re-submit a prepared fee transaction. The same bytes are the same tx, so a
+ *  duplicate response is harmless; used when a resumed funding attempt had its
+ *  principal accepted but the separate BIG fee submission failed. */
+export async function broadcastLayer0Fee(rawTx: string): Promise<void> {
+  const result = await broadcastTransaction(rawTx);
+  // An already-known transaction may be rejected as a duplicate by some nodes.
+  if (!result.success && !/exist|known|duplicate/i.test(result.error || '')) {
+    throw new Error(result.error || i18n.t('errors.broadcast'));
+  }
+}
+
+export async function payOnLayer0(params: {
+  privateKeyHex: string;
+  keyType?: 'PQ' | 'EC';
+  toAddress: string;
+  amount: bigint;
+  tokenId: string;
+  memo?: string;
+  /** Every key of the wallet; defaults to the single key above. */
+  keys?: SigningKey[];
+}): Promise<string> {
+  return broadcastPreparedLayer0(await prepareLayer0Payment(params));
 }
 
 /**
@@ -725,6 +763,12 @@ export async function payOnLayer1(params: {
   memo?: string;
   /** Every key of a multi-key wallet (L1 funds may sit on any of them). */
   keys?: SigningKey[];
+  /**
+   * Called with the signed transaction identity *before* it is submitted.
+   * Callers persist the hash here so a lost response/reload resumes it instead
+   * of sending a second transfer.
+   */
+  beforeBroadcast?: (payment: { txHash: string; rawTx: string }) => void | Promise<void>;
 }): Promise<string> {
   const { privateKeyHex, keyType, l1Url, toAddress, amount, tokenId, memo } = params;
   const netParams = getNetParams();
@@ -739,16 +783,29 @@ export async function payOnLayer1(params: {
   const giveMoneyResult = new Map<string, bigint>();
   giveMoneyResult.set(toAddress, amount);
 
-  const tx = await wallet.payToList(
-    null,
-    giveMoneyResult,
-    hexToBytes(tokenId),
-    memo || ''
-  );
+  // Build and sign without submitting, so the outpoint is durable before the
+  // broadcast. `payToList` combines both steps and cannot report the signed tx.
+  const coinList = await wallet.calculateAllSpendCandidates(null, false);
+  const built = await (wallet as unknown as {
+    payToListTransaction: (
+      aesKey: unknown,
+      gifts: Map<string, bigint>,
+      token: Uint8Array,
+      memo: string,
+      candidates: unknown[],
+    ) => Promise<[any, unknown[]]>;
+  }).payToListTransaction(null, giveMoneyResult, hexToBytes(tokenId), memo || '', coinList);
+  const tx = built?.[0];
   if (!tx) {
     throw new Error(i18n.t('errors.createL1Tx'));
   }
-  return tx.getHash().toString();
+  const txHash = tx.getHash().toString();
+  await params.beforeBroadcast?.({
+    txHash,
+    rawTx: bytesToHex(tx.bitcoinSerialize()),
+  });
+  await wallet.submitTransaction(tx);
+  return txHash;
 }
 
 /**

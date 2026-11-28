@@ -7,15 +7,16 @@
  *
  * `NetworkParameters.getOrderPriceShift` returns **0** when the quote is `bc`
  * and **6** for every other quote, so no chain change is needed to add a
- * market. What the chain *does* constrain is the width of the `long` fields
- * (`OrderOpenInfo.offerValue` / `targetValue` / `price`); helpers below make
- * that ceiling explicit instead of letting it overflow at runtime.
+ * market. What the chain *does* constrain is the width of the order money
+ * fields (`OrderOpenInfo.offerValue` / `targetValue` / `price`): the v3 wire
+ * field is an unsigned 256-bit value (`1 .. 2^256-1`); helpers below make that
+ * ceiling explicit instead of letting it overflow at runtime.
  *
  * Launch set: five fiat-quoted pairs plus the `bc` pairs (design §4.1). Depth
  * beats breadth — do not grow this by cartesian product.
  */
 
-import { orderPriceShift } from './tokenformat';
+import { ORDER_MAX_RAW, orderPriceShift } from './tokenformat';
 
 /** Quote ids are external-asset ids, or `bc` for the native token. */
 export type QuoteId = 'hkd' | 'usd' | 'bc';
@@ -76,10 +77,10 @@ export function defaultMarketFor(assetId: string): MarketDefinition | undefined 
 }
 
 /**
- * The `long` ceiling for every order field (`offerValue`, `targetValue`,
- * `price` are signed 64-bit in `OrderOpenInfo`).
+ * The ceiling for every order field (`offerValue`, `targetValue`, `price`):
+ * the Java `OrderLimits` bound, `2^256-1`, matching the 32-byte v3 wire field.
  */
-export const MAX_ORDER_RAW = (1n << 63n) - 1n;
+export const MAX_ORDER_RAW = ORDER_MAX_RAW;
 
 /** Raw order price already carries `10^(assetDecimals + shift)`. */
 export function orderPriceDecimals(assetDecimals: number, quote: QuoteId | string): number {
@@ -96,16 +97,16 @@ export function maxDisplayPrice(decimals: number, quote: QuoteId | string): bigi
   return MAX_ORDER_RAW / 10n ** BigInt(orderPriceDecimals(decimals, quote));
 }
 
-/** True when a raw value still fits the on-chain `long`. */
-export function fitsLong(raw: bigint): boolean {
-  return raw >= 0n && raw <= MAX_ORDER_RAW;
+/** True when a raw value is a valid on-chain ORDER value (`1 .. 2^256-1`). */
+export function fitsOrderRaw(raw: bigint): boolean {
+  return raw > 0n && raw <= MAX_ORDER_RAW;
 }
 
 /**
  * Guard for call sites that build raw values from user input. Returns a stable
  * error code ('errAmount' | 'errPrice') or null.
  */
-export function checkLongBounds(raw: bigint, kind: 'amount' | 'price'): string | null {
-  if (fitsLong(raw)) return null;
+export function checkOrderBounds(raw: bigint, kind: 'amount' | 'price'): string | null {
+  if (fitsOrderRaw(raw)) return null;
   return kind === 'amount' ? 'errAmount' : 'errPrice';
 }

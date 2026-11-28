@@ -35,9 +35,12 @@ beforeEach(() => {
 });
 
 describe('USDT bridge settings', () => {
-  it('is unconfigured when neither a default nor an override exists', () => {
+  it('is unconfigured without the issuer API, even with a legacy address', () => {
     expect(isBridgeConfigured()).toBe(false);
     expect(getBridgeSettings()).toEqual({ apiUrl: '', issuerAddress: '', minUsdt: '', apiToken: '' });
+    // A stored shared address cannot attribute a deposit, so it is not "configured".
+    mocks.defaults.issuerAddress = '0x1111111111111111111111111111111111111111';
+    expect(isBridgeConfigured()).toBe(false);
   });
 
   it('uses the build-time defaults without any user input', () => {
@@ -86,8 +89,61 @@ describe('USDT bridge settings', () => {
     expect(result?.address).toBe('0x1111111111111111111111111111111111111111');
     expect(fetchMock).toHaveBeenCalledWith(
       'https://issuer.example/deposit-address?account=l1-account&assetId=usdt',
-      { headers: { authorization: 'Bearer secret' } },
+      // A bounded `signal` is added so a stalled issuer cannot hang a screen.
+      expect.objectContaining({ headers: { authorization: 'Bearer secret' } }),
     );
+    vi.unstubAllGlobals();
+  });
+
+  it('rejects a malformed or poisoned deposit address before it can be copied', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    for (const address of ['not-an-address', '0x1234', '0x52908400098527886E0F7030069857D2E4169Ee7']) {
+      vi.stubGlobal('fetch', vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ address }),
+      })));
+      await expect(getDepositAddress('l1-account', 'usdt')).rejects.toThrow();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('normalizes a valid deposit address to its EIP-55 form', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ address: '0x52908400098527886e0f7030069857d2e4169ee7' }),
+    })));
+    await expect(getDepositAddress('l1-account', 'usdt'))
+      .resolves.toMatchObject({ address: '0x52908400098527886E0F7030069857D2E4169EE7' });
+    vi.unstubAllGlobals();
+  });
+
+  it('surfaces the issuer reason when no deposit address can be handed out', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ error: 'static EVM deposits are not creditable: enable per-user' }),
+    })));
+
+    await expect(getDepositAddress('l1-account', 'usdt'))
+      .rejects.toThrow(/enable per-user/);
+    vi.unstubAllGlobals();
+  });
+
+  it('never hands out the static issuer address, which the issuer cannot credit', async () => {
+    // A shared ERC-20 address has no memo, so a deposit there has no attributable
+    // owner. Showing it would let the user send USDT that is never credited.
+    mocks.defaults.issuerAddress = '0x1111111111111111111111111111111111111111';
+    await expect(getDepositAddress('l1-account', 'usdt')).resolves.toBeNull();
+
+    // The API answering without an address is the same case.
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({}),
+    })));
+    await expect(getDepositAddress('l1-account', 'usdt')).resolves.toBeNull();
     vi.unstubAllGlobals();
   });
 });
