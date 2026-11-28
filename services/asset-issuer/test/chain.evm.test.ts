@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AssetConfig } from '../src/config.js';
 import { EvmChainClient, TRANSFER_TOPIC, padAddress } from '../src/chain.evm.js';
+import { ScanBudgetExceededError } from '../src/watcher.js';
 
 const USER = '0x2222222222222222222222222222222222222222';
 const CUSTODY = '0x1111111111111111111111111111111111111111';
@@ -68,7 +69,34 @@ describe('EVM deposit scanning with per-user addresses', () => {
     await scan.deposits(16);
     const call = bodies[0] as { method: string; params: Array<{ topics: unknown[] }> };
     expect(call.method).toBe('eth_getLogs');
-    expect(call.params[0]!.topics[2]).toEqual([padAddress(USER), padAddress(CUSTODY)]);
+    // Addresses are sorted so a batch index is a stable checkpoint key.
+    expect(call.params[0]!.topics[2]).toEqual([padAddress(CUSTODY), padAddress(USER)]);
+  });
+
+  it('persists a replacement plan with the index it will actually resume from', async () => {
+    // A previous-version checkpoint has a fingerprint but no serialized plan.
+    // Its index belongs to a different watch plan, so the scan restarts at zero;
+    // writing the stale index beside the new plan would let a crash right after
+    // that write skip the unscanned batches on the next pass.
+    const plans: Array<{ plan: string; fingerprint?: string; startBatch?: number }> = [];
+    const scan = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [asset],
+      addressBatch: 1,
+      depositAddresses: async () => [{ address: USER, account: 'l1-user' }],
+      fetchImpl: (async () => ({ ok: true, json: async () => ({ result: [] }) })) as unknown as typeof fetch,
+    });
+    await scan.deposits(16, 31, {
+      startBatch: 1,
+      planFingerprint: 'f'.repeat(64),
+      onPlan: (plan, fingerprint, startBatch) => {
+        plans.push({ plan, fingerprint, startBatch });
+      },
+    });
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.startBatch).toBe(0);
+    expect(plans[0]!.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.parse(plans[0]!.plan).units.length).toBeGreaterThan(0);
   });
 
   it('falls back to the shared custody address and its sender mapping', async () => {
@@ -84,6 +112,22 @@ describe('EVM deposit scanning with per-user addresses', () => {
       txHash: '0xBBB',
       logIndex: 1,
     });
+  });
+
+  it('credits nobody by default when only a shared address is watched', async () => {
+    // No per-user allocation and no explicit Ethereum -> L1 mapping: an ERC-20
+    // transfer has no memo, so the owner is unknown (the sender is an exchange
+    // hot wallet). The deposit must be skipped, not minted to the 0x sender.
+    const shared = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [{ ...asset, depositAddressMode: 'static' }],
+      depositAddresses: async () => [],
+      fetchImpl: (async () => ({
+        ok: true,
+        json: async () => ({ result: [log(CUSTODY, EXCHANGE, 5n, '0xDDD')] }),
+      })) as unknown as typeof fetch,
+    });
+    expect(await shared.deposits(16)).toEqual([]);
   });
 
   it('re-verifies a deposit receipt, log index, amount, recipient and finality', async () => {
@@ -127,6 +171,127 @@ describe('EVM deposit scanning with per-user addresses', () => {
     expect(await verify.verifyDeposit({ ...operation, account: 'someone-else' }, asset)).toBe(false);
   });
 
+  it('refuses a null eth_getLogs result so the window is replayed', async () => {
+    let calls = 0;
+    const scan = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [asset],
+      depositAddresses: async () => [{ address: USER, account: 'l1-user' }],
+      fetchImpl: (async () => {
+        calls += 1;
+        // First attempt: a provider that wrongly answers result:null. If that
+        // were treated as an empty batch, the caller would checkpoint it and
+        // advance past the deposit the retry returns.
+        return {
+          ok: true,
+          json: async () => ({ result: calls === 1 ? null : [log(USER, EXCHANGE, 5n, '0xEEE')] }),
+        };
+      }) as unknown as typeof fetch,
+    });
+
+    await expect(scan.deposits(16)).rejects.toThrow(/non-array/);
+    const observations = await scan.deposits(16);
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({ txHash: '0xEEE' });
+  });
+
+  it('verifies an external payout only on a finalized matching receipt', async () => {
+    const payout = {
+      id: 'op', kind: 'redeem', assetId: 'usdt', account: 'l1-user',
+      amountRaw: '1000000', l1AmountRaw: '1000000', status: 'pending',
+      destination: USER, payoutRef: `0x${'a1'.repeat(32)}`,
+      attempts: 0, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    } as const;
+    const receipt = {
+      status: '0x1',
+      blockNumber: '0x10',
+      logs: [log(USER, CUSTODY, 1_000_000n, payout.payoutRef)],
+    };
+    let current: typeof receipt | null = null;
+    let head = '0x64';
+    const verify = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [asset],
+      fetchImpl: (async (_url: string, init: { body?: string }) => {
+        const body = JSON.parse(init.body ?? '{}') as { method: string };
+        if (body.method === 'eth_getTransactionReceipt') {
+          return { ok: true, json: async () => ({ result: current }) };
+        }
+        if (body.method === 'eth_getBlockByNumber') {
+          return { ok: true, json: async () => ({ result: { number: head } }) };
+        }
+        throw new Error(`unexpected RPC ${body.method}`);
+      }) as unknown as typeof fetch,
+    });
+
+    expect(await verify.verifyPayout(payout, asset)).toBe('pending');
+    current = receipt;
+    head = '0x0f'; // receipt at the head (block 0x10) is not finalized yet
+    expect(await verify.verifyPayout(payout, asset)).toBe('pending');
+    head = '0x64';
+    expect(await verify.verifyPayout(payout, asset)).toBe('confirmed');
+    // A reverted receipt never retires supply.
+    current = { ...receipt, status: '0x0' };
+    expect(await verify.verifyPayout(payout, asset)).toBe('reverted');
+    // A successful transaction for a different amount or destination is not the
+    // payout the ledger believes it made.
+    current = receipt;
+    expect(await verify.verifyPayout({ ...payout, l1AmountRaw: '1' }, asset)).toBe('mismatch');
+    expect(await verify.verifyPayout({ ...payout, destination: SELF }, asset)).toBe('mismatch');
+  });
+
+  it('aborts a stalled RPC response instead of holding the pass open', async () => {
+    const { createServer } = await import('node:http');
+    const { once } = await import('node:events');
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.write('{'); // headers sent, body never finishes
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('missing port');
+      const client = new EvmChainClient({
+        rpcUrl: `http://127.0.0.1:${address.port}/`,
+        assets: [asset],
+        timeoutMs: 50,
+      });
+      await expect(client.finalizedBlock('ethereum')).rejects.toThrow();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('bounds the finalized-head read by the scan deadline', async () => {
+    const { createServer } = await import('node:http');
+    const { once } = await import('node:events');
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.write('{'); // never finishes
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('missing port');
+      const client = new EvmChainClient({
+        rpcUrl: `http://127.0.0.1:${address.port}/`,
+        assets: [asset],
+        timeoutMs: 10_000,
+      });
+      const started = Date.now();
+      await expect(client.finalizedBlock('ethereum', Date.now() + 30))
+        .rejects.toBeInstanceOf(ScanBudgetExceededError);
+      // The 30 ms budget, not the 10 s per-request timeout, ended the read.
+      expect(Date.now() - started).toBeLessThan(500);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('skips an asset with no addresses at all', async () => {
     const bare = new EvmChainClient({
       rpcUrl: 'http://rpc.test',
@@ -137,5 +302,43 @@ describe('EVM deposit scanning with per-user addresses', () => {
       }) as unknown as typeof fetch,
     });
     expect(await bare.deposits(0)).toEqual([]);
+  });
+
+  it('stops a multi-batch window at the scan deadline instead of overrunning it', async () => {
+    // One window can issue many sequential eth_getLogs calls (per asset and per
+    // address batch). Every call must respect the pass deadline: the remaining
+    // budget becomes the request timeout, and no new batch starts after it.
+    const addresses = Array.from({ length: 20 }, (_, i) => ({
+      address: `0x${(i + 1).toString(16).padStart(40, '0')}`,
+      account: `l1-${i}`,
+    }));
+    let calls = 0;
+    const scan = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [asset],
+      addressBatch: 1,
+      timeoutMs: 10_000,
+      depositAddresses: async () => addresses,
+      fetchImpl: (async (_url: string, init: { signal?: AbortSignal }) => {
+        calls += 1;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 20);
+          init.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+        return { ok: true, json: async () => ({ result: [] }) };
+      }) as unknown as typeof fetch,
+    });
+
+    const started = Date.now();
+    await expect(scan.deposits(0, 1000, { deadline: Date.now() + 35 }))
+      .rejects.toBeInstanceOf(ScanBudgetExceededError);
+    const elapsed = Date.now() - started;
+    expect(calls).toBeGreaterThan(0);
+    expect(calls).toBeLessThan(addresses.length);
+    // A request started with 15 ms left aborts at 15 ms, not at its own 20 ms.
+    expect(elapsed).toBeLessThan(500);
   });
 });

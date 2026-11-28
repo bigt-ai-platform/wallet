@@ -237,6 +237,82 @@ test.describe('Ethereum deposit / withdraw', () => {
 });
 
 test.describe('USDT deposit (exchange style)', () => {
+  test('discards a late address when the asset changes and never shows a stale QR', async ({ page }) => {
+    await injectEcWallet(page);
+    await page.addInitScript(
+      ([api]) => localStorage.setItem('eth.bridge', JSON.stringify({ apiUrl: api, minUsdt: '1' })),
+      [mock.url] as const,
+    );
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    await page.route(`${mock.url}/deposit-address?*`, async (route) => {
+      calls += 1;
+      await held;
+      await route.fulfill({ json: { address: DEPOSIT_TARGET } });
+    });
+    await page.goto('/');
+    await page.waitForTimeout(1500);
+    await gotoDeposit(page);
+
+    await page.getByTestId('deposit-coin-USDT').click();
+    await page.getByTestId('deposit-network-ethereum').click();
+    await expect.poll(() => calls).toBe(1);
+    // The pending USDT lookup must not leave a copyable destination (or a QR)
+    // on screen while the current selection has no resolved address.
+    await expect(page.getByTestId('deposit-address-card')).toHaveCount(0);
+    await expect(page.getByTestId('deposit-copy-address')).toHaveCount(0);
+    await expect(page.getByTestId('deposit-submit')).toHaveCount(0);
+
+    // Switch to the direct ETH asset before the USDT response arrives. The
+    // screen must show this wallet's ETH address, not the issuer's USDT target.
+    await page.getByTestId('deposit-back').click();
+    await page.getByTestId('deposit-back').click();
+    await page.getByTestId('deposit-coin-ETH').click();
+    await page.getByTestId('deposit-network-ethereum').click();
+    await expect(page.getByTestId('deposit-address')).toHaveText(ETH_ADDRESS, { timeout: 15000 });
+    release();
+    // The late USDT response is discarded, even if it lands after ETH is shown.
+    await expect(page.getByTestId('deposit-address')).toHaveText(ETH_ADDRESS);
+    await expect(page.getByTestId('deposit-address-card')).not.toContainText(DEPOSIT_TARGET);
+  });
+
+  test('recovers the redemption catalog and cancels an obsolete fee preview', async ({ page }) => {
+    await injectEcWallet(page);
+    await page.addInitScript(api => localStorage.setItem('eth.bridge', JSON.stringify({ apiUrl: api })), mock.url);
+    let online = false;
+    await page.route(`${mock.url}/assets`, route => route.fulfill({
+      status: online ? 200 : 503, json: online ? { items: [{ assetId: 'usdt', symbol: 'USDT', decimals: 6,
+        l1TokenId: 'aa11', redemptionAddress: BTC_ADDRESS }] } : {},
+    }));
+    await page.goto('/');
+    await gotoDeposit(page);
+    await page.getByTestId('deposit-coin-USDT').click();
+    await page.getByTestId('deposit-network-ethereum').click();
+    await expect(page.getByTestId('deposit-address')).toHaveText(DEPOSIT_TARGET);
+    online = true;
+    await page.getByTestId('redeem-amount').fill('1');
+    await page.getByTestId('redeem-destination').fill(RECIPIENT);
+    await page.getByTestId('redeem-submit').click();
+    await expect(page.getByTestId('redeem-funding-hint')).toContainText(BTC_ADDRESS);
+    await expect(page.getByTestId('redeem-error')).toContainText('No USDT balance');
+
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`${mock.url}/`, async route => {
+      if (route.request().postDataJSON()?.method === 'eth_estimateGas') await pending;
+      await route.continue();
+    });
+    try {
+      await page.getByTestId('deposit-amount').fill('2');
+      await expect(page.getByTestId('deposit-fee')).toContainText(/estimating/i);
+      await page.getByTestId('deposit-amount').fill('');
+      await expect(page.getByTestId('deposit-fee')).not.toContainText(/estimating/i);
+      await expect(page.getByTestId('deposit-submit')).toBeDisabled();
+    } finally { release(); }
+    expect(mock.sent).toHaveLength(0);
+  });
+
   test('coin -> network -> per-user address, pays the issuer and tracks the deposit', async ({ page }) => {
     await injectEcWallet(page);
     await page.addInitScript(

@@ -14,6 +14,9 @@ This replaces:
 
 The local paths are for Testnet/small float. In command mode there is **no L1
 key, xprv, or custody key in the service environment** (only the command path).
+Redemption *verification* is not a signing operation: it reads the redemption
+address's outputs through the node's public API (`src/l1.read.ts`), so command
+mode can still accept and settle a redemption without `L1_ISSUER_KEY`.
 
 ## Configuration
 
@@ -26,6 +29,26 @@ TREASURY_RELEASE_COMMAND=/usr/local/bin/treasury-release
 ALLOW_LIVE_TREASURY=1                  (required to use the treasury command)
 SIGNER_TIMEOUT_MS=30000
 ```
+
+`SIGNER_TIMEOUT_MS` must be shorter than the worker’s `STALE_CLAIM_MS`.
+Local issue/pay calls use the same deadline across all L1 HTTP requests,
+including signature polling and reading the response body. A timeout after
+submission is ambiguous: reconcile the operation before retrying it.
+The supported timeout range starts at 1 ms; signature polling sleeps are
+abortable too. Set a practical deadline that covers the normal multisign round.
+
+The runtime image includes `webapp/native/relay-ca/relay-ca.crt`. Issuer L1
+POSTs to **https://92.5.34.128** verify against that CA (including IP SAN
+validation); other origins use normal Node TLS verification. When running
+from source against that relay, set `L1_RELAY_CA_FILE` to the PEM path.
+Do not install this relay CA process-wide or disable certificate verification.
+
+Signer payout hashes are journaled in `payout_receipts`, including late
+responses. Worker `failed` counts failed operations and operations with a
+receipt that differs from the accepted payout, once per operation. It is
+`null` when a pass crashes before the count is available. Reconcile conflicting
+receipts against the chain before requeueing; another successful payout does
+not clear an unrelated failure.
 
 The sweep still needs `ALLOW_LIVE_SWEEP=1`; the mint still needs
 `ALLOW_LIVE_L1=1`. Those gates are unchanged — the command is an additional

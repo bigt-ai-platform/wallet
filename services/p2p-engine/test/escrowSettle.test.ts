@@ -386,6 +386,7 @@ beforeEach(async () => {
   store.swapEvents.clear();
   store.paymentProfiles.clear();
   store.paymentProofs.clear();
+  store.swapInstructions.clear();
   store.escrowSignings.clear();
   anchored.length = 0;
   await saveProfile(await app(null));
@@ -1101,6 +1102,103 @@ describe("escrow settlement hook (Path B)", () => {
 
     await hookTick(a);
     expect(chain.submitted).toHaveLength(1);
+  });
+
+  it("finds an older verified swap behind a long tail of finished ones", async () => {
+    const chain = makeChain();
+    const a = await app(chain);
+    const swapId = await toEscrowLocked(a);
+    const { releaseSig, refundSig } = await presign(a, swapId);
+    await presignRequest(a, swapId, { releaseSig, refundSig, refundAddress });
+    await toPaymentVerified(a, swapId);
+
+    // 500 finished swaps are newer than the one awaiting its release. The old
+    // worker read `listSwaps(500)` and filtered in memory, so this swap fell
+    // out of every tick and its presigned release never ran.
+    for (let i = 0; i < 500; i++) {
+      bump();
+      await store.appendEvent({
+        swapId: `swap-${i.toString(16).padStart(16, "0")}`,
+        seq: 0,
+        status: "COMPLETED",
+        eventType: "complete",
+        at: clock,
+      });
+    }
+
+    await hookTick(a);
+    expect(chain.submitted).toHaveLength(1);
+    expect((await store.getSwap(swapId))?.status).toBe("COMPLETED");
+  });
+
+  it("resumes a capped scan on the next tick instead of rescanning the head", async () => {
+    const chain = makeChain();
+    const a = await app(chain, {
+      SETTLEMENT_WORKER_PAGE: "2",
+      SETTLEMENT_WORKER_MAX_PAGES: "1",
+    });
+    const swapId = await toEscrowLocked(a);
+    const { releaseSig, refundSig } = await presign(a, swapId);
+    await presignRequest(a, swapId, { releaseSig, refundSig, refundAddress });
+    await toPaymentVerified(a, swapId);
+
+    // Three newer verified swaps with no stored presign are eligible but not
+    // actionable: they fill the first tick's single two-row page.
+    for (let i = 0; i < 3; i++) {
+      bump();
+      await store.appendEvent({
+        swapId: `swap-${i.toString(16).padStart(16, "0")}`,
+        seq: 0,
+        status: "PAYMENT_VERIFIED",
+        eventType: "payment_confirm",
+        sellerDid,
+        buyerDid,
+        at: clock,
+      });
+    }
+
+    await hookTick(a);
+    expect(chain.submitted).toHaveLength(0); // page cap hit before the target
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_VERIFIED");
+
+    // The cursor is kept, so the next tick continues where the cap stopped.
+    await hookTick(a);
+    expect(chain.submitted).toHaveLength(1);
+    expect((await store.getSwap(swapId))?.status).toBe("COMPLETED");
+  });
+
+  it("does not start a second scan while one is running", async () => {
+    const chain = makeChain();
+    const a = await app(chain);
+    const swapId = await toEscrowLocked(a);
+    const { releaseSig, refundSig } = await presign(a, swapId);
+    await presignRequest(a, swapId, { releaseSig, refundSig, refundAddress });
+    await toPaymentVerified(a, swapId);
+
+    let calls = 0;
+    const original = store.listSwapsByStatus.bind(store);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    store.listSwapsByStatus = async (statuses, limit, before) => {
+      calls++;
+      if (calls === 1) await gate;
+      return original(statuses, limit, before);
+    };
+    try {
+      const first = hookTick(a); // blocked inside the first page read
+      const second = hookTick(a); // must not touch the store while the first runs
+      await second;
+      expect(calls).toBe(1);
+      release();
+      await first;
+      expect(calls).toBe(1); // one scan, one page, one release
+    } finally {
+      store.listSwapsByStatus = original;
+    }
+    expect(chain.submitted).toHaveLength(1);
+    expect((await store.getSwap(swapId))?.status).toBe("COMPLETED");
   });
 
   it("refunds a presigned swap at EXPIRED", async () => {

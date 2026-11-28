@@ -29,6 +29,8 @@ import {
 } from 'bigt-ai-ts';
 import type { AssetConfig } from './config.js';
 import type { L1TokenOutput, WalletLike } from './l1.js';
+import { installL1Transport, l1Signal } from './l1Transport.js';
+import { l1Post } from './l1Http.js';
 
 export interface BigtAiWalletOptions {
   /** Order-chain API base, e.g. https://ordereu1.bigt-ai.org */
@@ -41,6 +43,7 @@ export interface BigtAiWalletOptions {
 }
 
 export function createBigtAiWallet(options: BigtAiWalletOptions): WalletLike {
+  installL1Transport();
   const params: NetworkParameters = options.network === 'Test' ? new TestParams() : new MainNetParams();
   params.setChainId(options.chainId ?? 'ordermatch');
   const key = PQKey.fromPrivateKeyHex(options.issuerKeyHex);
@@ -73,8 +76,8 @@ export function createBigtAiWallet(options: BigtAiWalletOptions): WalletLike {
     },
 
     async pendingSigns(tokenId: string): Promise<number> {
-      const res = await fetch(`${options.url.replace(/\/+$/, '')}/getTokenSignByTokenid`, {
-        method: 'POST',
+      const res = await l1Post(`${options.url.replace(/\/+$/, '')}/getTokenSignByTokenid`, {
+        signal: l1Signal(),
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ tokenid: tokenId }),
       });

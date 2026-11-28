@@ -26,6 +26,62 @@
 
 name: wallet-asset-issuer-${REGION:-wallet}
 
+# Shared by the HTTP process and the settlement worker (the same image, two
+# entry points): they must always see the same DB, assets and signer config.
+x-issuer-env: &issuer-env
+  # POSTGRES_URL is the same name the p2p-engine stack uses; the service
+  # accepts POSTGRES_URL or DATABASE_URL.
+  POSTGRES_URL: postgres://asset_issuer:${ASSET_ISSUER_DB_PASSWORD}@db:5432/asset_issuer
+  # Test until the reserve accounts and attestations are live; outside Test
+  # the service refuses to start without a database (it must never fall back
+  # to the in-memory store, which would lose idempotency keys).
+  NETWORK: ${NETWORK:-Test}
+  # Default-deny outside Test: main.ts refuses AUTH_MODE=off on Mainnet.
+  # bearer = shared API_TOKEN (transport auth); hmac = account-bound
+  # signatures (x-account/x-timestamp/x-signature).
+  AUTH_MODE: ${AUTH_MODE:-off}
+  API_TOKEN: ${API_TOKEN:-}
+  API_HMAC_SECRET: ${API_HMAC_SECRET:-}
+  AUTH_MAX_SKEW_MS: ${AUTH_MAX_SKEW_MS:-300000}
+  # Operator-only mint credential; the wallet bearer cannot mint. Empty
+  # disables POST /mint-requests (403) instead of trusting the public token.
+  MINT_API_TOKEN: ${MINT_API_TOKEN:-}
+  # Per-asset caps / decimals override (JSON). Empty = DEFAULT_ASSETS in
+  # services/asset-issuer/src/config.ts, which must match
+  # expo-app/sources/lib/externalAssets.ts.
+  ASSETS_JSON: ${ASSETS_JSON:-}
+  # Per-user (Binance-style) EVM deposit addresses: BIP32 xpub derives one
+  # address per L1 account (depositAddressMode="per-user"). The xprv is only
+  # needed by `cli sweep` (ALLOW_LIVE_SWEEP=1), never by `serve`.
+  DEPOSIT_XPUB: ${DEPOSIT_XPUB:-}
+  DEPOSIT_XPUB_PATH: ${DEPOSIT_XPUB_PATH:-}
+  DEPOSIT_XPRV: ${DEPOSIT_XPRV:-}
+  DEPOSIT_XPRV_PATH: ${DEPOSIT_XPRV_PATH:-}
+  ALLOW_LIVE_SWEEP: ${ALLOW_LIVE_SWEEP:-0}
+  # Same-origin via Caddy's /issuer/* makes CORS unnecessary; set only if
+  # the SPA calls the issuer from a different origin.
+  CORS_ORIGIN: ${CORS_ORIGIN:-}
+  # Adapters. ETH_RPC_URL enables ERC-20 deposit scanning; L1_URL +
+  # L1_ISSUER_KEY enable minting/redemption; ALLOW_LIVE_L1 must be 1 to
+  # actually sign. Unset = the pass runs and reports, signing nothing.
+  ETH_RPC_URL: ${ETH_RPC_URL:-}
+  # Per-request deadline (including the response body) and the time one pass may
+  # spend scanning before settlement runs. Both are read by the worker.
+  ETH_RPC_TIMEOUT_MS: ${ETH_RPC_TIMEOUT_MS:-15000}
+  ETH_SCAN_BUDGET_MS: ${ETH_SCAN_BUDGET_MS:-60000}
+  L1_URL: ${L1_URL:-}
+  L1_ISSUER_KEY: ${L1_ISSUER_KEY:-}
+  ALLOW_LIVE_L1: ${ALLOW_LIVE_L1:-0}
+  # HSM/MPC commands (see docs/issuer-hsm-adapter.md). Empty strings fall
+  # back to the local key/xprv path; production should set these.
+  L1_SIGNER: ${L1_SIGNER:-}
+  L1_MINT_COMMAND: ${L1_MINT_COMMAND:-}
+  SWEEP_SIGN_COMMAND: ${SWEEP_SIGN_COMMAND:-}
+  TREASURY_RELEASE_COMMAND: ${TREASURY_RELEASE_COMMAND:-}
+  ALLOW_LIVE_TREASURY: ${ALLOW_LIVE_TREASURY:-0}
+  SIGNER_TIMEOUT_MS: ${SIGNER_TIMEOUT_MS:-30000}
+  FROM_BLOCK: ${FROM_BLOCK:-0}
+
 services:
   db:
     image: postgres:16-alpine
@@ -55,55 +111,8 @@ services:
       db:
         condition: service_healthy
     environment:
-      # POSTGRES_URL is the same name the p2p-engine stack uses; the service
-      # accepts POSTGRES_URL or DATABASE_URL.
-      POSTGRES_URL: postgres://asset_issuer:${ASSET_ISSUER_DB_PASSWORD}@db:5432/asset_issuer
+      <<: *issuer-env
       PORT: "8090"
-      # Test until the reserve accounts and attestations are live; outside Test
-      # the service refuses to start without a database (it must never fall back
-      # to the in-memory store, which would lose idempotency keys).
-      NETWORK: ${NETWORK:-Test}
-      # Default-deny outside Test: main.ts refuses AUTH_MODE=off on Mainnet.
-      # bearer = shared API_TOKEN (transport auth); hmac = account-bound
-      # signatures (x-account/x-timestamp/x-signature).
-      AUTH_MODE: ${AUTH_MODE:-off}
-      API_TOKEN: ${API_TOKEN:-}
-      API_HMAC_SECRET: ${API_HMAC_SECRET:-}
-      AUTH_MAX_SKEW_MS: ${AUTH_MAX_SKEW_MS:-300000}
-      # Operator-only mint credential; the wallet bearer cannot mint. Empty
-      # disables POST /mint-requests (403) instead of trusting the public token.
-      MINT_API_TOKEN: ${MINT_API_TOKEN:-}
-      # Per-asset caps / decimals override (JSON). Empty = DEFAULT_ASSETS in
-      # services/asset-issuer/src/config.ts, which must match
-      # expo-app/sources/lib/externalAssets.ts.
-      ASSETS_JSON: ${ASSETS_JSON:-}
-      # Per-user (Binance-style) EVM deposit addresses: BIP32 xpub derives one
-      # address per L1 account (depositAddressMode="per-user"). The xprv is only
-      # needed by `cli sweep` (ALLOW_LIVE_SWEEP=1), never by `serve`.
-      DEPOSIT_XPUB: ${DEPOSIT_XPUB:-}
-      DEPOSIT_XPUB_PATH: ${DEPOSIT_XPUB_PATH:-}
-      DEPOSIT_XPRV: ${DEPOSIT_XPRV:-}
-      DEPOSIT_XPRV_PATH: ${DEPOSIT_XPRV_PATH:-}
-      ALLOW_LIVE_SWEEP: ${ALLOW_LIVE_SWEEP:-0}
-      # Same-origin via Caddy's /issuer/* makes CORS unnecessary; set only if
-      # the SPA calls the issuer from a different origin.
-      CORS_ORIGIN: ${CORS_ORIGIN:-}
-      # Adapters. ETH_RPC_URL enables ERC-20 deposit scanning; L1_URL +
-      # L1_ISSUER_KEY enable minting/redemption; ALLOW_LIVE_L1 must be 1 to
-      # actually sign. Unset = the pass runs and reports, signing nothing.
-      ETH_RPC_URL: ${ETH_RPC_URL:-}
-      L1_URL: ${L1_URL:-}
-      L1_ISSUER_KEY: ${L1_ISSUER_KEY:-}
-      ALLOW_LIVE_L1: ${ALLOW_LIVE_L1:-0}
-      # HSM/MPC commands (see docs/issuer-hsm-adapter.md). Empty strings fall
-      # back to the local key/xprv path; production should set these.
-      L1_SIGNER: ${L1_SIGNER:-}
-      L1_MINT_COMMAND: ${L1_MINT_COMMAND:-}
-      SWEEP_SIGN_COMMAND: ${SWEEP_SIGN_COMMAND:-}
-      TREASURY_RELEASE_COMMAND: ${TREASURY_RELEASE_COMMAND:-}
-      ALLOW_LIVE_TREASURY: ${ALLOW_LIVE_TREASURY:-0}
-      SIGNER_TIMEOUT_MS: ${SIGNER_TIMEOUT_MS:-30000}
-      FROM_BLOCK: ${FROM_BLOCK:-0}
     ports:
       - "127.0.0.1:${ASSET_ISSUER_PORT:-8090}:8090"
     healthcheck:
@@ -113,6 +122,45 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  # The settlement worker. `main.js` only serves HTTP: deposits are observed,
+  # mints signed and releases executed by `cli loop`, which `serve` never runs.
+  # Without this service the API answers /health while nothing settles, so it
+  # ships in the stack rather than in a runbook step.
+  worker:
+    image: ${ASSET_ISSUER_IMAGE:-wallet-asset-issuer:latest}
+    container_name: wallet-asset-issuer-${REGION:-wallet}-worker
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      # `main.js` seeds the assets (FK parents for every operation); wait for it
+      # so the first pass cannot fail on a missing `assets` row.
+      issuer:
+        condition: service_healthy
+    command: ["node", "dist/cli.js", "loop"]
+    environment:
+      <<: *issuer-env
+      INTERVAL_MS: ${ASSET_ISSUER_INTERVAL_MS:-60000}
+      # Touched after every pass with `{ at, ok }`: the healthcheck fails when
+      # the loop is stuck *or* when passes keep failing, which is otherwise
+      # invisible (a worker has no HTTP port).
+      HEARTBEAT_FILE: /tmp/issuer-heartbeat
+      HEARTBEAT_MAX_AGE_MS: ${ASSET_ISSUER_HEARTBEAT_MS:-300000}
+      # Reclaim work a killed worker left claimed, without racing a slow pass.
+      STALE_CLAIM_MS: ${ASSET_ISSUER_STALE_CLAIM_MS:-600000}
+    healthcheck:
+      # A pass can take minutes on a backfill; allow 3x the pass interval, then
+      # treat a stale heartbeat as unhealthy so the operator sees it.
+      test:
+        - CMD
+        - node
+        - -e
+        - "const fs=require('fs');try{const j=JSON.parse(fs.readFileSync('/tmp/issuer-heartbeat','utf8'));const max=Number(process.env.HEARTBEAT_MAX_AGE_MS||300000);const at=Date.parse(j.at);process.exit(j.ok===true&&Number.isFinite(at)&&Date.now()-at<max?0:1)}catch(e){process.exit(1)}"
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
 volumes:
   asset-issuer-db:

@@ -71,10 +71,8 @@ for a in "$@"; do
   esac
 done
 
-: "${S3_ACCESS_KEY:?set S3_ACCESS_KEY}"
-: "${S3_SECRET_KEY:?set S3_SECRET_KEY}"
-
 # MinIO client image (overridable for a registry mirror). quay.io/minio/mc
+
 # anonymous pulls are 401 — and a pull against a terminal never returns — so the
 # default is the ghcr mirror of `mc`.
 MC_IMAGE="${MC_IMAGE:-ghcr.io/bigt-ai-platform/mc:latest}"
@@ -121,6 +119,32 @@ if [ -n "${APP_VERSION:-}" ] && ! git rev-parse -q --verify "refs/tags/v$VERSION
   exit 1
 fi
 export APP_VERSION_NAME="$VERSION" APP_VERSION_CODE="$VERSION_CODE"
+
+# The published artifact must be reproducible from the commit it names. For a
+# release, require the version tag to point at HEAD and refuse a dirty tree
+# (unless the operator explicitly asks for a local-only test build).
+SOURCE_COMMIT="$(git rev-parse HEAD)"
+LOCAL_ONLY=0
+if [ "$BUILD_TYPE" = "release" ]; then
+  TAG_REF="refs/tags/v$VERSION^{commit}"
+  if ! TAG_COMMIT="$(git rev-parse -q --verify "$TAG_REF" 2>/dev/null)"; then
+    echo "refusing a release APK: v$VERSION is not a tag (HEAD is $SOURCE_COMMIT)" >&2
+    exit 1
+  fi
+  if [ "$TAG_COMMIT" != "$SOURCE_COMMIT" ]; then
+    echo "refusing a release APK: tag v$VERSION points at $TAG_COMMIT, HEAD is $SOURCE_COMMIT" >&2
+    echo "    build the tagged commit (git checkout v$VERSION) or tag HEAD first" >&2
+    exit 1
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    if [ "${ALLOW_DIRTY_APK:-0}" != "1" ]; then
+      echo "refusing a release APK from a dirty tree — commit it, or set ALLOW_DIRTY_APK=1 for a LOCAL-ONLY build" >&2
+      exit 1
+    fi
+    LOCAL_ONLY=1
+    echo "WARNING: dirty tree accepted with ALLOW_DIRTY_APK=1 — this build will not be uploaded" >&2
+  fi
+fi
 # Bake the release channel this APK updates from.
 export EXPO_PUBLIC_APK_ENV="$APP_ENV"
 # Public base used to build the OTA manifest's APK url.
@@ -147,6 +171,49 @@ fi
 SRC="$ROOT/webapp/android/app/build/outputs/apk/$BUILD_TYPE/app-$BUILD_TYPE.apk"
 APK="$OUT_DIR/wallet-$APP_ENV-$BUILD_TYPE.apk"
 [ -f "$SRC" ] || { echo "missing built artifact $SRC (run without --skip-build first)" >&2; exit 1; }
+
+# The APK must match the build metadata webapp.sh wrote for THIS commit. This
+# stops --skip-build from publishing an older APK (the build dir held
+# 1.0.160/1000160 while the highest tag was newer) under a freshly computed
+# manifest version.
+META="$OUT_DIR/apk-build.json"
+[ -f "$META" ] || {
+  echo "refusing: $META is missing — rebuild the APK (webapp.sh writes it), not just --skip-build" >&2
+  exit 1
+}
+META_COMMIT="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.sourceCommit||""))' "$META")"
+META_NAME="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.versionName||""))' "$META")"
+META_CODE="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.versionCode||""))' "$META")"
+META_BUILD="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.buildType||""))' "$META")"
+META_ENV="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.appEnv||""))' "$META")"
+META_SHA="$(node -e 'const j=require(process.argv[1]);process.stdout.write(String(j.sha256||""))' "$META")"
+META_DIRTY="$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.sourceDirty===true?"1":j.sourceDirty===false?"0":"unknown")' "$META")"
+ACTUAL_SHA="$(sha256sum "$SRC" | awk '{print $1}')"
+if [ "$META_COMMIT" != "$SOURCE_COMMIT" ]; then
+  echo "refusing: $META names commit $META_COMMIT, HEAD is $SOURCE_COMMIT — rebuild the APK" >&2
+  exit 1
+fi
+if [ "$META_NAME" != "$VERSION" ] || [ "$META_CODE" != "$VERSION_CODE" ] || [ "$META_BUILD" != "$BUILD_TYPE" ] || [ "$META_ENV" != "$APP_ENV" ]; then
+  echo "refusing: $META is $META_NAME/$META_CODE ($META_BUILD, $META_ENV), expected $VERSION/$VERSION_CODE ($BUILD_TYPE, $APP_ENV)" >&2
+  exit 1
+fi
+if [ "$META_SHA" != "$ACTUAL_SHA" ]; then
+  echo "refusing: $META sha256 $META_SHA does not match $SRC ($ACTUAL_SHA)" >&2
+  exit 1
+fi
+if [ "$META_DIRTY" != "0" ] && [ "$LOCAL_ONLY" -ne 1 ]; then
+  echo "refusing: $META has no clean-build provenance (sourceDirty=$META_DIRTY) — rebuild and publish a clean-commit APK" >&2
+  exit 1
+fi
+# The embedded manifest must agree too (a metadata file cannot mask a stale APK).
+if [ "$BUILD_TYPE" != "aab" ]; then
+  EMBEDDED="$(node "$VERSION_MJS" artifact "$SRC")" \
+    || { echo "version check failed — could not read the embedded APK version" >&2; exit 1; }
+  [ "$EMBEDDED" = "$VERSION $VERSION_CODE" ] || {
+    echo "refusing: embedded APK version '$EMBEDDED' != expected '$VERSION $VERSION_CODE'" >&2
+    exit 1
+  }
+fi
 # Last gate before an OTA manifest points devices at this file: a non-production
 # signing key makes every upgrade of the installed app fail as incompatible.
 node "$ROOT/webapp/scripts/signing.mjs" artifact "$SRC" \
@@ -155,6 +222,14 @@ node "$ROOT/webapp/scripts/appid.mjs" artifact "$SRC" \
   || { echo "package check failed — $SRC declares the wrong Android package" >&2; exit 1; }
 cp -f "$SRC" "$APK"
 sha256sum "$APK"
+
+if [ "$LOCAL_ONLY" -eq 1 ]; then
+  echo "local-only build: $APK (not uploaded; ALLOW_DIRTY_APK=1 never publishes)" >&2
+  exit 0
+fi
+
+: "${S3_ACCESS_KEY:?set S3_ACCESS_KEY}"
+: "${S3_SECRET_KEY:?set S3_SECRET_KEY}"
 
 MC_ENV=(-e S3_ENDPOINT="$S3_ENDPOINT" -e S3_ACCESS_KEY="$S3_ACCESS_KEY" -e S3_SECRET_KEY="$S3_SECRET_KEY"
   -e S3_BUCKET="$S3_BUCKET" -e S3_PREFIX="$S3_PREFIX")
@@ -319,8 +394,8 @@ fi
 if [ "$LATEST" -eq 1 ] && [ "$BUILD_TYPE" = "release" ]; then
   SHA="$(sha256sum "$APK" | awk '{print $1}')"
   MANIFEST="wallet-$APP_ENV-release-latest.json"
-  printf '{"versionName":"%s","versionCode":%s,"url":"%s/%s/%s","sha256":"%s","mandatory":%s}\n' \
-    "$VERSION" "$VERSION_CODE" "${PUBLIC_BASE_URL%/}" "$S3_PREFIX" "$NAME" "$SHA" "${MANDATORY:-false}" \
+  printf '{"versionName":"%s","versionCode":%s,"url":"%s/%s/%s","sha256":"%s","commit":"%s","mandatory":%s}\n' \
+    "$VERSION" "$VERSION_CODE" "${PUBLIC_BASE_URL%/}" "$S3_PREFIX" "$NAME" "$SHA" "$SOURCE_COMMIT" "${MANDATORY:-false}" \
     > "$OUT_DIR/$MANIFEST"
   mc_cp "/out/$MANIFEST" "up/$S3_BUCKET/$S3_PREFIX/$MANIFEST" \
     || { echo "manifest upload failed" >&2; exit 1; }

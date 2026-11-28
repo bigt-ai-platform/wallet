@@ -30,11 +30,12 @@
  * instead of half-executing.
  */
 
+import { writeFile } from 'node:fs/promises';
 import { assertAuthAllowsNetwork, authFromEnv } from './auth.js';
 import { EvmChainClient } from './chain.evm.js';
 import { assetsFromEnv, type AssetConfig } from './config.js';
 import { reconcile, type Operation } from './domain.js';
-import { runOnce, type DepositVerifier, type L1Minter, type Treasury } from './executor.js';
+import { runOnce, type DepositVerifier, type L1Minter, type PayoutVerifier, type Treasury } from './executor.js';
 import { runSweep } from './sweep.evm.js';
 import {
   CommandL1Minter,
@@ -54,10 +55,11 @@ import {
   type WalletLike,
 } from './l1.js';
 import { createBigtAiWallet } from './l1.bigt-ai.js';
+import { NodeOutputsSource, type OutputsSource } from './l1.read.js';
 import { buildServer } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
-import { scanDeposits, scanRedemptions, type ChainClient } from './watcher.js';
+import { scanDeposits, scanRedemptions, ScanBudgetExceededError, type ChainClient } from './watcher.js';
 
 export type Command = 'once' | 'loop' | 'attest' | 'health' | 'serve' | 'sweep';
 
@@ -81,6 +83,10 @@ export interface CliOptions {
   intervalMs: number;
   databaseUrl?: string;
   ethRpcUrl?: string;
+  /** Per-request deadline for the deposit scanner (default 15 s). */
+  ethRpcTimeoutMs?: number;
+  /** How long one pass may spend scanning before it settles (default 60 s). */
+  scanBudgetMs: number;
   l1Url?: string;
   issuerKey?: string;
   live: boolean;
@@ -93,6 +99,10 @@ export interface CliOptions {
   signerTimeoutMs: number;
   /** Operator credential for `/mint-requests`; absent = mint API disabled. */
   mintToken?: string;
+  /** File touched after every `loop` pass, for a worker healthcheck. */
+  heartbeatFile?: string;
+  /** A claim older than this is treated as abandoned by a dead worker. */
+  staleClaimMs: number;
   sweep: SweepConfig;
 }
 
@@ -137,6 +147,21 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
   if (!Number.isFinite(signerTimeoutMs) || signerTimeoutMs <= 0) {
     throw new Error('SIGNER_TIMEOUT_MS must be a positive number');
   }
+  const staleClaimMs = Number(env.STALE_CLAIM_MS ?? 600_000);
+  if (!Number.isFinite(staleClaimMs) || staleClaimMs <= 0) {
+    throw new Error('STALE_CLAIM_MS must be a positive number');
+  }
+  const ethRpcTimeoutMs = Number(env.ETH_RPC_TIMEOUT_MS ?? 15_000);
+  if (!Number.isSafeInteger(ethRpcTimeoutMs) || ethRpcTimeoutMs <= 0) {
+    throw new Error('ETH_RPC_TIMEOUT_MS must be a positive integer');
+  }
+  const scanBudgetMs = Number(env.ETH_SCAN_BUDGET_MS ?? 60_000);
+  if (!Number.isSafeInteger(scanBudgetMs) || scanBudgetMs <= 0) {
+    throw new Error('ETH_SCAN_BUDGET_MS must be a positive integer');
+  }
+  if (!Number.isSafeInteger(signerTimeoutMs) || signerTimeoutMs > 2_147_483_647 || signerTimeoutMs >= staleClaimMs) {
+    throw new Error('SIGNER_TIMEOUT_MS must be a supported timer interval below STALE_CLAIM_MS');
+  }
 
   return {
     command,
@@ -145,6 +170,8 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     intervalMs: Number(env.INTERVAL_MS ?? 60000) || 60000,
     ...(header ? { databaseUrl: header } : {}),
     ...(env.ETH_RPC_URL ? { ethRpcUrl: env.ETH_RPC_URL } : {}),
+    ethRpcTimeoutMs,
+    scanBudgetMs,
     ...(env.L1_URL ? { l1Url: env.L1_URL } : {}),
     ...(env.L1_ISSUER_KEY ? { issuerKey: env.L1_ISSUER_KEY } : {}),
     live: env.ALLOW_LIVE_L1 === '1',
@@ -157,6 +184,8 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     treasuryLive: env.ALLOW_LIVE_TREASURY === '1',
     signerTimeoutMs,
     ...(env.MINT_API_TOKEN?.trim() ? { mintToken: env.MINT_API_TOKEN.trim() } : {}),
+    ...(env.HEARTBEAT_FILE?.trim() ? { heartbeatFile: env.HEARTBEAT_FILE.trim() } : {}),
+    staleClaimMs,
     sweep: {
       live: env.ALLOW_LIVE_SWEEP === '1',
       minTokenRaw: bigintEnv(env, 'SWEEP_MIN_RAW', '0'),
@@ -185,11 +214,24 @@ export interface Pipeline {
   /** Set when the issuer L1 wallet exists; every release fails closed without it. */
   verifyRedemption?: (operation: Operation, asset: AssetConfig) => Promise<RedemptionMatch>;
   /**
+   * Confirms an external payout receipt before settlement. Wired whenever the
+   * EVM chain client exists; without it a recorded hash cannot retire supply.
+   */
+  verifyPayout?: PayoutVerifier;
+  /**
    * Exact settlement check: the matched outpoint must equal the stored
    * `(txHash, logIndex)`. `runPass` must use this, not the intake check — a
    * different matching output in the same transaction would otherwise pass.
    */
   verifyRedemptionExact?: (operation: Operation, asset: AssetConfig) => Promise<boolean>;
+  /** Mint/deposit work may be executed (signing configured and enabled). */
+  mintingEnabled: boolean;
+  /** Treasury release is wired (withdrawal/redeem may be executed). */
+  releaseEnabled: boolean;
+  /** Claim age after which abandoned `processing` rows are recovered. */
+  staleClaimMs: number;
+  /** Time a pass may spend scanning before settlement gets its turn. */
+  scanBudgetMs: number;
   close: () => Promise<void>;
 }
 
@@ -219,21 +261,39 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
       rpcUrl: options.ethRpcUrl,
       assets: options.assets,
       // Per-user addresses are the attribution key; an empty list keeps the
-      // shared `custodyAddress` path (and its `mapAccount` fallback).
+      // shared `custodyAddress` path, which has no attributable owner for an
+      // ERC-20 transfer (no memo) and therefore credits nobody — fail closed
+      // rather than minting to the sender's 0x address, which L1 cannot pay.
       depositAddresses: async (asset) => (await store.listDepositAddresses(asset.assetId))
         .map((entry) => ({ address: entry.address, account: entry.account })),
-      // In per-user mode the sender is not an identity (often an exchange hot
-      // wallet): a transfer to the omnibus is skipped, not credited to it.
-      mapAccount: (from, asset) => (asset.depositAddressMode === 'per-user' ? undefined : from),
+      mapAccount: () => undefined,
+      timeoutMs: options.ethRpcTimeoutMs,
     })
     : undefined;
   // Redemptions are intent-driven now: a bare L1 transfer to the issuer has no
   // destination, so scanning it would only create releases that must fail and
   // would consume the chain reference a signed intent needs. `BigtAiRedemptionSource`
   // stays available for diagnostics but is not part of the live pipeline.
-  const verifier = verificationWallet
-    ? new BigtAiRedemptionVerifier(verificationWallet, options.assets)
-    : undefined;
+  // Verification reads public outputs, so it works with an HSM/MPC mint signer
+  // that keeps the private key out of this process.
+  const redemptionAddresses = options.assets
+    .filter((asset) => asset.enabled && asset.redemptionAddress)
+    .map((asset) => asset.redemptionAddress as string);
+  const outputs: OutputsSource | undefined = verificationWallet
+    ?? (options.l1Url && redemptionAddresses.length > 0
+      ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
+      : undefined);
+  const verifier = outputs ? new BigtAiRedemptionVerifier(outputs, options.assets) : undefined;
+  // A command-mode signer is configured independently of the live switch, so
+  // the switch must be checked here: without it an unattended worker would sign
+  // against a real policy while `ALLOW_LIVE_L1=0` says "report only". The local
+  // mode also needs an actual wallet (L1_URL + L1_ISSUER_KEY); without one the
+  // minter is the refusing adapter and claiming mint work would only fail it.
+  const canSign = options.l1Signer === 'command'
+    ? !!options.l1MintCommand
+    : options.l1Signer === 'local' ? !!walletLike : false;
+  const mintingEnabled = options.live && canSign;
+  const releaseEnabled = options.treasuryLive && !!options.treasuryCommand;
 
   return {
     store,
@@ -244,14 +304,19 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     minter: options.l1Signer === 'command' && options.l1MintCommand
       ? new CommandL1Minter(options.l1MintCommand, execCommandRunner(options.signerTimeoutMs))
       : walletLike
-        ? new BigtAiL1Minter({ wallet: walletLike, assets: options.assets, live: options.live })
+        ? new BigtAiL1Minter({ wallet: walletLike, assets: options.assets, live: options.live, signerTimeoutMs: options.signerTimeoutMs })
         : missing('set L1_URL + L1_ISSUER_KEY or L1_MINT_COMMAND'),
-    treasury: options.treasuryLive && options.treasuryCommand
+    treasury: releaseEnabled && options.treasuryCommand
       ? new CommandTreasury(options.treasuryCommand, execCommandRunner(options.signerTimeoutMs))
       : new RefusingTreasury(),
     ...(deposits ? { verifyDeposit: (op, asset) => deposits.verifyDeposit(op, asset) } : {}),
+    ...(deposits ? { verifyPayout: (op, asset) => deposits.verifyPayout(op, asset) } : {}),
     ...(verifier ? { verifyRedemption: (op, asset) => verifier.check(op, asset) } : {}),
     ...(verifier ? { verifyRedemptionExact: (op, asset) => verifier.verify(op, asset) } : {}),
+    mintingEnabled,
+    releaseEnabled,
+    staleClaimMs: options.staleClaimMs,
+    scanBudgetMs: options.scanBudgetMs,
     fromBlock: options.fromBlock,
     live: options.live,
     close: async () => {
@@ -261,60 +326,226 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
 }
 
 export interface PassSummary {
+  unresolvedFailures: number;
+  /** Set when the deposit scan failed; settlement in the same pass still runs. */
+  scanError?: string;
+  /** The scan hit its time budget; the cursor advanced only over done windows. */
+  scanBudgetExceeded?: boolean;
+  /**
+   * The finalized-head read itself timed out against the pass budget, so no
+   * block window was scanned. Settling independent payouts still runs, but this
+   * pass made no scan progress and must not be reported healthy.
+   */
+  scanHeadTimeout?: boolean;
   deposits: { recorded: number; skipped: number; deferred: number } | null;
   redemptions: { recorded: number; skipped: number; deferred: number } | null;
+  recovered: { released: number; flagged: number };
   executed: { completed: number; failed: number; skipped: number } | null;
   attestations: number;
   breaches: number;
 }
 
+/** What the worker reports to its healthcheck, and why it is unhealthy. */
+export interface LoopHealth {
+  ok: boolean;
+  /** First observation during this process of a nonzero durable failure count. */
+  unresolvedSince: string | null;
+  failed: number | null;
+  breaches: number;
+  scanError?: string;
+  /** The pass could not read the finalized head within its scan budget. */
+  scanHeadTimeout?: boolean;
+}
+
+/**
+ * Worker health is not just "the pass returned". A broken signer or a failing
+ * RPC fails operations without throwing, so a pass can be green in the logs
+ * while value never moves. Count unresolved ledger rows, even after a restart.
+ */
+export function nextLoopHealth(
+  previous: LoopHealth,
+  summary: PassSummary,
+  at: string,
+): LoopHealth {
+  const failed = summary.unresolvedFailures;
+  const unresolvedSince = failed > 0 ? previous.unresolvedSince ?? at : null;
+  return {
+    ok: unresolvedSince === null && !summary.executed?.failed && summary.breaches === 0
+      && !summary.scanError && !summary.scanHeadTimeout,
+    unresolvedSince,
+    failed,
+    breaches: summary.breaches,
+    ...(summary.scanError ? { scanError: summary.scanError } : {}),
+    ...(summary.scanHeadTimeout ? { scanHeadTimeout: true } : {}),
+  };
+}
+
 export async function runPass(pipeline: Pipeline): Promise<PassSummary> {
-  const summary: PassSummary = { deposits: null, redemptions: null, executed: null, attestations: 0, breaches: 0 };
+  const summary: PassSummary = {
+    deposits: null, redemptions: null,
+    recovered: { released: 0, flagged: 0 },
+    executed: null, attestations: 0, breaches: 0, unresolvedFailures: 0,
+  };
   if (pipeline.chain) {
-    // Catch up to the finalized head instead of re-reading one fixed window:
-    // the cursor is only advanced after a window's deposits are committed, so a
-    // restart resumes and a failed window is retried (idempotently).
-    const chain = pipeline.chain;
-    const window = chain.depositWindow ?? 2000;
-    const cursorChain = 'ethereum';
-    const cursor = await pipeline.store.getScanCursor(cursorChain);
-    let from = cursor ?? pipeline.fromBlock;
-    const head = await chain.finalizedBlock(cursorChain);
-    summary.deposits = { recorded: 0, skipped: 0, deferred: 0 };
-    let highestScanned = -1;
-    for (let windows = 0; from <= head && windows < 200; windows += 1) {
-      const to = Math.min(head, from + window - 1);
-      const result = await scanDeposits({
+    // A scanner outage must not stop settlement: a payout whose hash is already
+    // recorded only needs its ledger write. The failure is reported through
+    // `scanError` (and the heartbeat) instead of aborting the pass.
+    try {
+      // Catch up to the finalized head instead of re-reading one fixed window:
+      // the cursor is only advanced after a window's deposits are committed, so a
+      // restart resumes and a failed window is retried (idempotently).
+      const chain = pipeline.chain;
+      const window = chain.depositWindow ?? 2000;
+      const cursorChain = 'ethereum';
+      const cursor = await pipeline.store.getScanCursor(cursorChain);
+      let from = cursor ?? pipeline.fromBlock;
+      // Bound how long scanning may hold up settlement: a slow (but not failing)
+      // provider must not delay a recorded payout for the whole backfill. The
+      // clock starts before the head read, and the deadline is forwarded into
+      // the head and every batched request so no single step outlives the budget.
+      const scanDeadline = Date.now() + pipeline.scanBudgetMs;
+      summary.deposits = { recorded: 0, skipped: 0, deferred: 0 };
+      let truncated = false;
+      let head: number | undefined;
+      try {
+        head = await chain.finalizedBlock(cursorChain, scanDeadline);
+      } catch (error) {
+        if (error instanceof ScanBudgetExceededError) {
+          truncated = true;
+          // The head read never returned: unlike a productive mid-window yield,
+          // this pass scanned no block at all, so it must be visible as such.
+          summary.scanHeadTimeout = true;
+        } else {
+          throw error;
+        }
+      }
+      // A previous pass may have stopped inside the window; resume at the next
+      // batch instead of restarting at the first address (which could never fit).
+      let progress = await pipeline.store.getScanProgress(cursorChain);
+      if (head !== undefined) {
+        for (let windows = 0; from <= head && windows < 200; windows += 1) {
+          if (Date.now() > scanDeadline) {
+            truncated = true;
+            break;
+          }
+          // Finish the exact range whose early batches were committed. Widening
+          // its upper bound as the head moves would invalidate the checkpoint
+          // on every pass (or skip the new blocks for those early batches).
+          const resume = progress?.windowFrom === from ? progress : undefined;
+          if (resume && resume.windowTo > head) break; // a lagging RPC replica
+          const to = resume?.windowTo ?? Math.min(head, from + window - 1);
+          const startBatch = resume?.nextBatch ?? 0;
+          let result;
+          try {
+            result = await scanDeposits({
+              store: pipeline.store,
+              client: chain,
+              assets: pipeline.assets,
+              now: () => new Date().toISOString(),
+              newId: () => `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+              // One snapshot per window: a lagging replica on a second call must not
+              // defer a deposit of a window whose cursor is about to advance past it.
+              finalizedBlock: head,
+              deadline: scanDeadline,
+              startBatch,
+              planFingerprint: resume?.planFingerprint,
+              plan: resume?.plan,
+              // Persist the fixed plan and the index it actually resumes from
+              // before the first batch, so a new address allocated between
+              // passes cannot shift this window's indexes and a crash right
+              // after this write cannot trust a stale index with a new plan.
+              onPlan: async (plan, planFingerprint, restartBatch) => {
+                await pipeline.store.putScanProgress(cursorChain, {
+                  windowFrom: from,
+                  windowTo: to,
+                  nextBatch: restartBatch ?? startBatch,
+                  plan,
+                  ...(planFingerprint ? { planFingerprint } : {}),
+                });
+              },
+              // Observations are recorded before this runs, so the checkpoint can
+              // never skip a batch whose deposits were not persisted. The
+              // fingerprint makes the index meaningless if the watch plan changed.
+              onBatch: async (nextBatch, planFingerprint) => {
+                const fingerprint = planFingerprint ?? resume?.planFingerprint;
+                await pipeline.store.putScanProgress(cursorChain, {
+                  windowFrom: from,
+                  windowTo: to,
+                  nextBatch,
+                  ...(fingerprint ? { planFingerprint: fingerprint } : {}),
+                });
+              },
+            }, from, to);
+          } catch (error) {
+            if (error instanceof ScanBudgetExceededError) {
+              // Stopped mid-window: keep the per-batch progress (already durable),
+              // do not advance the block cursor, and let settlement run now.
+              if (error.partial) {
+                summary.deposits.recorded += error.partial.recorded;
+                summary.deposits.skipped += error.partial.skipped;
+                summary.deposits.deferred += error.partial.deferred;
+              }
+              truncated = true;
+              break;
+            }
+            // A real scanner error discards this pass's partial result, so the
+            // whole window must be retried rather than resumed past it.
+            await pipeline.store.clearScanProgress(cursorChain);
+            throw error;
+          }
+          summary.deposits.recorded += result.recorded;
+          summary.deposits.skipped += result.skipped;
+          summary.deposits.deferred += result.deferred;
+          // A window with deferred work is replayed next pass instead of skipped,
+          // so any intra-window checkpoint must not let us skip it.
+          if (result.deferred > 0) {
+            await pipeline.store.clearScanProgress(cursorChain);
+            progress = undefined;
+            break;
+          }
+          await pipeline.store.putScanCursor(cursorChain, to + 1);
+          await pipeline.store.clearScanProgress(cursorChain);
+          progress = undefined;
+          from = to + 1;
+        }
+      }
+      if (truncated) {
+        summary.scanBudgetExceeded = true;
+        console.warn('[asset-issuer] scan budget exhausted; settlement runs and the scan resumes next pass');
+      }
+      summary.redemptions = await scanRedemptions({
         store: pipeline.store,
         client: chain,
         assets: pipeline.assets,
         now: () => new Date().toISOString(),
         newId: () => `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-      }, from, to);
-      summary.deposits.recorded += result.recorded;
-      summary.deposits.skipped += result.skipped;
-      summary.deposits.deferred += result.deferred;
-      highestScanned = to;
-      from = to + 1;
+      }, pipeline.fromBlock);
+    } catch (error) {
+      summary.scanError = error instanceof Error ? error.message : String(error);
+      console.error('[asset-issuer] deposit scan failed', summary.scanError);
     }
-    if (highestScanned >= 0 && (cursor === undefined || highestScanned + 1 > cursor)) {
-      await pipeline.store.putScanCursor(cursorChain, highestScanned + 1);
-    }
-    summary.redemptions = await scanRedemptions({
-      store: pipeline.store,
-      client: chain,
-      assets: pipeline.assets,
-      now: () => new Date().toISOString(),
-      newId: () => `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-    }, pipeline.fromBlock);
   }
+  // A killed worker (deploy, OOM, node restart) leaves its claimed rows in
+  // `processing`; nothing else moves them, so the batch would never run again.
+  const staleBefore = new Date(Date.now() - pipeline.staleClaimMs).toISOString();
+  summary.recovered = await pipeline.store.recoverStaleClaims(
+    staleBefore,
+    new Date().toISOString(),
+  );
   summary.executed = await runOnce({
     store: pipeline.store,
     assets: pipeline.assets,
     l1: pipeline.minter,
     treasury: pipeline.treasury,
     now: () => new Date().toISOString(),
+    mintingEnabled: pipeline.mintingEnabled,
+    releaseEnabled: pipeline.releaseEnabled,
+    // The scanner just failed or could not read the finalized head: its RPC is
+    // also what re-verifies a deposit, so leave unverified deposits queued
+    // rather than failing them for the outage.
+    deferDeposits: !!summary.scanError || !!summary.scanHeadTimeout,
     ...(pipeline.verifyDeposit ? { verifyDeposit: pipeline.verifyDeposit } : {}),
+    ...(pipeline.verifyPayout ? { verifyPayout: pipeline.verifyPayout } : {}),
     // Releases require the exact outpoint verifier. The status-only intake
     // check is not a settlement check; if the exact verifier is absent the
     // executor fails closed instead of falling back to it.
@@ -328,7 +559,21 @@ export async function runPass(pipeline: Pipeline): Promise<PassSummary> {
     now: () => new Date().toISOString(),
   })).length;
   summary.breaches = reconcile(await pipeline.store.listReserves()).length;
+  summary.unresolvedFailures = await pipeline.store.unresolvedFailures();
   return summary;
+}
+
+/**
+ * A one-shot pass must fail its process when the outcome needs attention, so a
+ * cron wrapper notices. `loop` keeps running and reports the same verdict
+ * through its heartbeat instead.
+ */
+export function passNeedsAttention(summary: PassSummary): boolean {
+  return Boolean(summary.scanError)
+    || summary.scanHeadTimeout === true
+    || summary.breaches > 0
+    || (summary.executed?.failed ?? 0) > 0
+    || summary.unresolvedFailures > 0;
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
@@ -379,6 +624,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         ...(process.env.DEPOSIT_ASSET_ID ? { defaultDepositAssetId: process.env.DEPOSIT_ASSET_ID } : {}),
         ...(options.mintToken ? { mintToken: options.mintToken } : {}),
         ...(pipeline.verifyRedemption ? { verifyRedemption: pipeline.verifyRedemption } : {}),
+        redemptionReady: pipeline.releaseEnabled,
         network: options.network,
         auth,
       }).listen({
@@ -397,18 +643,56 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
     if (options.command === 'loop') {
       console.log(`[asset-issuer] loop every ${options.intervalMs} ms (live=${options.live})`);
+      let running = false;
+      let health: LoopHealth = { ok: true, unresolvedSince: null, failed: 0, breaches: 0 };
       const tick = async () => {
+        // Serialize passes: a slow backfill or a hanging signer must not stack
+        // concurrent passes over the same rows.
+        if (running) {
+          console.warn('[asset-issuer] previous pass still running; skipping this tick');
+          return;
+        }
+        running = true;
+        let summary: PassSummary | null = null;
         try {
-          console.log(JSON.stringify(await runPass(pipeline)));
+          summary = await runPass(pipeline);
+          console.log(JSON.stringify(summary));
         } catch (error) {
           console.error('[asset-issuer] pass failed', error instanceof Error ? error.message : error);
+        } finally {
+          running = false;
+          const at = new Date().toISOString();
+          if (summary) health = nextLoopHealth(health, summary, at);
+          else health = { ...health, ok: false, failed: null };
+          if (!health.ok) {
+            console.error('[asset-issuer] worker unhealthy', JSON.stringify(health));
+          }
+          // Heartbeat: a worker has no HTTP port, so a stalled loop would be
+          // invisible to `docker ps`. It carries the health verdict — a worker
+          // whose signer is failing is alive but not settling, and the compose
+          // healthcheck reads `ok`, not just the file's age.
+          if (options.heartbeatFile) {
+            try {
+              await writeFile(options.heartbeatFile, JSON.stringify({ at, ...health }));
+            } catch (error) {
+              console.error('[asset-issuer] heartbeat write failed',
+                error instanceof Error ? error.message : error);
+            }
+          }
         }
       };
       await tick();
       setInterval(() => { void tick(); }, options.intervalMs);
       return;
     }
-    console.log(JSON.stringify(await runPass(pipeline), null, 2));
+    const summary = await runPass(pipeline);
+    console.log(JSON.stringify(summary, null, 2));
+    if (passNeedsAttention(summary)) {
+      // Settled what it could, but the pass is not healthy: make `once` fail so
+      // cron/monitoring does not treat an outage as success.
+      console.error('[asset-issuer] pass finished unhealthy');
+      process.exitCode = 1;
+    }
   } finally {
     if (options.command !== 'loop' && options.command !== 'serve') await pipeline.close();
   }

@@ -19,7 +19,7 @@ Scaffold, with the parts that must be provable already tested:
 | External → L1 conversion with dust accounting | done + tested |
 | `supply <= reserve` invariant, per asset, plus caps | done + tested |
 | HTTP contract (`/assets`, `/balances`, `/statement`, `/transfers`, `/mint-requests`, `/redeem-intents`, `/transfers/:id`, `/health`) | done + tested with `fastify.inject`; `/redeem-requests` now rejects unsigned redeems |
-| Deposit-page contract (`/deposit-address`, `/deposits`) | done + tested — static or per-user, display units, `pending/credited/failed` |
+| Deposit-page contract (`/deposit-address`, `/deposits`) | done + tested — per-user derivation for EVM; a `static` shared EVM address is refused (no memo ⇒ no attributable owner) |
 | Postgres schema (`schema.sql`) incl. a DB-level solvency CHECK and a "completed is terminal" trigger | applied to a real Postgres 16 and verified |
 | Postgres `Store` (`src/store.pg.ts`) | **verified** against real Postgres: idempotency indexes, completed-terminal trigger, `supply <= reserve` CHECK, BigInt round-trip, attestations |
 | Deposit watcher (`src/watcher.ts`) + `src/chain.evm.ts` | done — ERC-20 `eth_getLogs` into custody **or per-user addresses**, `finalized` gate, idempotency, reserve credit, dust |
@@ -28,11 +28,15 @@ Scaffold, with the parts that must be provable already tested:
 | API auth (`src/auth.ts`) + executor claim/revalidation (`src/executor.ts`) | done — default-deny outside Test, bearer or account-bound HMAC, `FOR UPDATE SKIP LOCKED` claim, receipt/finality re-check before minting |
 | HSM/MPC adapter (`src/signers.ts`) | done — command protocol for `sweep-sign`, `l1-mint`, `treasury-release`; no key material in the service; local key paths remain Testnet/small-float |
 | Mint executor (`src/executor.ts`) + `src/l1.ts` / `src/l1.bigt-ai.ts` | done — **two-phase** `issue` (reissue → `issuance_ref`) and `pay` (drain pending signatures → pay the holder → `payout_ref`); a failed payment retries without reissuing, and an ambiguous issuance refuses an ordinary requeue. Gated by `ALLOW_LIVE_L1` |
-| Redemption verification (`BigtAiRedemptionVerifier`) | done — an intent's `l1TxHash` must have a confirmed output of the exact token/amount at `redemptionAddress`; the unique L1 reference backs one release. `BigtAiRedemptionSource` (blind scan) remains for diagnostics only |
-| Deposit scan cursor (`scan_cursors`) | done — catches up to the finalized head window by window and advances only after a window commits |
+| Redemption verification (`BigtAiRedemptionVerifier`) | done — an intent's `l1TxHash` must have a confirmed output of the exact token/amount at `redemptionAddress` carrying the account's funding memo; the unique L1 reference backs one release. Reads public outputs (`src/l1.read.ts`), so it works with an HSM/MPC signer that keeps the key out of the service. The address is only published when verification is wired |
+| Deposit scan cursor (`scan_cursors`) | done — catches up to the finalized head window by window and advances only after a window commits; a budget stop inside a window checkpoints the next address batch and the window's fixed watch plan in `scan_progress`, appending newly allocated addresses without shifting existing units |
 | Release (`Treasury`) | **not implemented** — `RefusingTreasury` fails loudly until the HSM/MPC custody adapter exists |
+| Payout ambiguity guard (`payout_attempted_at`) | done — the mint payment / treasury release is recorded before the signer runs; an ordinary requeue refuses an ambiguous payout (reconcile, then force) |
 | Reconciliation + attestations (`src/attestation.ts`, `/health`, `/metrics`) | done — publication target still to be chosen |
-| Runner (`src/cli.ts`) | done — `once` / `loop` / `attest` / `health` / `serve` |
+| Runner (`src/cli.ts`) | `loop` serializes passes, reports failed ledger rows and unmatched signer receipts in its heartbeat, and recovers abandoned claims (`STALE_CLAIM_MS`). Restarting or settling an unrelated operation does not clear a failure. |
+| Claim ownership (`renewClaim`, `attempts` as the generation) | done — a lease is renewed before every signer call and before each claimed row is touched, so a worker whose claim was recovered aborts without signing; a **usable** recorded payout (`payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`) is claimed and settled even with its signer, asset or adapter unavailable |
+| Requeue (`requeueOperation`) | done — one conditional `failed → pending` write; it never rewrites the generation or the signer evidence, so a stale retry cannot reopen a claimed row |
+| Readiness gates | done — mint work is claimed only with `ALLOW_LIVE_L1=1` **and** a real signer (command mode included); releases only with a live treasury; the redemption address is published only when both verification and release are wired |
 | Image | `deploy/Dockerfile.asset-issuer` (workspace build) — built and smoke-tested |
 
 `src/main.ts` runs the in-memory store and **refuses to start outside
@@ -144,14 +148,15 @@ Two address models, chosen per asset in `ASSETS_JSON`:
 
 | `depositAddressMode` | Receive address | Attribution |
 |---|---|---|
-| `static` (default) | `depositAddress`/`custodyAddress` for everyone | the sender (`from`), via `mapAccount` |
+| `static` (default) | **refused for EVM** (`/deposit-address` 503; `/assets` omits it) | none — an ERC-20 transfer has no memo |
 | `per-user` | one BIP32 address per L1 account | **the address itself** |
 
 `per-user` is the Binance shape and is required for exchange-origin deposits: an
 ERC-20 transfer carries no memo, so a shared address cannot tell two users apart
 when the sender is an exchange hot wallet. Allocation is idempotent and stored in
 `deposit_addresses` (unique account, **globally** unique address and index); the
-watcher scans every allocated address plus the shared custody address.
+watcher scans every allocated address. A transfer to the shared custody address
+is skipped rather than credited to the sender (`mapAccount` fails closed).
 
 ```text
 DEPOSIT_XPUB=xpub…           account-level xpub (m/44'/60'/0' or m/44'/60'/0'/0)

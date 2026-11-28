@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS p2p_swap_events (
 );
 CREATE INDEX IF NOT EXISTS p2p_swap_events_swap_idx ON p2p_swap_events (swap_id, event_seq);
 CREATE UNIQUE INDEX IF NOT EXISTS p2p_swap_events_seq_uidx ON p2p_swap_events (swap_id, event_seq);
+-- Background workers scan current swaps by status (server.ts: escrow hook and
+-- the conflict sweep), so they never starve behind a long tail of finished ones.
+CREATE INDEX IF NOT EXISTS p2p_swap_events_status_idx ON p2p_swap_events (status);
 
 -- Buyer's release destination (store-only: the social.p2p-swap record omits it,
 -- so a projection rebuild would lose the address needed to pre-sign/release).
@@ -73,6 +76,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS p2p_swap_events_seq_uidx ON p2p_swap_events (s
 CREATE TABLE IF NOT EXISTS p2p_swap_receive (
   swap_id         TEXT PRIMARY KEY,
   receive_address TEXT NOT NULL
+);
+
+-- The payment destination frozen when instructions are first issued (store-only
+-- PII): a seller editing their profile must not move an in-flight payment.
+CREATE TABLE IF NOT EXISTS p2p_swap_instructions (
+  swap_id TEXT PRIMARY KEY,
+  payload JSONB NOT NULL
 );
 
 -- Fiat rails (docs/p2p.md §11): the seller's collection profile (PII — never

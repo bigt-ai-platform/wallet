@@ -151,18 +151,23 @@ Acceptance:
    | | `static` (shared custody) | `per-user` (Binance-style) |
    |---|---|---|
    | Receive address | one `custodyAddress` | one BIP32 address per L1 account |
-   | Attribution | the sender (`from`) | **the address itself** |
+   | Attribution | none (no memo on ERC-20) | **the address itself** |
    | Exchange-origin deposit | ❌ sender is the exchange hot wallet | ✅ |
    | Sweep needed | no | yes, with gas management |
    | Key material | receive address only | xpub to derive; key only to sweep |
-   | Implementation | one config row | `depositAddressMode: "per-user"` + `DEPOSIT_XPUB` |
+   | Implementation | **refused** (`/deposit-address` 503) | `depositAddressMode: "per-user"` + `DEPOSIT_XPUB` |
 
    * **`per-user`** is the right choice if users will withdraw USDT from an
      exchange. The service derives `m/…/<index>` from an account-level xpub, so
      no private key is needed to receive; it stores the mapping in
      `deposit_addresses` and the watcher attributes by destination address.
-   * **`static`** is simpler and fine for a closed loop (“send only from this
-     wallet”); the issuer falls back to `mapAccount(from)`.
+   * **`static` is no longer offered for EVM**: an ERC-20 transfer has no memo,
+     so a shared address cannot say which L1 account it belongs to. Crediting
+     the sender (`from`) would mint to an Ethereum address L1 cannot pay, and
+     the sender is usually an exchange hot wallet. `/deposit-address` refuses
+     with 503 instead of handing out an address whose deposits would be lost in
+     custody; the scanner also skips those transfers (`mapAccount` defaults to
+     `undefined`), so the two sides cannot disagree.
    * A shared address + memo is not available on ERC-20. It is only relevant to
      memo chains and is kept in the config for those rails.
 
@@ -211,9 +216,12 @@ defaults, so list every asset you serve). USDT row:
 ```
 
 In `per-user` mode `depositAddress` is unused (the address comes from
-`/deposit-address`); `custodyAddress` is the omnibus/sweep target and a
-transfer there is skipped rather than credited to the sender. In `static` mode
-`depositAddress` (or `custodyAddress`) is what every user receives.
+`/deposit-address`) and is not published by `/assets`; `custodyAddress` is the
+omnibus/sweep target and a transfer there is skipped rather than credited to
+the sender. For EVM assets, `static` mode is refused: `/deposit-address`
+answers 503 and `/assets` omits the address, because an ERC-20 transfer cannot
+be attributed to a holder. Static addresses remain valid for memo/non-EVM
+rails.
 
 Rules the service enforces:
 
@@ -284,6 +292,21 @@ runs on a fresh volume, so an existing ledger would otherwise miss
 
 ## A4. Run the watcher / executor
 
+`serve` (the `issuer` service) is **HTTP only**: nothing settles there. Deposits
+are observed, mints signed and releases executed by `cli loop`, which ships as
+the `worker` service in `deploy/compose.asset-issuer.yml`. Keep both running:
+the API answers `/health` whether or not the worker is alive, so a missing
+worker looks healthy while deposit credit silently stops. The worker's
+healthcheck reads `HEARTBEAT_FILE` — `{ at, ok, failed, breaches }` written after
+every pass — and fails when the age is stale, when the last pass failed, **or**
+when failed operations or unmatched payout receipts remain in the ledger.
+Neither an idle pass nor an unrelated settlement clears them. Passes are serialized, and
+`STALE_CLAIM_MS` reclaims work a killed worker left claimed: untouched rows go
+back to `pending`, rows that may have signed are flagged for reconciliation,
+and a row with a **recorded** payout resumes at settlement without signing
+again. A lease (`renewClaim`) is renewed before every signer call, so a worker
+whose claim was recovered aborts instead of signing a second time.
+
 ```bash
 cd services/asset-issuer
 
@@ -316,25 +339,120 @@ Safety defaults:
 
 - Without `ETH_RPC_URL` nothing is scanned.
 - `DEPOSIT_XPUB` enables per-user addresses; without it a `per-user` asset
-  answers `/deposit-address` with 503 instead of a shared address.
-- Without `L1_URL` + `L1_ISSUER_KEY` minting is unavailable.
+  answers `/deposit-address` with 503 instead of a shared address. A `static`
+  shared ERC-20 address is refused the same way: an ERC-20 transfer carries no
+  memo, so its owner cannot be attributed (the sender is usually an exchange hot
+  wallet) and crediting it would mint to an account L1 cannot pay.
+- Without `L1_URL` minting is unavailable; without `L1_URL` **and** a
+  `redemptionAddress` the redemption address is not published, because a
+  return the service cannot verify would take the user's tokens and then be
+  refused. `L1_ISSUER_KEY` is not needed for that check: the verifier reads
+  public outputs (`src/l1.read.ts`), so `L1_SIGNER=command` works.
 - Without `ALLOW_LIVE_L1=1` nothing is signed — a staging pass reports what it
   *would* do.
 - **`serve` is default-deny outside Test**: set `AUTH_MODE=bearer` +
   `API_TOKEN` (transport auth) or `AUTH_MODE=hmac` + `API_HMAC_SECRET`
   (account-bound; needs a signing client/proxy). With `AUTH_MODE=off` and
   `NETWORK!=Test`, it refuses to start. `/health` stays public.
+- **Report-only means report-only.** `ALLOW_LIVE_L1=1` gates the mint signer in
+  *both* modes: with it unset the worker does not even claim mint work, so a
+  `L1_SIGNER=command` deployment cannot sign from an unattended loop. Likewise
+  `ALLOW_LIVE_TREASURY=1` + `TREASURY_RELEASE_COMMAND` gate releases; without
+  them the redemption address is not published at all.
 - **`L1_SIGNER=command` + `L1_MINT_COMMAND`** keeps the L1 key out of this
   process; the HSM/MPC command owns reissue+pay. Local `L1_ISSUER_KEY` is the
   Testnet/small-float path. See [`issuer-hsm-adapter.md`](./issuer-hsm-adapter.md).
 - The executor claims operations atomically and re-verifies a chain-observed
   deposit against `eth_getTransactionReceipt` + `finalized` before minting; a
   DB row alone is not proof.
+- **A payout is never retried blindly.** `payout_attempted_at` is written before
+  the mint payment / treasury release runs. A failure after that point is
+  ambiguous (the signer may already have broadcast), so an ordinary requeue
+  refuses; reconcile the chain, then requeue with `force`. The requeue itself is
+  one conditional write (`status='failed'` …) that never rewrites the generation
+  or the signer evidence, so two retries (or a retry racing a claim) cannot
+  reopen a row another worker owns.
+- **A recorded payout settles on its own.** A row that carries a payout hash is
+  claimed even when its kind's signer is disabled, and skips deposit/redemption
+  re-verification: the payment already happened, and the original funding output
+  may have been swept since. Only the ledger write remains. "Recorded" means a
+  **usable** hash (at least one alphanumeric character) — a whitespace-only or
+  punctuation-only reference left by an old local signer is quarantined, not
+  treated as unpaid.
+- **Settlement does not depend on current configuration.** A recorded payout is
+  settled even when the asset has since been disabled or removed from
+  `ASSETS_JSON`, and a paid `transfer` settles without a distributor executor:
+  only the signer path reads those settings.
+- **An unusable reference is quarantined, not normalized into "unpaid".** The
+  rule is `payout_ref COLLATE "C" ~ '[A-Za-z0-9]'` in SQL and `/[A-Za-z0-9]/` in
+  TypeScript — deliberately not `btrim()`, which strips **spaces only**, or
+  `[[:alnum:]]`, which is locale-sensitive (`'é'` matches it under
+  `en_US.utf8`), so a tab-only or non-ASCII reference used to survive migration
+  while the decoder emptied/rejected it. On migration an unsettled unusable row
+  is marked `failed` with a reconcile message and `payout_attempted_at` set (so
+  `requeue` refuses it without `force`); only then
+  is the reference nulled. At runtime the executor quarantines it rather than
+  signing or settling. The decoder keeps the raw value so the quarantine branch
+  can see it, and the migration is idempotent.
+- **An Ethereum payout must be a real transaction hash.** On the release and
+  distributor paths the signer response must match `0x` + 64 hex digits before
+  it is recorded; `hasRecordedPayout` alone would accept `'0x'` or `'pending'`.
+  A malformed response fails the operation with `payout_attempted_at` set, so the
+  ledger is untouched and an ordinary requeue still requires reconciliation.
+  The same rule applies to a **stored** legacy reference: a recovered release
+  with `payout_ref = 'pending'` is quarantined without clearing the reference,
+  so it can never re-enter the signable queue and never retires supply.
+- **A deferred deposit must not starve settlement.** During a scan outage unpaid
+  deposits are excluded **in the claim query** (`deferDeposits`), not returned
+  afterwards: otherwise the oldest rows would fill every batch and hide recorded
+  payouts behind them for the whole outage.
+- **A recorded release settles from the stored amount.** It no longer validates
+  the destination or re-derives the external amount, so a decimals change after
+  the payout cannot strand the ledger write.
+- **The scanner is bounded per request, per batch and per pass.** `ETH_RPC_TIMEOUT_MS`
+  (default 15 s) aborts a request whose body never ends, and
+  `ETH_SCAN_BUDGET_MS` (default 60 s) caps how long one pass may scan before it
+  settles what is queued — a slow-but-healthy provider therefore cannot delay a
+  recorded payout for a whole backfill. The deadline also bounds the finalized-head
+  read. A window that stops mid-way checkpoints its next stable address batch in
+  `scan_progress`, so the next pass resumes there instead of restarting at the
+  first address forever. The open window also stores its **fixed watch plan**:
+  allocating a new deposit address appends a unit at the end instead of shifting
+  existing indexes, so routine address allocation cannot restart the window.
+  A fingerprint remains for older checkpoints without a stored plan. The saved end
+  block stays fixed while that window is open, even if the finalized head advances;
+  new blocks get their own window. The block cursor advances after each completed
+  window, and `scanBudgetExceeded` marks a truncated scan. A head read that times
+  out is separated as `scanHeadTimeout`, so repeated passes that never scan a block
+  are unhealthy instead of looking like a productive yield; unpaid deposits are
+  deferred during that outage too, because receipt verification uses the same RPC.
+  Both settings must be
+  forwarded by compose (`deploy/compose.asset-issuer.yml`).
+- **A scanner outage no longer blocks settlement.** The deposit scan runs in its
+  own guard; a failure is reported as `scanError` (heartbeat → unhealthy) while
+  claim recovery, settlement and attestation still run in the same pass. The
+  cursor stays where it was, so the window is replayed. Unpaid deposits are then
+  *deferred* (left `pending`) instead of failed: receipt verification uses the
+  same RPC, so the outage says nothing about the deposit.
+- **`cli once` exits non-zero when the pass needs attention.** A one-shot pass
+  still settles everything it can, then sets exit code 1 for a scan error, a
+  failed operation, a solvency breach or unresolved receipts — a cron wrapper no
+  longer sees an outage as success. `loop` keeps running and reports the same
+  verdict through its heartbeat.
+- `POST /transfers` is closed (501) until a distributor settlement executor is
+  wired, and refuses the shared `bearer` token even then: a shared secret
+  cannot prove ownership of the account it debits. Use `AUTH_MODE=hmac`.
 - `FROM_BLOCK` seeds the **persisted scan cursor** the first time a chain is
   seen (`scan_cursors`). Each pass then scans forward window by window to the
   finalized head and advances the cursor only after the window's deposits are
-  committed, so a restart resumes and a failed window is retried. Idempotency
+  committed, so a restart resumes and a failed window is retried. A budget stop
+  inside a window checkpoints the next address batch in `scan_progress`, so the
+  next pass continues instead of replaying the first batch forever. Idempotency
   (`(chain, txHash, logIndex)`) still makes overlapping replays safe.
+- **Do not spend a redemption output before its release settles.** Verification
+  reads the address's *spendable* outputs (the node's account index), so moving a
+  user's return to the omnibus first makes the release fail closed. Sweep after
+  the redeem completes; the same rule applied to the earlier key-based verifier.
 
 ## A5. Expose the endpoints the `/deposit` page speaks
 
@@ -353,7 +471,7 @@ implemented by `services/asset-issuer/src/server.ts`:
 
 | Page call | Issuer behaviour |
 |---|---|
-| `GET /deposit-address?account=<L1>[&assetId=usdt]` | `per-user`: look up / derive the address for that L1 account and persist it. `static`: return `depositAddress ?? custodyAddress`. `assetId` defaults to `DEPOSIT_ASSET_ID`, else the first `depositKind: "evm"` asset |
+| `GET /deposit-address?account=<L1>[&assetId=usdt]` | `per-user`: look up / derive the address for that L1 account and persist it. `static` on an EVM asset: 503 (unattributable ERC-20 deposit); non-EVM rails return `depositAddress ?? custodyAddress`. `assetId` defaults to `DEPOSIT_ASSET_ID`, else the first `depositKind: "evm"` asset |
 | `GET /deposits?account=<L1>[&assetId=usdt][&limit=50]` | that account's `deposit` operations: `completed → credited` (with `creditedAt`), `failed → failed`, else `pending`; `hash` = the chain `txHash`; amounts formatted at the L1 scale |
 
 The client now sends the **L1 address** to both calls (`deposit.tsx` uses
@@ -489,8 +607,10 @@ Below the address card, **Pay from this wallet** signs an ERC-20 `transfer`
 from the wallet's own Ethereum USDT balance to the deposit address:
 
 1. Enter an amount (≥ minimum, ≤ balance) in `deposit-amount`.
-2. Tap **Deposit** (`deposit-submit`); approve the transaction sheet (auto under
-   `E2E_AUTOCONFIRM`).
+2. Tap **Deposit** (`deposit-submit`); the fee is estimated, shown on the
+   transaction sheet (auto under `E2E_AUTOCONFIRM`) and enforced at broadcast —
+   the same `maxFeeWei` ceiling `/withdraw` uses, so a rising estimate is refused
+   instead of silently charged.
 3. The app broadcasts, adds a pending history row, shows a notice and refreshes.
 
 This is only the **Ethereum** leg; the L1 credit still comes from the issuer.
@@ -739,10 +859,10 @@ Incidents:
    `publicInfo.address` to `/deposit-address` and `/deposits`; an older client
    sent the EVM account to the first. Accept both if you still serve old builds.
 3. **Per-user attribution is by destination address, not sender.**
-   `EvmChainClient` maps an allocated address to its L1 account and only uses
-   `mapAccount(from)` for the shared `custodyAddress`. With `static`, the sender
-   is often an exchange hot wallet, which is exactly why `per-user` exists.
-   Unknown senders/addresses are skipped, never credited to a stranger.
+   `EvmChainClient` maps an allocated address to its L1 account. A transfer to
+   the shared `custodyAddress` has no attributable owner (`mapAccount` defaults
+   to `undefined`), which is exactly why `per-user` is the only offered EVM
+   mode. Unknown senders/addresses are skipped, never credited to a stranger.
 4. **The generic issuer registry has no `usdt` entry**
    (`expo-app/sources/lib/externalAssets.ts`), so `/assets`/`/balances` rows for
    `usdt` are dropped by the wallet's distributor screen. Add the registry entry
@@ -769,8 +889,10 @@ Incidents:
     fragmented across addresses.
 12. **The scan cursor is persisted.** Each pass catches up to the finalized head
     in `logChunk` windows and advances `scan_cursors` only after the window's
-    deposits are committed. `FROM_BLOCK` only seeds a chain that has never been
-    scanned. Reset the row to deliberately re-scan (deposits are idempotent).
+    deposits are committed. A truncated window keeps a `scan_progress` checkpoint
+    (stable address batch), so the next pass resumes inside it. `FROM_BLOCK` only
+    seeds a chain that has never been scanned. Reset the rows to deliberately
+    re-scan (deposits are idempotent).
 
 ---
 

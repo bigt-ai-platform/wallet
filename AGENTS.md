@@ -786,3 +786,560 @@ After any failing run, `e2eremote.sh` stops the infra via `infra.sh down`.
   requiring a spendable balance. A new payment requires the issuer's canonical
   `l1TokenId` (no name fallback) and shows the exact L1 transfer in the
   confirmation sheet.
+
+## Notes as of 2026-11-26 (stablecoin review: issuer + deposit/withdraw + spot)
+
+A review of the USDT rail found seven handoff faults; each is now fixed and
+covered by tests.
+
+- **The deployment had no settlement worker.** `compose.asset-issuer.yml` started
+  only Postgres and `main.js` (HTTP), while deposits/mints/releases run in
+  `cli loop` — so `/health` answered while nothing settled. The stack now ships a
+  `worker` service (`node dist/cli.js loop`, shared `x-issuer-env` anchor, waits
+  for the `issuer` to seed assets) with a `HEARTBEAT_FILE` healthcheck
+  (`INTERVAL_MS`, `HEARTBEAT_MAX_AGE_MS`) so a wedged loop is unhealthy instead
+  of invisible. `deploy/region.sh destroy` also removes `…-worker`.
+- **A retried deposit could pay twice.** The local signer broadcasts before it
+  can report a hash, so a timeout left the outcome unknown; requeue only guarded
+  *issuance*. `payout_attempted_at` (new `operations` column) is written before
+  `l1.pay` / `treasury.release`, and `requeue` refuses while it is set without a
+  `payoutRef` (reconcile, then `{force:true}`). Tests: `executor.test.ts` mint and
+  release cases.
+- **Static EVM deposits credited a payable-less account.** The scanner used the
+  Ethereum sender (`0x…`) as the L1 account, so a real shared-address deposit
+  issued supply and then failed at `pay` (`Address.fromBase58`). `mapAccount` now
+  defaults to `undefined` (skip, never guess) and `/deposit-address` answers 503
+  for `static` + `depositKind: "evm"` with an actionable message;
+  `expo-app` surfaces that message (`ethBridge.getDepositAddress` parses
+  `{error}`). Per-user addresses are the only EVM mode. Tests:
+  `chain.evm.test.ts`, `server.test.ts`, `ethBridge.test.ts`.
+- **Redemption could take the user's L1 return and then 503.** Verification
+  needed `L1_ISSUER_KEY`, but the documented production path is
+  `L1_SIGNER=command`; the wallet funds the return *before* submitting the
+  intent. `src/l1.read.ts` now verifies from the redemption address's **pubkey
+  hash** (base58check-decoded) via the node's public `POST /getOutputs`, parsing
+  rows with the SDK's `UTXO.fromJSONObject` — no key, same fields as the old
+  path. `main.ts`/`cli.ts` fall back to it, and `/assets` publishes
+  `redemptionAddress` **only when** a verifier is wired. Tests:
+  `l1.read.test.ts` (hash/checksum, mapping, end-to-end verify), `server.test.ts`.
+- **Spot could select an impostor "USDT".** Quotes were resolved by symbol
+  (L0 first); redemption demands the issuer's canonical `l1TokenId`, so a
+  same-named token could be traded into but never redeemed.
+  `expo-app/sources/lib/issuerQuote.ts` binds issuer-backed symbols to that exact
+  id with **no** name fallback (unlisted ⇒ market omitted), used by `trade.tsx`
+  and `HomeScreen`; `httpService.findExchangeTokenById` is the exact lookup.
+  Tests: `lib/__tests__/issuerQuote.test.ts`.
+- **`POST /transfers` accepted unsettleable, unowned work.** It debited
+  available→pending before enqueueing (two writes; the shipped pipeline has no
+  transfer executor, so the debit stranded) and a shared `bearer` could debit any
+  account. The route is now 501 unless `transfersEnabled` (no executor, no
+  route), 403 for `AUTH_MODE=bearer`, and uses `Store.putTransfer` — one
+  transaction that locks the holder row, debits and inserts the operation
+  (Memory + Pg). Tests: `store.test.ts`, `server.test.ts`.
+- **Deposit "Pay from this wallet" bypassed the fee approval.** It confirmed only
+  amount/recipient. It now estimates the transfer fee up front (`prepareTokenTransfer`),
+  shows it on the card and the confirm sheet, and binds `maxFeeWei` at broadcast;
+  `FeeExceedsApprovalError` re-estimates and asks again.
+
+A second review of that work found seven more gaps, also fixed:
+
+- **Report-only deployments could sign through the HSM command.** `L1_SIGNER=command`
+  is constructed independently of `ALLOW_LIVE_L1`, and the new worker runs
+  unattended. `buildPipeline` now requires `live` for minting in *both* modes,
+  and the executor claims only executable kinds (`claimPending(limit, { kinds })`),
+  so gated work stays `pending` instead of failing. Same for releases: only a
+  live treasury makes them claimable.
+- **Redemption readiness was verification-only.** With `L1_URL` + a redemption
+  address the API published the address even with no treasury release, so the
+  wallet funded a return the worker could only fail. `/assets` now publishes it
+  only when `verifyRedemption && redemptionReady`, and `/redeem-intents` answers
+  503 (before any debit) when `TREASURY_RELEASE_COMMAND`/`ALLOW_LIVE_TREASURY`
+  are not set.
+- **Spot still fell back to a same-named token during an issuer outage.** An
+  unreachable `/assets` (or a row without `l1TokenId`) used to fall through to
+  name lookup. `ISSUER_BACKED_SYMBOLS` (`USDT`, the only redeemable asset) now
+  resolves strictly by canonical id: unreachable/unlisted ⇒ the market is
+  omitted. Name lookup remains for non-issuer quotes (CNY).
+- **The wallet still offered a static deposit address.** `getDepositAddress`
+  returned the device's `EXPO_PUBLIC_ISSUER_DEPOSIT_ADDRESS` when no API was
+  configured, which the scanner now skips — a QR that loses USDT. It returns
+  `null` instead (and for an API response without an address), the Settings input
+  is gone (`issuerAddress` is kept only so old configs parse), and
+  `isBridgeConfigured` requires the API.
+- **The fee was approved but not always shown.** Deposit supplied it only as
+  `confirmTx` subtitle text, which the WebAuthn path never renders. The card now
+  has a live fee estimate (`deposit-fee`, `prepareTokenTransfer`), Submit stays
+  disabled until it exists, and the sheet repeats amount/destination/ceiling.
+- **A failing pass still looked healthy.** The heartbeat was written in `finally`,
+  so a dead RPC kept the worker green. It is now `{ at, ok }` and the compose
+  healthcheck requires `ok === true`; loop passes are serialized.
+- **A hard restart stranded claimed operations.** `claimPending` now records
+  `updated_at`, and `recoverStaleClaims` (run at the start of each pass,
+  `STALE_CLAIM_MS`) returns untouched claims to `pending` and flags claims that
+  may already have signed (`failed`, reconcile before requeue).
+
+A third review closed the race those two fixes opened, plus four narrower gaps:
+
+- **Recovery could duplicate a mint/payout.** A batch is claimed in one statement
+  and executed row by row, so a slow row could let another worker reclaim the
+  untouched tail while the first worker still held it. `attempts` is now the
+  ownership generation: `Store.renewClaim(id, attempts)` extends the lease and
+  the executor renews before touching each row and before **every** signer call,
+  aborting with `ClaimLostError` (counted as `skipped`, no write) when it lost
+  ownership. `store.test.ts`, `executor.test.ts` (a `renewClaim:false` store),
+  `pg-smoke.ts`.
+- **A recorded payout was treated as ambiguous.** Recovery flagged any row with
+  `payout_ref`, stranding a payment whose hash proves the signer already ran.
+  `isAmbiguousClaim` now excludes rows with a payout: they return to `pending`
+  and the executor resumes at settlement (`executeMint`/`executeRelease` skip
+  the signer; the transfer branch gained the same guard so a distributor
+  transfer is not paid twice). Tests cover all three kinds.
+- **The wallet could fund a redemption after releases were paused.** `/assets`
+  is now re-read immediately before a **new** L1 funding payment
+  (`lib/redeemReadiness.ts`): a withdrawn address or changed `l1TokenId` refuses
+  with the existing messages; resuming an already-sent return is untouched.
+  `redeemReadiness.test.ts`.
+- **Spot and redemption could still disagree on the token.** `canonicalTokenId`
+  resolves by the stable asset id first and refuses an ambiguous symbol, so a
+  same-named row cannot win by catalog order; `deposit.tsx` takes the address and
+  id from the same row. Tests cover both orderings.
+- **The worker looked healthy while payouts failed.** `nextLoopHealth` keeps a
+  settlement failure unresolved across idle passes and clears it only when a
+  pass settles work (a solvency breach is always unhealthy); the heartbeat
+  carries `ok/failed/breaches`. `cli.test.ts` covers the transitions.
+- **Ineligible work was still claimable.** `mintingEnabled` now also requires a
+  real signer (`L1_SIGNER=local` without a wallet no longer counts),
+  `transfer` is claimed only with a distributor executor, and `kinds: []` means
+  "claim nothing" instead of "claim all".
+
+Docs updated: `docs/usdt-issuer-deposit-withdraw.md` (worker, static refusal,
+keyless verification, payout/transfer rules), `docs/issuer-hsm-adapter.md`,
+`docs/assets-deposit-withdraw.md`, `services/asset-issuer/README.md`,
+`deploy/env.issuer.example`.
+
+### Fourth review: retry ownership, finality snapshots, settlement-only rows
+
+- **A requeue could clobber a live claim.** `requeue()` read the row, checked it,
+  then wrote the whole snapshot back through the unconditional upsert — so two
+  operator retries, or a retry racing a claim, could reset `attempts` and erase
+  the signer-attempt marker. It is now `Store.requeueOperation`, a single
+  conditional `failed → pending` write that preserves the generation and every
+  signer reference. Tests: `store.test.ts`, `pg-smoke.ts`.
+- **The conditional SQL needed `IS NOT DISTINCT FROM`.** `issuance_ref =
+  'attempted'` is NULL on an untouched row, and `false OR NULL` leaves the whole
+  predicate NULL, so the requeue matched nothing (caught by `pg-smoke`, not the
+  memory store). Also hardened the identical expression in
+  `recoverStaleClaims`.
+- **A lagging finality read could drop a deposit.** The scan took a pass-level
+  head, then asked the RPC per observation; a lagging replica on the second call
+  marked the deposit `deferred` while the caller advanced the cursor past it. The
+  watcher now takes one `finalizedBlock` snapshot per window, and a window with
+  any deferred work stops the cursor advance so it is replayed. Test:
+  `cli.test.ts` "records a deposit even when a second finality read lags".
+- **A recorded payout needed signing to settle.** `runOnce` checked signer
+  eligibility and re-verified the funding before reaching the skip-signing
+  branch, so a restart after the payout hash was persisted could strand it (or
+  fail once the funding output was swept). Recorded-payout rows are now claimed
+  regardless of kind (`includeRecordedPayouts`) and skip verification; a
+  fully-disabled deployment still settles them.
+- **Approval could outlive its readiness check.** The wallet re-read `/assets`
+  before `confirmTx`, then funded from the cached address after the sheet closed.
+  It re-checks token id **and** address immediately before paying
+  (`checkRedeemReadiness({ expectedAddress })`), refusing a rotate/pause that
+  happened during authentication. Tests: `redeemReadiness.test.ts`.
+
+### Fifth review: blank references, settlement-only coupling, scanner isolation
+
+- **A blank `payout_ref` could sign in report-only mode.** PostgreSQL counted
+  `payout_ref IS NOT NULL` as settlement-only work, but the row decoder dropped
+  the empty string, so the executor saw an *unpaid* operation and — with a
+  command signer configured — could call `issue`/`pay` under `ALLOW_LIVE_L1=0`.
+  "Recorded" now means non-blank everywhere (`hasRecordedPayout`), the claim and
+  requeue SQL use `btrim(...) <> ''`, `schema.sql` normalizes existing blanks to
+  NULL, and the executor hands back any row whose kind this deployment cannot
+  execute instead of signing it. Tests: `store.test.ts`, `executor.test.ts`,
+  `pg-smoke.ts`.
+- **Settlement-only work still read current configuration.** A paid `transfer`
+  failed for lack of a distributor executor, and a paid mint/release failed once
+  its asset was disabled or removed. Those checks now apply only to the signer
+  path, and settlement uses a minimal asset stub, so a restart after the payout
+  always finishes the ledger write.
+- **A scanner outage blocked unrelated settlement.** `runPass` awaited the whole
+  deposit scan before recovering claims or settling, so a failing RPC could keep
+  a paid operation open indefinitely. The scan is now isolated: failures surface
+  as `scanError` in the summary and heartbeat (worker unhealthy) while recovery,
+  settlement and attestation still run, and the cursor stays put.
+
+### Sixth review: legacy evidence, one notion of "paid", outage isolation
+
+- **The blank-reference migration erased the ambiguity.** Nulling an unsettled
+  blank `payout_ref` made a row that may have been paid look unpaid (and, on
+  legacy rows, `payout_attempted_at` was null too). The migration now quarantines
+  first — `status='failed'`, a reconcile message, `payout_attempted_at` set — and
+  only then nulls the reference; it is idempotent because it matches a *non-null*
+  blank. Verified against PostgreSQL 16 with a pre-existing row and a triple
+  schema re-apply.
+- **The executor still used raw-truthiness as "paid".** Dispatch classified with
+  `hasRecordedPayout`, but the mint/release/transfer paths tested `!payoutRef`, so
+  a whitespace reference settled a mint and credited the holder with no signer
+  (`completed: 1`, reproduced locally). All three now use `hasRecordedPayout`, and
+  a blank reference is quarantined at dispatch — never signed, never settled.
+  Tests: `executor.test.ts` (signing enabled), `store.test.ts`, `pg-smoke.ts`.
+- **A scan outage failed queued deposits.** Unpaid deposits depend on the same RPC
+  for receipt verification, so catching `scanError` and then executing them
+  produced spurious `failed` rows. `runOnce` now takes `deferDeposits` (set from
+  `scanError`) and hands unpaid deposits back to `pending` while recorded payouts
+  still settle in the same pass.
+- **`cli once` reported success on a failed scan.** It now settles what it can and
+  then exits 1 (`passNeedsAttention`: scan error, failed operation, breach or
+  unresolved receipt) — verified locally, exit code 1 with `scanError`.
+
+### Seventh review: empty references, claim-time deferral, stalled RPC
+
+- **The empty string slipped past the blank-reference quarantine.** The guard was
+  `!!payoutRef`, so `''` (falsy) fell through and the executor signed a pending
+  mint again — reproduced with mocked signers: two calls, `completed: 1`. The
+  check is now `payoutRef !== undefined`, and the regression loops over `''`,
+  `' '`, `'\t'` and `'\n'`, asserting no signer call and no credit for each.
+- **Deferred deposits starved recorded payouts.** `deferDeposits` returned
+  deposits to `pending` *after* the batch was claimed, so 50 older unpaid deposits
+  filled every pass and a newer paid row never ran (reproduced: two passes,
+  `skipped: 50, completed: 0`). Deferral is now part of the claim query
+  (`deferDeposits` in `ClaimOptions`, SQL `$5`), so paid rows and independent
+  releases are claimed first. Verified against PostgreSQL 16 and in `runOnce`.
+- **A stalled RPC could still block the pass.** `scanError` only helps when the
+  request throws, and the EVM client had no request deadline. `ETH_RPC_TIMEOUT_MS`
+  (default 15 s) aborts the request and body read; test: a server that sends
+  headers and never finishes the body.
+- **A recorded release re-derived the external amount.** Destination validation
+  and `fromL1Amount` ran before the paid check, so a decimals change could strand
+  a settled payout. Recorded releases now settle directly from the stored L1
+  amount.
+
+### Eighth review: SQL/JS disagreement on "blank", scanner budgets
+
+- **`btrim()` strips spaces only.** The blank-reference migration and claim
+  filter used `btrim(payout_ref) = ''`, while the row decoder used JavaScript
+  `trim()`. A tab-only reference survived migration (`length(btrim(E'\t')) = 1`
+  on PostgreSQL 16), was dropped by the decoder, and the executor signed it as
+  unpaid work — reproduced with mock signers: two calls. "Usable" is
+  `payout_ref COLLATE "C" ~ '[A-Za-z0-9]'` in SQL and `/[A-Za-z0-9]/` in
+  TypeScript (locale-independent after the ninth review below), the
+  decoder keeps the raw value so the quarantine branch sees it, and the migration
+  flags tab/NBSP/punctuation-only rows. Verified end to end against PostgreSQL 16:
+  migration quarantines them and `runOnce` makes **zero** signer calls.
+- **Compose forwarded `ETH_RPC_URL` but not the new timeout.** The worker silently
+  used the 15 s default. `ETH_RPC_TIMEOUT_MS` and the new `ETH_SCAN_BUDGET_MS` are
+  both in the shared `x-issuer-env` anchor now.
+- **Scanning could still starve settlement for a whole backfill.** Per-request
+  deadlines do not bound 200 windows of slow-but-successful calls.
+  `ETH_SCAN_BUDGET_MS` (default 60 s) stops the scan, settles what is queued, and
+  resumes from the persisted cursor; `scanBudgetExceeded` marks the truncation.
+  Test: a provider taking 20 ms per window with a 1 ms budget still settles a
+  recorded payout in the same pass.
+
+### Ninth review: receipt validation, locale-independent "usable", bounded windows
+
+- **An unusable signer response could complete a payout.** Both `recordPayout`
+  implementations only rejected `trim()`-empty strings, so a mock mint-payment
+  signer returning `'---'` completed the row, credited the holder and stored
+  `'---'` — for which `hasRecordedPayout` is false. Both stores now apply the
+  shared `hasRecordedPayout` rule **before** journalling the receipt or writing
+  the reference, so the executor fails the row with no ledger effect; the signer
+  attempt leaves `payout_attempted_at`, so an ordinary requeue refuses and
+  reconciliation is required. Regressions: `executor.test.ts` (mock `'---'`),
+  `store.test.ts`, and `pg-smoke.ts` (both stores).
+- **SQL and JS disagreed on non-ASCII letters.** Under `en_US.utf8`,
+  `'é' ~ '[[:alnum:]]'` is true while JS `/[A-Za-z0-9]/` is false: the migration
+  left the row alone and SQL could claim it as settlement-only work. Every
+  predicate (`schema.sql` migration, claim, requeue, recovery, `recordPayout`,
+  `saveOperation`) now uses `payout_ref COLLATE "C" ~ '[A-Za-z0-9]'` (and its
+  negations), matching TypeScript exactly. `pg-smoke.ts` covers `'é'` in claim,
+  requeue and a real schema re-apply.
+- **The scan budget bounded windows, not batches.** The deadline started after
+  the finalized-head read and was only checked between windows, so one window of
+  100 slow `eth_getLogs` batches could delay settlement for minutes. The clock now
+  starts before the head read, the deadline is forwarded into `deposits()`, each
+  batch checks it and uses the remaining time as its request timeout, and a
+  mid-window stop (`ScanBudgetExceededError`) leaves that window's cursor
+  unchanged while settlement runs. Tests: `chain.evm.test.ts` (an aborted batch)
+  and `cli.test.ts` (a slow multi-batch window with a recorded payout waiting).
+
+### Tenth review: window progress, EVM hash format, head deadline
+
+- **A window that could never fit the budget never progressed.** The client
+  accumulated observations and discarded the partial window on a budget stop, so
+  every pass rescanned the first address batches and the last batch was never
+  reached. `EvmChainClient` now sorts addresses (stable batch indexes), streams
+  each batch through `onObservations`, and checkpoints the next batch through
+  `onBatch` only after those observations are durably recorded. The CLI stores
+  the checkpoint in the new `scan_progress` table keyed by `(windowFrom,
+  windowTo)` and resumes there; the block cursor still advances only when the
+  whole window finishes. A real scanner error clears the checkpoint so the window
+  is replayed. Test: `cli.test.ts` runs three address batches with a budget that
+  fits two — pass 1 leaves `nextBatch: 2`, pass 2 records the third batch's
+  deposit and advances the cursor. `pg-smoke.ts` covers the store round-trip.
+- **`hasRecordedPayout` was too weak for an Ethereum receipt.** It accepts any
+  string with one alphanumeric, so a treasury adapter returning `'0x'` or
+  `'pending'` retired supply and reserve. `executeRelease` (and the distributor
+  transfer path) now require `0x` + exactly 64 hex digits before recording the
+  receipt. A malformed response leaves `payout_attempted_at` set, the ledger
+  unchanged, and an ordinary requeue refused. Test: `executor.test.ts` loops
+  `'0x'`, `'pending'`, a 63-digit hash and a non-hex hash.
+- **The finalized-head read ignored the pass deadline.** Only `eth_getLogs` got
+  the remaining budget, so a stalled head could hold settlement for the full
+  default 15 s request timeout. `finalizedBlock(chain, deadline)` is threaded
+  through `composeChainClient` and `runPass`; the EVM client uses it as the RPC
+  timeout. A budget stop on the head is an orderly truncation (settlement still
+  runs), not `scanError`. Tests: `chain.evm.test.ts` (stalled head aborts at the
+  budget) and `cli.test.ts` (stalled head with a recorded payout waiting).
+
+### Eleventh review: stored EVM refs, plan changes, head-only starvation
+
+- **A stored malformed Ethereum reference still settled.** `hasRecordedPayout`
+  accepted `'pending'`, so a restart of a pending redemption retired supply and
+  reserve with no signer. `hasUsablePayout` now additionally requires
+  `0x` + 64 hex for `withdrawal`/`redeem`/`transfer`; `runOnce` quarantines such
+  a row (keeping `payout_ref` for reconciliation, setting
+  `payout_attempted_at`), and `executeRelease` refuses it directly.
+  `isAmbiguousClaim` and the PostgreSQL requeue/recovery predicates use the same
+  rule, so it cannot be reopened as signable work. Tests: `executor.test.ts`
+  (legacy `'pending'`, zero ledger change, zero signer calls), `store.test.ts`,
+  `pg-smoke.ts`.
+- **A batch checkpoint was not bound to the watch plan.** The index could point
+  into a different asset/address list after a config change (remove A and B
+  becomes batch zero), skipping B while the cursor advanced. The EVM client now
+  builds an ordered plan of `(asset, contract, address batch)` units, hashes it
+  with the batch size and stores that fingerprint in `scan_progress`
+  (`plan_fingerprint`); a mismatch replays the window from batch zero. Test:
+  `cli.test.ts` truncates after A with `[A, B]`, removes A, and asserts B's
+  deposit is credited exactly once.
+- **A head-only timeout looked healthy.** `runPass` now sets `scanHeadTimeout`
+  when the finalized-head read itself hits the budget. Settlement still runs,
+  but `passNeedsAttention` (and therefore `cli once`) fails and the heartbeat is
+  unhealthy, so a scanner that never reads a block cannot stay green while it
+  settles unrelated payouts. Test: `cli.test.ts` runs repeated stalled-head
+  passes with a recorded payout and checks both the ledger write and the health
+  verdict.
+
+### Twelfth review: fixed window plan, head-outage deferral
+
+- **Routine address allocation restarted the open window.** The fingerprint
+  included every address, so allocating one deposit address between passes
+  reset `startBatch` to zero; with a budget that fit two batches, address 03 was
+  never reached and the cursor never moved. `scan_progress` now stores the
+  open window's **serialized plan** (`plan_json`) and the scanner scans that
+  exact plan on resume. New addresses are appended as extra units at the end,
+  so they are still covered without shifting completed indexes; existing units
+  are never renumbered. The fingerprint remains for older checkpoints that
+  predate the stored plan. Test: `cli.test.ts` adds address 04/05 between passes
+  and asserts the deposit in address 03 is credited exactly once.
+- **A head timeout still failed unpaid deposits.** `runPass` treated the timeout
+  as a health issue but only forwarded `scanError` into `deferDeposits`, so an
+  unpaid deposit was claimed, its receipt verification hit the same stalled RPC,
+  and it became `failed`. `deferDeposits` now also covers `scanHeadTimeout`:
+  unpaid deposits stay `pending` with no verification attempt, recorded payouts
+  still settle, and the heartbeat remains unhealthy. Test: `cli.test.ts` runs a
+  stalled head with one unpaid and one paid deposit and a failing verifier spy.
+
+## Notes as of 2026-11-27
+
+- **P2P payment instructions are frozen at first issue.** `POST
+  /swaps/:id/payment-instructions` read the seller's *current* profile on every
+  call, so a seller editing (or deleting) their WeChat/Alipay/bank/PayPal
+  details while the buyer was paying could move the destination of an in-flight
+  transfer. The first call now stores `{method, rail, accountName, account,
+  bankName?, qr?, amount, currency, remark, payBy, issuedAt}` in a **store-only**
+  snapshot (`p2p_swap_instructions` table in pg, `instructions` collection in
+  blob mode, `MemSettlementStore.swapInstructions` in memory; never anchored —
+  it is PII) and every later read returns that snapshot, with or without a
+  profile. Profile edits apply to swaps whose instructions are issued later.
+  The freeze is **first-write-wins** (`putSwapInstructions`): memory/Postgres
+  atomically (pg `ON CONFLICT DO NOTHING` + read-back), blob mode serialized per
+  swap, and the route uses the *returned* snapshot for both the swap event and
+  the response — so concurrent first reads converge and cannot leave the event
+  and the stored destination disagreeing. A snapshot read failure is a
+  retryable `503`, never a rebuild from the profile: `FsBlobStore.get` now
+  returns `null` only for `ENOENT` and throws on a corrupt/torn or
+  key-mismatched object (a store-only secret must not degrade to "never
+  written"). A legacy `PAYMENT_PENDING` swap (issued before snapshots) is
+  re-frozen only when the reference, destination **and window** are provable:
+  the seller has not edited the profile since the instructions event
+  (`profile.updatedAt <= issuedAt`) and the ad's anchored `payWindowSec`
+  supplies the window — an env-derived window was never recorded, so otherwise
+  it is `409` reconciliation required. `payBy` is now authoritative for expiry
+  (manual and sweep): a shorter `SETTLEMENT_CNY_REMARK_TTL` or a restart can no
+  longer expire before the deadline the buyer was shown, and an unreadable
+  snapshot fails closed. One `pendingDeadline` rule drives instruction reads,
+  manual expiry and the sweep: frozen `payBy`, else anchored `payWindowSec` +
+  issue time, else **no deadline** (locked for reconciliation rather than
+  refunding on a guessed window). A destination is never re-served past its
+  window (`409`, and the wallet hides the account/QR behind an expired notice),
+  including after a slow event persist. The wallet evaluates its cached panel
+  against the **render-time** clock, re-renders at the deadline through a
+  self-re-arming timer plus an AppState-foreground refresh, **pauses** it for an
+  open dispute or refund arbitration, and refuses to present a pending
+  destination whose deadline is missing/malformed (`lib/p2pInstructions.ts`,
+  states `payable | expired | paused | invalid`). The instructions response
+  carries the engine clock (`serverNowMs`; `serverNow` seconds stays for wire
+  compatibility and is taken at the top of its second) and the client
+  translates `payBy` with **elapsed time only** anchored at the request into
+  **two** device deadlines: monotonic (immune to clock changes) and wall
+  (advances across deep sleep, where a monotonic clock can stall). The panel
+  expires when **either** passes, so neither a clock change nor suspension can
+  extend the window (transit can only shorten it). Without a usable engine
+  clock there is no deadline → the retry state, never an untrusted device
+  clock. Suspension marks every cached destination **stale** (the monotonic
+  clock may stall, the wall clock may be corrected): the account/QR is hidden
+  and each pending card revalidates on resume; a failed refetch leaves the
+  retry state. A response that began before the suspension is **discarded**
+  (each read captures a suspension generation, and a backgrounded app rejects
+  it), so a slow first fetch cannot repopulate the panel afterwards. Reads never
+  **start** while backgrounded (a request spanning the suspension must not count
+  as the foreground check), and the stale-card/remount trigger requires the app
+  to be active. Revalidation is silent and deduped per swap, and instruction
+  reads track a **per-swap** loading flag: neither a manual nor a background
+  read disables signed actions (**I have paid** may be the buyer's only recourse
+  just before the window closes). A card that remounts stale — an encrypted
+  wallet locks on background and is unlocked later — revalidates once per
+  suspension generation (`suspensionEpoch`). Invalidation clears the loading
+  flag too (token-guarded), so Retry is available immediately. The read returns
+  a shared result and the **caller** decides about notices: a manual Retry
+  reports a failure even when it deduped onto a silent resume read, and a late
+  failure of a discarded read is dropped (never painted over a newer answer).
+  The cache is built from a whitelist (`toCachedInstructions`), so
+  a `deadline` field in the response body can never be trusted. The invalid
+  state offers an explicit **retry** that refetches that
+  swap's instructions (a list refresh cannot repair a poisoned cached
+  response). A successful read's result is independent of the list refresh that
+  follows it. `/swaps/mine` is safety state too: a load applies only for the
+  current wallet, only the newest load may replace membership/order, and swaps
+  merge by monotonic `seq` (`lib/p2pSwapMerge.ts`) — a late response cannot
+  re-show payment details after a newer response reported a dispute, while a
+  **superseded** successful response may still advance content (never drop or
+  reorder rows), so a dispute is not lost when a later poll starts and fails.
+  The wallet guard is bound to the lifecycle: a different wallet clears
+  wallet-scoped state and invalidates in-flight reads, while a lock/unlock of
+  the same wallet keeps it for revalidation. Stored snapshots are
+  validated on read and write (`payBy` a positive safe integer, fields
+  non-empty): a malformed record is unreadable, never absent and never "past
+  due" (`now() < NaN` used to be false and expired it). Every blob backend
+  reserves `null` for a genuinely missing object and rejects a present
+  primitive (`false`, `0`, `""`) or an S3 `200` with no record — otherwise a
+  falsy value would read as "never written" before validation. The PostgreSQL
+  first-write conflict re-reads the winning row through the validated getter
+  instead of returning an unstored candidate. Machine confirmation filters the
+  stored verdicts to the authoritative reference before applying the policy, so
+  a receipt filed while the reference was unknown is never promoted.
+  Because the per-swap `remark` is store-only, party reads, the proof check and
+  the verdict expectations fall back to the frozen snapshot when a projection
+  rebuild dropped it from the event. Tests: `cny.test.ts` "freezes the payment
+  destination…", "freezes one destination under concurrent first reads",
+  "refuses to rebuild instructions…", "re-freezes a legacy swap only when the
+  destination and window are provable", "never invites payment to an
+  already-expired snapshot", "expires on the frozen deadline…", "never expires
+  a pending swap whose deadline cannot be proven", "stops serving a destination
+  once its window has passed", "treats a malformed snapshot as unreadable,
+  never as expired", "serves the frozen reference…"; `verify.test.ts` "does not
+  machine-confirm when the swap reference is unknown", "does not promote a
+  receipt filed while the reference was unknown"; `blob.test.ts` "persists the
+  frozen payment instructions…", "distinguishes a missing object from an
+  unreadable or corrupt one", "PgSettlementStore — instruction freeze conflicts",
+  "does not turn a 200 with no record into \"absent\"";
+  `expo-app/sources/lib/__tests__/p2pInstructions.test.ts` (dual-clock deadline:
+  a backwards wall-clock jump and a stalled monotonic clock each still expire on
+  time, seconds-only engine time is conservative, missing engine time → retry,
+  a copy cached before suspension is `invalid` until revalidated, the response
+  cannot inject `deadline` and only known fields are cached, payable → expired
+  exactly at the deadline and for a late response, paused under a dispute,
+  details kept after the claim); `e2e/playwright/tests/p2p-page.spec.ts`
+  "revalidates payment instructions after a suspension (plain wallet)" (no read
+  starts while hidden, no auto read on resume without a cache, a retry works
+  while the discarded read is still held, that read's **late failure is not
+  shown**, foreground revalidates exactly once, **I have paid** stays enabled)
+  and "revalidates a stale instruction copy after unlocking a suspended wallet"
+  (encrypted wallet locks on background → unlock → one revalidation, panel
+  restored); `lib/__tests__/p2pSwapMerge.test.ts` (a late copy with a lower
+  `seq` cannot overwrite a newer/disputed swap; a superseded response can
+  advance a displayed swap but never drops or reorders rows; membership and
+  order come from the newest list); `e2e/playwright/tests/p2p-page.spec.ts`
+  "a superseded swap poll still advances a dispute" (a held seq-4 dispute
+  response lands after a failing newer poll and hides the QR). Run the browser
+  tests with a P2P build:
+  `EXPO_PUBLIC_P2P_ENGINE_URL=/p2p npx expo export --platform web` served
+  statically, then `E2E_P2P_ENGINE_URL=/p2p APP_URL=… playwright test -g
+  'revalidates|superseded'`.
+- **The seller can confirm a paid-but-unclaimed transfer from the app.** The
+  engine already accepted `POST /swaps/:id/confirm` from `PAYMENT_PENDING` (the
+  rescue hatch for a payment whose buyer never taps "I have paid"), but the
+  wallet only rendered **Confirm received** in `PAYMENT_CLAIMED`, so a pending
+  swap could expire and refund while the fiat sat in the seller's account. The
+  seller card now shows the confirm action in both states
+  (`P2pScreen.tsx`), with the same "money visible in your own account" warning.
+  It is hidden while a dispute is open or a refund was arbitrated
+  (`confirmFrozen`), because the engine's `frozen()` refuses those confirms.
+  Test: `cny.test.ts` "lets the seller confirm a paid-but-unclaimed transfer".
+- **The background workers scan by status, not by recency.** The escrow hook and
+  the conflict sweep both read `listSwaps(500)` and filtered in memory, so a
+  long tail of finished swaps could push an older eligible swap (a presigned
+  `PAYMENT_VERIFIED` release, a `PAYMENT_CLAIMED` dispute timer) out of every
+  tick — it would never settle. The store now exposes
+  `listSwapsByStatus(statuses, limit, before)` (mem filter/sort, pg
+  `e.status = ANY(...)` with a `(payload->>'at', swap_id)` keyset and a
+  `p2p_swap_events (status)` index, blob delegates to its projection), and both
+  workers walk the eligible set `SETTLEMENT_WORKER_PAGE` (200) rows per page,
+  `SETTLEMENT_WORKER_MAX_PAGES` (25) pages per tick. The keyset cursor is **kept
+  across ticks**, so a capped scan resumes where it stopped instead of
+  rescanning the same front page forever (and a page that throws is retried,
+  because the cursor only advances after a page completes). Each worker also
+  takes a running flag **before its first await**, so overlapping ticks cannot
+  share the cursor. Both knobs are forwarded by the two p2p compose files.
+  Tests: `escrowSettle.test.ts` "finds an older verified swap behind a long tail
+  of finished ones", "resumes a capped scan on the next tick…", "does not start
+  a second scan while one is running".
+
+## Notes as of 2026-11-28 (production-release review)
+
+The release train refuses a dirty tree (`deploy/deploy.sh`, `deploy/tag.sh`,
+`deploy.apk.sh`), so nothing below can ship until the working tree is committed
+on purpose — `--commit` stages everything, so split it by area instead. Two
+decisions still gate the release: does all the uncommitted work ship, and does
+the USDT issuer go live (`deploy/env/.env.issuer.<region>` + HSM/treasury
+settings; without it the release only skips the issuer step).
+
+- **The shipped bundle can now reach the issuer.** `deploy/tag.sh` never baked
+  `EXPO_PUBLIC_ISSUER_API_URL`, so even with `wallet-asset-issuer` deployed and
+  `/issuer/*` routed, the app resolved no issuer: the USDT market, the deposit
+  address and the redeem card were all silently absent. `tag.sh` now exports
+  `/issuer` (same-origin, like `/p2p`; override with `ISSUER_API_URL`) and
+  `constants/app.ts` resolves the URL per platform — web keeps the baked path,
+  the Capacitor app has no such proxy and so uses `PROD_ISSUER_URL`
+  (`https://wallet.bigt.ai/issuer`, the apex vhost that terminates `/issuer`),
+  and `EXPO_PUBLIC_ISSUER_API_URL` overrides both (`lib/issuerApiUrl.ts`, unit
+  tests). A deployment without the issuer still fails closed: the reads 404, so
+  `lib/issuerQuote.ts` omits the issuer-backed market instead of binding it to a
+  same-named token, and `getDepositAddress` returns null.
+- **Issuer reads are time-boxed.** `services/ethBridge.ts` called `fetch`
+  directly, and Home/Trade await `getIssuerAssets()` before they can show any
+  market, so a blackholed issuer host left those screens (and the deposit
+  address spinner) pending indefinitely. All three calls now go through
+  `issuerFetch` (AbortController, 10 s, same pattern as `services/p2p.ts`).
+- **Trade preselects the default market once.** The deep-link/default effect
+  depended on `quotes`, so it ran once with the BC-only placeholder and again
+  when the real list arrived, re-selecting the pair and re-firing the
+  chart/market requests — it could overwrite a pair the user had just tapped.
+  It now waits for `quotesReady`.
+- **Review checklist that passed statically** (no runtime here — no node, no
+  docker daemon, no Postgres): `assert_mainnet_default`; all release shell
+  scripts parse (`bash -n`); every compose file and the CI workflow parse; no
+  tracked key/keystore/`.env` (`git ls-files`), `deploy/env/` and
+  `deploy/.image/` are gitignored; root lockfiles untouched; `region.sh` syncs
+  an **allowlist** (compose files + the two `schema.sql`) and refuses key
+  material; the migrations are re-runnable (`IF NOT EXISTS`, the blank-ref
+  quarantine matches a non-null blank so a second pass is a no-op);
+  `hasUsablePayout` and `USABLE_PAYOUT_SQL` agree on `0x` + 64 hex;
+  `isAmbiguousClaim`/`AMBIGUOUS_CLAIM_SQL` agree including blank strings.
+  Unrun here and required before shipping: workspace build + typecheck, the
+  three unit suites, `pg-smoke.ts` on PostgreSQL 16, the Playwright P2P/Ethereum
+  specs, `e2eremote.sh`/`e2etest.sh`, `yarn audit`, the image/manifest build and
+  the per-region smoke test.

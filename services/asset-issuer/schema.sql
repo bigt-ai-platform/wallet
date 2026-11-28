@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS operations (
     payout_ref    TEXT,
     -- token-creation reference for a mint (or 'attempted' while the signer runs)
     issuance_ref  TEXT,
+    -- when the payout signer was started (outcome may be unknown; blocks requeue)
+    payout_attempted_at TIMESTAMPTZ,
     attempts      INTEGER NOT NULL DEFAULT 0,
     error         TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -62,6 +64,34 @@ ALTER TABLE operations ADD COLUMN IF NOT EXISTS destination TEXT;
 ALTER TABLE operations ADD COLUMN IF NOT EXISTS payout_ref TEXT;
 -- Existing databases: add the reissuance reference for mints.
 ALTER TABLE operations ADD COLUMN IF NOT EXISTS issuance_ref TEXT;
+-- Existing databases: when the payout signer was started (ambiguous outcome
+-- guard; a requeue must not pay twice).
+ALTER TABLE operations ADD COLUMN IF NOT EXISTS payout_attempted_at TIMESTAMPTZ;
+
+-- A signer result is evidence even when its worker no longer owns the claim.
+CREATE TABLE IF NOT EXISTS payout_receipts (
+    operation_id TEXT NOT NULL REFERENCES operations(id),
+    attempt INTEGER NOT NULL,
+    tx_hash TEXT NOT NULL,
+    PRIMARY KEY(operation_id, attempt, tx_hash)
+);
+
+-- An empty or whitespace-only payout reference is not evidence (an older local
+-- signer could report one). PostgreSQL's btrim() strips spaces only, and
+-- `[[:alnum:]]` is locale-sensitive (`'é'` matches it under en_US.utf8), so use
+-- the locale-independent `C` collation with explicit ASCII ranges — the same
+-- rule as `hasRecordedPayout` in TypeScript. Unsettled ones are quarantined: the
+-- signer may have broadcast without a usable hash, so they are neither paid nor unpaid.
+UPDATE operations
+   SET status = 'failed',
+       error = COALESCE(error, 'legacy payout reference was unusable; reconcile on chain before requeue'),
+       payout_attempted_at = COALESCE(payout_attempted_at, now())
+ WHERE payout_ref IS NOT NULL
+   AND payout_ref COLLATE "C" !~ '[A-Za-z0-9]'
+   AND status <> 'completed';
+
+UPDATE operations SET payout_ref = NULL
+ WHERE payout_ref IS NOT NULL AND payout_ref COLLATE "C" !~ '[A-Za-z0-9]';
 
 -- idempotency: one operation per observed chain event
 CREATE UNIQUE INDEX IF NOT EXISTS operations_chain_ref
@@ -158,6 +188,23 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
     block      BIGINT NOT NULL CHECK (block >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Progress inside a block window that did not finish within the scan budget.
+-- The block cursor above must not advance over a partial window, so the next
+-- batch position (stable address order) is checkpointed here separately.
+CREATE TABLE IF NOT EXISTS scan_progress (
+    chain       TEXT PRIMARY KEY,
+    window_from BIGINT NOT NULL CHECK (window_from >= 0),
+    window_to   BIGINT NOT NULL CHECK (window_to >= window_from),
+    next_batch  INTEGER NOT NULL CHECK (next_batch >= 0),
+    plan_fingerprint TEXT,
+    plan_json   TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Existing databases: bind the checkpoint to the watch plan that produced it.
+ALTER TABLE scan_progress ADD COLUMN IF NOT EXISTS plan_fingerprint TEXT;
+-- Existing databases: keep the open window's fixed watch plan.
+ALTER TABLE scan_progress ADD COLUMN IF NOT EXISTS plan_json TEXT;
 
 CREATE TABLE IF NOT EXISTS attestations (
     asset_id      TEXT NOT NULL REFERENCES assets (asset_id),

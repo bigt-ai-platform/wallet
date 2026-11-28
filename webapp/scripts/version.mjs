@@ -22,6 +22,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findAapt } from "./appid.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WEBAPP_ROOT = path.resolve(HERE, "..");
@@ -85,6 +86,31 @@ export function resolveVersionName(explicit = process.env.APP_VERSION_NAME || pr
   return pickVersionName({ explicit, tags: repoTags(), packageVersion: packageVersion() });
 }
 
+/** `versionCode='…' versionName='…'` from `aapt dump badging` output. */
+export function parseAaptVersion(output) {
+  const code = String(output).match(/versionCode='([^']+)'/);
+  const name = String(output).match(/versionName='([^']+)'/);
+  if (!code || !name) return null;
+  return { versionName: name[1], versionCode: code[1] };
+}
+
+/** Version the built APK actually declares (not the one we intended to bake). */
+export function artifactVersion(file) {
+  let out;
+  try {
+    out = execFileSync(findAapt(), ["dump", "badging", file], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (e) {
+    const detail = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim();
+    throw new Error(`aapt dump badging ${path.basename(file)} failed: ${detail}`);
+  }
+  const parsed = parseAaptVersion(out);
+  if (!parsed) throw new Error(`${path.basename(file)}: could not read the embedded version`);
+  return parsed;
+}
+
 function main(argv) {
   const [cmd, arg] = argv;
   try {
@@ -93,8 +119,12 @@ function main(argv) {
     } else if (cmd === "code") {
       const name = arg || resolveVersionName();
       console.log(versionCode(name));
+    } else if (cmd === "artifact") {
+      if (!arg) throw new Error("usage: version.mjs artifact <apk>");
+      const found = artifactVersion(arg);
+      console.log(`${found.versionName} ${found.versionCode}`);
     } else {
-      throw new Error("usage: version.mjs name | code [name]");
+      throw new Error("usage: version.mjs name | code [name] | artifact <apk>");
     }
     return 0;
   } catch (e) {

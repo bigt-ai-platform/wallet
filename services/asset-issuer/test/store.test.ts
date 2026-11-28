@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Operation } from '../src/domain.js';
-import { MemoryStore, type RedeemIntentRecord } from '../src/store.js';
+import { hasRecordedPayout, hasUsablePayout, isMalformedExternalPayout, MemoryStore, type RedeemIntentRecord } from '../src/store.js';
 
 const op = (over: Partial<Operation> = {}): Operation => ({
   id: 'op1',
@@ -63,6 +63,203 @@ describe('redeem request reservation', () => {
     expect(await second.putRedeemRequest(record(), op(), 1000n)).toEqual({ ok: true, debited: false });
     balance = await second.getHolderBalance('usdt', 'w1');
     expect(balance).toBeUndefined();
+  });
+});
+
+describe('transfer reservation', () => {
+  it('debits and enqueues a transfer in one write', async () => {
+    const store = new MemoryStore();
+    const transfer = op({ kind: 'transfer', ref: undefined, destination: undefined, externalRef: 'w2' });
+    // No balance yet: neither the debit nor the operation may be recorded.
+    expect(await store.putTransfer(transfer, 1000n)).toBe('insufficient');
+    expect(await store.getOperation('op1')).toBeUndefined();
+
+    await store.putHolderBalance({ assetId: 'usdt', account: 'w1', availableRaw: 500n, pendingRaw: 0n });
+    expect(await store.putTransfer(transfer, 1000n)).toBe('insufficient');
+    expect(await store.getHolderBalance('usdt', 'w1')).toMatchObject({ availableRaw: 500n, pendingRaw: 0n });
+
+    await store.putHolderBalance({ assetId: 'usdt', account: 'w1', availableRaw: 1500n, pendingRaw: 0n });
+    expect(await store.putTransfer(transfer, 1000n)).toBe('reserved');
+    expect(await store.getHolderBalance('usdt', 'w1')).toMatchObject({ availableRaw: 500n, pendingRaw: 1000n });
+    // The same operation id cannot be enqueued (or debited) twice.
+    expect(await store.putTransfer(transfer, 1000n)).toBe('replay');
+    expect((await store.getHolderBalance('usdt', 'w1'))?.pendingRaw).toBe(1000n);
+  });
+});
+
+describe('worker claims', () => {
+  it('claims nothing for an empty kind list', async () => {
+    const store = new MemoryStore();
+    await store.putReserve({ assetId: 'usdt', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.saveOperation(op({ id: 'dep', kind: 'deposit', ref: { chain: 'ethereum', txHash: '0xaa', logIndex: 0 } }));
+    // `[]` must never be read as "all kinds".
+    expect(await store.claimPending(10, { kinds: [] })).toEqual([]);
+    expect((await store.getOperation('dep'))?.status).toBe('pending');
+  });
+
+  it('claims only the kinds this deployment can execute', async () => {
+    const store = new MemoryStore();
+    await store.putReserve({ assetId: 'usdt', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.saveOperation(op({ id: 'dep', kind: 'deposit', ref: { chain: 'ethereum', txHash: '0xaa', logIndex: 0 } }));
+    await store.saveOperation(op({ id: 'red', kind: 'redeem', ref: { chain: 'l1-order', txHash: 'ab'.repeat(32), logIndex: 1 } }));
+
+    const claimed = await store.claimPending(10, { kinds: ['redeem'] });
+    expect(claimed.map((row) => row.id)).toEqual(['red']);
+    // The unclaimed deposit is untouched, not failed.
+    expect((await store.getOperation('dep'))?.status).toBe('pending');
+    expect((await store.getOperation('dep'))?.attempts).toBe(0);
+  });
+
+  it('recovers an abandoned claim, but flags one that may have broadcast', async () => {
+    const store = new MemoryStore();
+    const stale = '2026-01-01T00:00:00.000Z';
+    const now = '2026-01-01T00:20:00.000Z';
+    // Claimed and never touched: safe to retry.
+    await store.saveOperation(op({ id: 'untouched', status: 'processing', updatedAt: stale }));
+    // Claimed, then the signer started: the outcome is unknown.
+    await store.saveOperation(op({
+      id: 'ambiguous', status: 'processing', payoutAttemptedAt: stale, updatedAt: stale,
+    }));
+
+    expect(await store.recoverStaleClaims('2026-01-01T00:10:00.000Z', now))
+      .toEqual({ released: 1, flagged: 1 });
+    expect((await store.getOperation('untouched'))?.status).toBe('pending');
+    const flagged = await store.getOperation('ambiguous');
+    expect(flagged?.status).toBe('failed');
+    expect(flagged?.error).toMatch(/reconcile/);
+    // A claim inside the window is left to its live worker.
+    await store.saveOperation(op({ id: 'fresh', status: 'processing', updatedAt: now }));
+    expect(await store.recoverStaleClaims('2026-01-01T00:10:00.000Z', now))
+      .toEqual({ released: 0, flagged: 0 });
+    expect((await store.getOperation('fresh'))?.status).toBe('processing');
+  });
+
+  it('returns a recorded payout to pending so only settlement is retried', async () => {
+    const store = new MemoryStore();
+    const stale = '2026-01-01T00:00:00.000Z';
+    // The signer reported a hash: the executor can settle without signing.
+    await store.saveOperation(op({
+      id: 'paid',
+      kind: 'redeem',
+      status: 'processing',
+      payoutRef: `0x${'a1'.repeat(32)}`,
+      payoutAttemptedAt: stale,
+      updatedAt: stale,
+    }));
+    expect(await store.recoverStaleClaims('2026-01-01T00:10:00.000Z', '2026-01-01T00:20:00.000Z'))
+      .toEqual({ released: 1, flagged: 0 });
+    const row = await store.getOperation('paid');
+    expect(row?.status).toBe('pending');
+    expect(row?.payoutRef).toBe(`0x${'a1'.repeat(32)}`);
+  });
+
+  it('renews a claim only while the worker still owns it', async () => {    const store = new MemoryStore();
+    await store.putReserve({ assetId: 'usdt', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.saveOperation(op({ id: 'op1', kind: 'deposit', ref: { chain: 'ethereum', txHash: '0xab', logIndex: 0 } }));
+
+    const [claimed] = await store.claimPending(1, { kinds: ['deposit'] });
+    expect(await store.renewClaim('op1', claimed!.attempts)).toBe(true);
+
+    // Another worker recovers and re-claims it: the old attempt number is stale.
+    await store.recoverStaleClaims(
+      new Date(Date.now() + 1_000).toISOString(),
+      '2026-01-02T00:00:00.000Z',
+    );
+    expect(await store.renewClaim('op1', claimed!.attempts)).toBe(false);
+    const [reclaimed] = await store.claimPending(1, { kinds: ['deposit'] });
+    expect(reclaimed!.attempts).toBe(claimed!.attempts + 1);
+    expect(await store.renewClaim('op1', claimed!.attempts)).toBe(false);
+    expect(await store.renewClaim('op1', reclaimed!.attempts)).toBe(true);
+  });
+
+  it('refuses to reopen a row that a worker has since claimed', async () => {
+    const store = new MemoryStore();
+    await store.putReserve({ assetId: 'usdt', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.saveOperation(op({
+      id: 'op1',
+      kind: 'deposit',
+      ref: { chain: 'ethereum', txHash: '0xab', logIndex: 0 },
+      status: 'failed',
+      attempts: 2,
+      payoutAttemptedAt: '2026-01-01T00:00:00.000Z',
+    }));
+
+    // The operator's forced retry lands first; a worker then claims the row and
+    // records its own attempt under the next generation.
+    expect(await store.requeueOperation('op1', '2026-01-02T00:00:00.000Z', true)).toBeDefined();
+    const [claimed] = await store.claimPending(1, { kinds: ['deposit'] });
+    expect(claimed?.attempts).toBe(3);
+    await store.saveClaim({ ...claimed!, status: 'processing' });
+
+    // A second (stale) requeue must not reopen the row or reset its generation.
+    expect(await store.requeueOperation('op1', '2026-01-02T00:01:00.000Z', true)).toBeUndefined();
+    expect(await store.getOperation('op1')).toMatchObject({ status: 'processing', attempts: 3 });
+    expect(await store.renewClaim('op1', 3)).toBe(true);
+  });
+
+  it('counts a reference only when it carries an ASCII alphanumeric character', () => {
+    // The SQL twin is `payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`; btrim() alone
+    // strips spaces only, and `[[:alnum:]]` is locale-sensitive, which is how a
+    // tab-only or non-ASCII reference used to slip through.
+    for (const ref of ['', ' ', '\t', '\n', '\u00a0', '---', 'é']) {
+      expect(hasRecordedPayout({ payoutRef: ref })).toBe(false);
+    }
+    expect(hasRecordedPayout({ payoutRef: '0xabc' })).toBe(true);
+    expect(hasRecordedPayout({})).toBe(false);
+
+    // External payouts need a real Ethereum transaction hash, not just any
+    // alphanumeric string.
+    const evmHash = `0x${'ab'.repeat(32)}`;
+    expect(hasUsablePayout({ kind: 'redeem', payoutRef: evmHash })).toBe(true);
+    expect(hasUsablePayout({ kind: 'redeem', payoutRef: 'pending' })).toBe(false);
+    expect(hasUsablePayout({ kind: 'transfer', payoutRef: '0x' })).toBe(false);
+    // Mint/deposit references live on L1 and keep the weaker rule.
+    expect(hasUsablePayout({ kind: 'mint', payoutRef: '0xpaid' })).toBe(true);
+    expect(isMalformedExternalPayout({ kind: 'redeem', payoutRef: 'pending' })).toBe(true);
+    expect(isMalformedExternalPayout({ kind: 'mint', payoutRef: '0xpaid' })).toBe(false);
+  });
+
+  it('rejects an unusable signer receipt before journalling it', async () => {
+    const store = new MemoryStore();
+    await store.saveOperation(op({ id: 'op1', kind: 'mint', status: 'processing', attempts: 1 }));
+    for (const ref of ['---', 'é', '', '   ', '\t']) {
+      await expect(store.recordPayout('op1', 1, ref)).rejects.toThrow(/invalid payout receipt/);
+    }
+    // Neither a payout reference nor a receipt was recorded: the signer's
+    // response is not evidence, and the row must be reconciled instead.
+    expect((await store.getOperation('op1'))?.payoutRef).toBeUndefined();
+    expect(await store.unresolvedFailures()).toBe(0);
+  });
+
+  it('does not treat a blank payout reference as a recorded payout', async () => {
+    const store = new MemoryStore();
+    await store.saveOperation(op({
+      id: 'blank',
+      kind: 'deposit',
+      ref: { chain: 'ethereum', txHash: '0xab', logIndex: 0 },
+      payoutRef: '   ',
+    }));
+    // Settlement-only claiming must not admit it: the hash is not evidence.
+    expect(await store.claimPending(10, { kinds: [], includeRecordedPayouts: true })).toEqual([]);
+    expect((await store.getOperation('blank'))?.status).toBe('pending');
+  });
+
+  it('requeues only failed rows and refuses an ambiguous one without force', async () => {
+    const store = new MemoryStore();
+    await store.saveOperation(op({
+      id: 'op1',
+      kind: 'redeem',
+      status: 'failed',
+      payoutAttemptedAt: '2026-01-01T00:00:00.000Z',
+    }));
+    // Ambiguous: the signer may already have paid.
+    expect(await store.requeueOperation('op1', 't', false)).toBeUndefined();
+    const forced = await store.requeueOperation('op1', 't', true);
+    expect(forced).toMatchObject({ status: 'pending', attempts: 0 });
+    // The evidence is preserved, so the next claim still sees it.
+    expect(forced?.payoutAttemptedAt).toBe('2026-01-01T00:00:00.000Z');
+    // Already pending: nothing left to requeue.
+    expect(await store.requeueOperation('op1', 't', true)).toBeUndefined();
   });
 });
 

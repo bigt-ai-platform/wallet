@@ -7,14 +7,17 @@
  */
 import type {
   EscrowSigning,
+  PaymentInstructions,
   PaymentProfile,
   PaymentProof,
   PaymentVerification,
   P2pOrder,
   P2pSwapEvent,
   StoredPairing,
+  SwapCursor,
 } from "./types.js";
 import type { BlobStore } from "./blob.js";
+import { isPaymentInstructions } from "./types.js";
 import { isDeepStrictEqual } from "node:util";
 import { addAmounts, subtractAmounts, compareAmounts } from "p2p-protocol";
 
@@ -57,8 +60,30 @@ export interface SettlementStore {
   getSwap(swapId: string): Promise<P2pSwapEvent | null>;
   /** Latest event per swap, newest first (the swap's current state). */
   listSwaps(limit?: number): Promise<P2pSwapEvent[]>;
+  /**
+   * Latest event per swap whose status is one of [statuses], newest first.
+   * Background workers scan this instead of `listSwaps`: filtering in the
+   * store keeps a long tail of completed swaps from starving older eligible
+   * ones out of the result window. [before] is the keyset cursor (exclusive).
+   */
+  listSwapsByStatus(
+    statuses: readonly string[],
+    limit?: number,
+    before?: SwapCursor,
+  ): Promise<P2pSwapEvent[]>;
   /** Latest event per swap where `did` is the seller or buyer (party-scoped reads). */
   listSwapsForDid(did: string, limit?: number): Promise<P2pSwapEvent[]>;
+  /** The frozen payment destination issued for a swap (store-only, PII).
+   *  Distinguishes "absent" (null) from "store unavailable" (throws) so a
+   *  read outage can never be mistaken for a legacy swap. */
+  getSwapInstructions(swapId: string): Promise<PaymentInstructions | null>;
+  /** Freeze the payment destination. **First write wins**: a concurrent or
+   *  replayed caller gets the stored value back and must use it for both the
+   *  swap event and the response, so the two can never disagree. */
+  putSwapInstructions(
+    swapId: string,
+    instructions: PaymentInstructions,
+  ): Promise<PaymentInstructions>;
   /** The seller's collection profile for one rail (docs/p2p.md §11). */
   getProfile(sellerDid: string, method: string): Promise<PaymentProfile | null>;
   /** All CNY profiles the seller has saved. */
@@ -91,6 +116,8 @@ export class MemSettlementStore implements SettlementStore {
   readonly escrowSignings = new Map<string, EscrowSigning>();
   /** swapId → buyer receive address (store-only, survives a projection wipe). */
   readonly swapReceive = new Map<string, string>();
+  /** swapId → the payment destination frozen at first issue (store-only). */
+  readonly swapInstructions = new Map<string, PaymentInstructions>();
 
   async createOrder(o: P2pOrder): Promise<void> {
     if (!this.orders.has(o.orderId)) this.orders.set(o.orderId, o);
@@ -213,6 +240,43 @@ export class MemSettlementStore implements SettlementStore {
       .map((list) => this.withReceive(list[list.length - 1]))
       .sort((a, b) => b.at - a.at)
       .slice(0, limit);
+  }
+
+  async listSwapsByStatus(
+    statuses: readonly string[],
+    limit = 100,
+    before?: SwapCursor,
+  ): Promise<P2pSwapEvent[]> {
+    const allow = new Set(statuses);
+    return [...this.swapEvents.values()]
+      .map((list) => this.withReceive(list[list.length - 1]))
+      .filter((s) => allow.has(s.status))
+      .filter(
+        (s) =>
+          !before ||
+          s.at < before.at ||
+          (s.at === before.at && s.swapId < before.swapId),
+      )
+      .sort((a, b) => b.at - a.at || (a.swapId < b.swapId ? 1 : -1))
+      .slice(0, limit);
+  }
+
+  async getSwapInstructions(swapId: string): Promise<PaymentInstructions | null> {
+    const ins = this.swapInstructions.get(swapId);
+    if (!ins) return null;
+    if (!isPaymentInstructions(ins))
+      throw new Error(`invalid payment instructions for ${swapId}`);
+    return { ...ins };
+  }
+
+  async putSwapInstructions(swapId: string, instructions: PaymentInstructions): Promise<PaymentInstructions> {
+    if (!isPaymentInstructions(instructions))
+      throw new Error("refusing to store invalid payment instructions");
+    // No await between the check and the set: synchronous, hence atomic.
+    const existing = this.swapInstructions.get(swapId);
+    if (existing) return { ...existing };
+    this.swapInstructions.set(swapId, { ...instructions });
+    return { ...instructions };
   }
 
   async listSwapsForDid(did: string, limit = 100): Promise<P2pSwapEvent[]> {
@@ -564,6 +628,71 @@ export class PgSettlementStore implements SettlementStore {
       [did, limit],
     );
     return res.rows.map(rowEventWithReceive);
+  }
+
+  async listSwapsByStatus(
+    statuses: readonly string[],
+    limit = 100,
+    before?: SwapCursor,
+  ): Promise<P2pSwapEvent[]> {
+    const params: unknown[] = [statuses, limit];
+    let keyset = "";
+    if (before) {
+      keyset = `AND ((e.payload->>'at')::bigint, e.swap_id) < ($3, $4)`;
+      params.push(before.at, before.swapId);
+    }
+    const res = await this.db.query(
+      `SELECT e.payload, m.receive_address AS meta_receive
+         FROM p2p_swap_events e
+         JOIN (SELECT swap_id, MAX(event_seq) AS seq FROM p2p_swap_events GROUP BY swap_id) t
+           ON t.swap_id = e.swap_id AND t.seq = e.event_seq
+         LEFT JOIN p2p_swap_receive m ON m.swap_id = e.swap_id
+        WHERE e.status = ANY($1::text[]) ${keyset}
+        ORDER BY (e.payload->>'at')::bigint DESC, e.swap_id DESC
+        LIMIT $2`,
+      params,
+    );
+    return res.rows.map(rowEventWithReceive);
+  }
+
+  async getSwapInstructions(swapId: string): Promise<PaymentInstructions | null> {
+    const res = await this.db.query(
+      `SELECT payload FROM p2p_swap_instructions WHERE swap_id = $1`,
+      [swapId],
+    );
+    if (!res.rows[0]) return null;
+    const payload = res.rows[0].payload as unknown;
+    if (!isPaymentInstructions(payload))
+      throw new Error(`invalid payment instructions for ${swapId}`);
+    return payload;
+  }
+
+  async putSwapInstructions(swapId: string, instructions: PaymentInstructions): Promise<PaymentInstructions> {
+    if (!isPaymentInstructions(instructions))
+      throw new Error("refusing to store invalid payment instructions");
+    // One statement decides the winner; a conflicting concurrent insert blocks
+    // until it commits, then returns no row, and the follow-up read (READ
+    // COMMITTED, fresh snapshot) sees the stored value.
+    const inserted = await this.db.query(
+      `INSERT INTO p2p_swap_instructions (swap_id, payload) VALUES ($1,$2)
+       ON CONFLICT (swap_id) DO NOTHING
+       RETURNING payload`,
+      [swapId, JSON.stringify(instructions)],
+    );
+    if (inserted.rows[0]) {
+      const stored = inserted.rows[0].payload as unknown;
+      if (!isPaymentInstructions(stored))
+        throw new Error(`invalid payment instructions for ${swapId}`);
+      return stored;
+    }
+    // The conflict winner must be readable and valid: return only what this
+    // store can prove was persisted (never the caller's unstored candidate).
+    const stored = await this.getSwapInstructions(swapId);
+    if (!stored)
+      throw new Error(
+        `instruction freeze for ${swapId} conflicted but no stored record was found`,
+      );
+    return stored;
   }
 
   async getProfile(sellerDid: string, method: string): Promise<PaymentProfile | null> {

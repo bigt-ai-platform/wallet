@@ -16,9 +16,11 @@ import { Pool } from 'pg';
 import type { AssetConfig } from './config.js';
 import type { AttestationRecord, Operation, OperationStatus, ReserveEntry } from './domain.js';
 import type {
-  DepositAddressRecord, HolderBalance, MintCaps, MintReserveResult, RedeemIntentRecord,
-  RedeemRequestResult, ReserveDelta, SettleEffect, Store,
+  ClaimOptions, ClaimUpdate, DepositAddressRecord, HolderBalance, MintCaps, MintReserveResult,
+  RedeemIntentRecord, RedeemRequestResult, ReserveDelta, ScanProgress, SettleEffect,
+  StaleClaimRecovery, Store, TransferReserveResult,
 } from './store.js';
+import { hasRecordedPayout } from './store.js';
 
 interface OperationRow {
   id: string;
@@ -36,6 +38,7 @@ interface OperationRow {
   destination: string | null;
   payout_ref: string | null;
   issuance_ref: string | null;
+  payout_attempted_at: Date | null;
   attempts: number;
   error: string | null;
   created_at: Date;
@@ -44,18 +47,34 @@ interface OperationRow {
 
 const OPERATION_COLUMNS = `id, kind, asset_id, account, amount_raw, l1_amount_raw, status,
   chain, tx_hash, log_index, idempotency_key, external_ref, destination, payout_ref,
-  issuance_ref, attempts, error, created_at, updated_at`;
+  issuance_ref, payout_attempted_at, attempts, error, created_at, updated_at`;
 
 /** Placeholders for {@link OPERATION_COLUMNS}, shared by every insert path. */
-const OPERATION_VALUES = '($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)';
+const OPERATION_VALUES = '($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)';
+
+/**
+ * SQL twin of `hasUsablePayout`: an external payout needs a real Ethereum hash,
+ * not merely one alphanumeric character. `[[:alnum:]]` and `'0x'/'pending'`
+ * would otherwise agree with JavaScript only by accident.
+ */
+const USABLE_PAYOUT_SQL = `(payout_ref IS NOT NULL
+  AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'
+  AND (kind NOT IN ('withdrawal', 'redeem', 'transfer')
+       OR payout_ref COLLATE "C" ~ '^0x[0-9a-fA-F]{64}$'))`;
+
+/** SQL twin of `isAmbiguousClaim`: an unusable reference is never safe to retry. */
+const AMBIGUOUS_CLAIM_SQL = `(NOT ${USABLE_PAYOUT_SQL}
+  AND (payout_ref IS NOT NULL
+       OR payout_attempted_at IS NOT NULL
+       OR issuance_ref IS NOT DISTINCT FROM 'attempted'))`;
 
 function operationParams(op: Operation): unknown[] {
   return [
     op.id, op.kind, op.assetId, op.account, op.amountRaw, op.l1AmountRaw, op.status,
     op.ref?.chain ?? null, op.ref?.txHash ?? null, op.ref?.logIndex ?? null,
     op.idempotencyKey ?? null, op.externalRef ?? null, op.destination ?? null,
-    op.payoutRef ?? null, op.issuanceRef ?? null, op.attempts, op.error ?? null,
-    op.createdAt, op.updatedAt,
+    op.payoutRef ?? null, op.issuanceRef ?? null, op.payoutAttemptedAt ?? null,
+    op.attempts, op.error ?? null, op.createdAt, op.updatedAt,
   ];
 }
 
@@ -94,8 +113,11 @@ function toOperation(row: OperationRow): Operation {
     ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
     ...(row.external_ref ? { externalRef: row.external_ref } : {}),
     ...(row.destination ? { destination: row.destination } : {}),
-    ...(row.payout_ref ? { payoutRef: row.payout_ref } : {}),
+    ...(row.payout_ref !== null ? { payoutRef: row.payout_ref } : {}),
     ...(row.issuance_ref ? { issuanceRef: row.issuance_ref } : {}),
+    ...(row.payout_attempted_at
+      ? { payoutAttemptedAt: row.payout_attempted_at.toISOString() }
+      : {}),
     attempts: row.attempts,
     ...(row.error ? { error: row.error } : {}),
     createdAt: row.created_at.toISOString(),
@@ -149,8 +171,10 @@ export class PgStore implements Store {
          error = EXCLUDED.error,
          external_ref = EXCLUDED.external_ref,
          destination = EXCLUDED.destination,
-         payout_ref = EXCLUDED.payout_ref,
+         payout_ref = CASE WHEN operations.payout_ref COLLATE "C" ~ '[A-Za-z0-9]'
+           THEN operations.payout_ref ELSE EXCLUDED.payout_ref END,
          issuance_ref = EXCLUDED.issuance_ref,
+         payout_attempted_at = EXCLUDED.payout_attempted_at,
          updated_at = EXCLUDED.updated_at`,
       operationParams(op),
     );
@@ -202,22 +226,116 @@ export class PgStore implements Store {
     return res.rows.map(toOperation);
   }
 
-  async claimPending(limit: number): Promise<Operation[]> {
+  async claimPending(limit: number, options: ClaimOptions = {}): Promise<Operation[]> {
     // One statement: the subquery locks pending rows and skips rows another
     // worker already claimed, so two executors cannot process the same op.
+    // `updated_at` records the claim: stale-claim recovery measures from it.
+    // `kinds: []` means "nothing is executable", not "everything" — an empty
+    // list must never widen the claim.
+    const kinds = options.kinds === undefined ? null : options.kinds;
     const res = await this.pool.query<OperationRow>(
-      `UPDATE operations SET status = 'processing', attempts = attempts + 1
+      `UPDATE operations
+          SET status = 'processing',
+              attempts = attempts + 1,
+              updated_at = COALESCE($3::timestamptz, now())
         WHERE id IN (
           SELECT id FROM operations
            WHERE status = 'pending'
+             AND ($2::text[] IS NULL OR kind = ANY($2::text[])
+                  OR ($4::boolean AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'))
+             -- An outage defers unpaid deposits at claim time, so a wall of them
+             -- cannot occupy the batch and starve recorded payouts.
+             AND (NOT $5::boolean OR kind <> 'deposit'
+                  OR payout_ref COLLATE "C" ~ '[A-Za-z0-9]')
            ORDER BY created_at ASC
            LIMIT $1
            FOR UPDATE SKIP LOCKED
         )
         RETURNING ${OPERATION_COLUMNS}`,
-      [clamp(limit)],
+      [clamp(limit), kinds, options.now ?? null, options.includeRecordedPayouts === true,
+        options.deferDeposits === true],
     );
     return res.rows.map(toOperation);
+  }
+
+  /**
+   * Conditional requeue: the row must still be `failed` and, unless forced, not
+   * ambiguous. Generation and signer references are never rewritten, so a stale
+   * snapshot cannot reopen work another worker now owns.
+   */
+  async requeueOperation(id: string, now: string, allowAmbiguous: boolean): Promise<Operation | undefined> {
+    const res = await this.pool.query<OperationRow>(
+      `UPDATE operations
+          SET status = 'pending', error = NULL, updated_at = $2
+        WHERE id = $1 AND status = 'failed' AND ($3::boolean OR NOT ${AMBIGUOUS_CLAIM_SQL})
+        RETURNING ${OPERATION_COLUMNS}`,
+      [id, now, allowAmbiguous],
+    );
+    return res.rows[0] ? toOperation(res.rows[0]) : undefined;
+  }
+
+  /**
+   * Reclaim rows a dead worker left claimed. A row with a **recorded** payout is
+   * returned to `pending` so the executor can settle it without signing; only a
+   * signer attempt **without** a reference is flagged for a human.
+   */
+  async recoverStaleClaims(olderThanIso: string, now: string): Promise<StaleClaimRecovery> {
+    const res = await this.pool.query<{ flagged: boolean }>(
+      `UPDATE operations
+          SET status = CASE WHEN ${AMBIGUOUS_CLAIM_SQL} THEN 'failed' ELSE 'pending' END,
+              error = CASE WHEN ${AMBIGUOUS_CLAIM_SQL}
+                THEN 'worker stopped after the signer was started; reconcile before requeue'
+                ELSE NULL END,
+              updated_at = $2
+        WHERE status = 'processing' AND updated_at < $1
+        RETURNING (${AMBIGUOUS_CLAIM_SQL}) AS flagged`,
+      [olderThanIso, now],
+    );
+    return {
+      released: res.rows.filter((row) => !row.flagged).length,
+      flagged: res.rows.filter((row) => row.flagged).length,
+    };
+  }
+
+  async renewClaim(operationId: string, attempts: number): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE operations
+          SET updated_at = now()
+        WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
+      [operationId, attempts],
+    );
+    return res.rowCount === 1;
+  }
+
+  async saveClaim(op: ClaimUpdate): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE operations SET status=$3, error=$4, issuance_ref=$5,
+                             payout_attempted_at=$6, updated_at=now()
+        WHERE id=$1 AND attempts=$2 AND status='processing'`,
+      [op.id, op.attempts, op.status, op.error ?? null, op.issuanceRef ?? null,
+        op.payoutAttemptedAt ?? null],
+    );
+    return res.rowCount === 1;
+  }
+
+  async recordPayout(id: string, attempt: number, txHash: string): Promise<boolean> {
+    // Same rule as MemoryStore and the SQL predicates: a reference without an
+    // ASCII alphanumeric character is not evidence. Reject it before journalling
+    // or writing it to the row, so a bad signer response cannot settle a payout.
+    if (!hasRecordedPayout({ payoutRef: txHash })) throw new Error('invalid payout receipt');
+    // One statement: always journal the hash, but never overwrite a different
+    // result or change status on behalf of a worker that lost ownership.
+    const result = await this.pool.query<{status: OperationStatus}>(`WITH receipt AS (
+      INSERT INTO payout_receipts(operation_id, attempt, tx_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
+    ) UPDATE operations SET payout_ref=$3 WHERE id=$1 AND attempts=$2
+      AND (payout_ref IS NULL OR payout_ref COLLATE "C" !~ '[A-Za-z0-9]' OR payout_ref=$3) RETURNING status`, [id, attempt, txHash]);
+    return result.rows[0]?.status === 'processing';
+  }
+
+  async unresolvedFailures(): Promise<number> {
+    const result = await this.pool.query(`SELECT count(*) FROM operations o WHERE status='failed'
+      OR EXISTS (SELECT 1 FROM payout_receipts r WHERE r.operation_id=o.id AND r.tx_hash IS DISTINCT FROM o.payout_ref)`);
+    return Number(result.rows[0].count);
   }
 
   async listOperationsByStatus(status: OperationStatus, limit: number): Promise<Operation[]> {
@@ -418,6 +536,48 @@ export class PgStore implements Store {
     );
   }
 
+  async getScanProgress(chain: string): Promise<ScanProgress | undefined> {
+    const res = await this.pool.query<{
+      window_from: string; window_to: string; next_batch: number;
+      plan_fingerprint: string | null; plan_json: string | null;
+    }>(
+      `SELECT window_from, window_to, next_batch, plan_fingerprint, plan_json
+         FROM scan_progress WHERE chain = $1`, [chain],
+    );
+    const row = res.rows[0];
+    return row ? {
+      windowFrom: Number(row.window_from),
+      windowTo: Number(row.window_to),
+      nextBatch: Number(row.next_batch),
+      ...(row.plan_fingerprint ? { planFingerprint: row.plan_fingerprint } : {}),
+      ...(row.plan_json ? { plan: row.plan_json } : {}),
+    } : undefined;
+  }
+
+  async putScanProgress(chain: string, progress: ScanProgress): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO scan_progress
+         (chain, window_from, window_to, next_batch, plan_fingerprint, plan_json, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,now())
+       ON CONFLICT (chain) DO UPDATE SET
+         window_from = EXCLUDED.window_from,
+         window_to = EXCLUDED.window_to,
+         next_batch = EXCLUDED.next_batch,
+         -- A per-batch checkpoint omits the plan/fingerprint; keep the open
+         -- window's stored plan instead of nulling it.
+         plan_fingerprint = COALESCE(EXCLUDED.plan_fingerprint, scan_progress.plan_fingerprint),
+         plan_json = COALESCE(EXCLUDED.plan_json, scan_progress.plan_json),
+         updated_at = now()`,
+      [chain, Math.max(0, Math.trunc(progress.windowFrom)),
+        Math.max(0, Math.trunc(progress.windowTo)), Math.max(0, Math.trunc(progress.nextBatch)),
+        progress.planFingerprint ?? null, progress.plan ?? null],
+    );
+  }
+
+  async clearScanProgress(chain: string): Promise<void> {
+    await this.pool.query(`DELETE FROM scan_progress WHERE chain = $1`, [chain]);
+  }
+
   /**
    * Reserve credit + operation insert in one transaction. The old two-step
    * write could leave the reserve credited with no operation row, and the next
@@ -463,9 +623,8 @@ export class PgStore implements Store {
   }
 
   /**
-   * One transaction: lock the balance row, insert the operation (whose chain
-   * ref may only back one release), insert the intent (nonce/hash may only be
-   * used once) and debit the balance when it covers the amount. A worker can
+   * One transaction: insert the operation first, reserve the nonce/hash,
+   * then debit the balance when it covers the amount. A worker can
    * never claim the operation before the debit is committed.
    */
   async putRedeemRequest(
@@ -476,12 +635,6 @@ export class PgStore implements Store {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const balance = await client.query<{ available_raw: string }>(
-        `SELECT available_raw FROM holder_balances
-          WHERE asset_id = $1 AND account = $2
-          FOR UPDATE`,
-        [record.assetId, record.account],
-      );
       const insertedOp = await client.query(
         `INSERT INTO operations (${OPERATION_COLUMNS})
          VALUES ${OPERATION_VALUES}
@@ -508,24 +661,57 @@ export class PgStore implements Store {
         await client.query('ROLLBACK');
         return { ok: false, reason: 'replay' };
       }
-      const available = BigInt(balance.rows[0]?.available_raw ?? '0');
-      const debited = !!balance.rows[0] && available >= debitRaw;
-      if (debited) {
-        await client.query(
+      const debit = await client.query(
           `UPDATE holder_balances
               SET available_raw = available_raw - $3,
                   pending_raw = pending_raw + $3,
                   updated_at = now()
-            WHERE asset_id = $1 AND account = $2`,
+            WHERE asset_id = $1 AND account = $2 AND available_raw >= $3`,
           [record.assetId, record.account, debitRaw.toString()],
         );
-      }
       await client.query('COMMIT');
-      return { ok: true, debited };
+      return { ok: true, debited: debit.rowCount === 1 };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       // A lost race on either unique index is a replay, not a 500.
       if ((error as { code?: string }).code === '23505') return { ok: false, reason: 'replay' };
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Lock order matches settlement: operation before holder. The new operation
+   * is invisible until its conditional debit commits in the same transaction.
+   */
+  async putTransfer(op: Operation, debitRaw: bigint): Promise<TransferReserveResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const inserted = await client.query(
+        `INSERT INTO operations (${OPERATION_COLUMNS})
+         VALUES ${OPERATION_VALUES}
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        operationParams(op),
+      );
+      if (inserted.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return 'replay';
+      }
+      const debit = await client.query(`UPDATE holder_balances
+        SET available_raw=available_raw-$3, pending_raw=pending_raw+$3, updated_at=now()
+        WHERE asset_id=$1 AND account=$2 AND available_raw >= $3`, [op.assetId, op.account, debitRaw.toString()]);
+      if (!debit.rowCount) {
+        await client.query('ROLLBACK');
+        return 'insufficient';
+      }
+      await client.query('COMMIT');
+      return 'reserved';
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      if ((error as { code?: string }).code === '23505') return 'replay';
       throw error;
     } finally {
       client.release();
@@ -542,12 +728,21 @@ export class PgStore implements Store {
     assetId: string,
     amountRaw: bigint,
     caps: MintCaps,
+    expectedClaim?: number,
   ): Promise<MintReserveResult> {
     if (amountRaw <= 0n || amountRaw > caps.maxMintRaw) return 'exceeds';
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      // Lock the reserve first, then re-check idempotency: two concurrent
+      if (expectedClaim !== undefined) {
+        const owner = await client.query(`SELECT id FROM operations
+          WHERE id=$1 AND status='processing' AND attempts=$2 FOR UPDATE`, [operationId, expectedClaim]);
+        if (!owner.rowCount) {
+          await client.query('ROLLBACK');
+          return 'claim-lost';
+        }
+      }
+      // Lock the reserve before checking idempotency: two concurrent
       // requeues of the same operation must not count its slot twice.
       const reserve = await client.query<{ reserve_raw: string; supply_raw: string }>(
         `SELECT reserve_raw, supply_raw FROM reserves WHERE asset_id = $1 FOR UPDATE`,
@@ -607,16 +802,17 @@ export class PgStore implements Store {
    * `completed` is terminal, so a replayed settlement is a no-op instead of a
    * second supply/balance write.
    */
-  async settleOperation(op: Operation, effect: SettleEffect): Promise<boolean> {
+  async settleOperation(op: Operation, effect: SettleEffect, expectedClaim?: number): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const current = await client.query<{ status: OperationStatus }>(
-        `SELECT status FROM operations WHERE id = $1 FOR UPDATE`, [op.id],
+      const current = await client.query<{ status: OperationStatus; attempts: number }>(
+        `SELECT status, attempts FROM operations WHERE id = $1 FOR UPDATE`, [op.id],
       );
       const row = current.rows[0];
       if (!row) throw new Error(`unknown operation: ${op.id}`);
-      if (row.status === 'completed') {
+      if (row.status === 'completed' || (expectedClaim !== undefined &&
+          (row.status !== 'processing' || row.attempts !== expectedClaim))) {
         await client.query('ROLLBACK');
         return false;
       }

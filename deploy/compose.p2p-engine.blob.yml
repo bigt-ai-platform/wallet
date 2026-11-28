@@ -115,6 +115,9 @@ services:
       # their own — release at PAYMENT_VERIFIED, refund at EXPIRED. 0 = off.
       SETTLEMENT_ESCROW_HOOK_MS: ${SETTLEMENT_ESCROW_HOOK_MS:-30000}
       SETTLEMENT_ESCROW_POLL_MS: ${SETTLEMENT_ESCROW_POLL_MS:-25000}
+      # status-scan page/tick budget for both background workers (docs/p2p.md)
+      SETTLEMENT_WORKER_PAGE: ${SETTLEMENT_WORKER_PAGE:-200}
+      SETTLEMENT_WORKER_MAX_PAGES: ${SETTLEMENT_WORKER_MAX_PAGES:-25}
     # A directory blob target (SETTLEMENT_BLOB_DIR, default /data/blobs) — mount
     # a volume for durability. Drop this when using an S3/MinIO target.
     volumes:

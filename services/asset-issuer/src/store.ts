@@ -5,8 +5,10 @@
  * nothing lets a caller bypass an invariant by writing balances directly.
  */
 
-import type { AttestationRecord, Operation, OperationStatus, ReserveEntry } from './domain.js';
-import { chainKey } from './domain.js';
+import type {
+  AttestationRecord, Operation, OperationKind, OperationStatus, ReserveEntry,
+} from './domain.js';
+import { chainKey, isEvmTransactionHash, isExternalPayoutKind } from './domain.js';
 
 export interface HolderBalance {
   assetId: string;
@@ -50,6 +52,106 @@ export type RedeemRequestResult =
   | { ok: true; debited: boolean }
   | { ok: false; reason: 'replay' };
 
+/** `reserved` enqueued the debit; `insufficient` left the balance untouched. */
+export type TransferReserveResult = 'reserved' | 'insufficient' | 'replay';
+
+/**
+ * Progress inside one block window. The cursor stays at `windowFrom` until the
+ * whole window completes, so a budget stop must remember the next batch:
+ * otherwise the next pass restarts at the first address and can never reach the
+ * batches that did not fit.
+ */
+export interface ScanProgress {
+  /** Inclusive block range this position belongs to. */
+  windowFrom: number;
+  windowTo: number;
+  /** Zero-based (asset, address-batch) unit to scan next. */
+  nextBatch: number;
+  /**
+   * Fingerprint of the ordered watch plan (assets, contracts, addresses, batch
+   * size) that produced `nextBatch`.
+   */
+  planFingerprint?: string;
+  /**
+   * Serialized watch plan for this open window. While the window is open the
+   * scanner uses this exact plan, so allocating a new deposit address does not
+   * shift batch indexes or reset unrelated progress. Cleared with the progress.
+   */
+  plan?: string;
+}
+
+/** Which kinds a worker may claim, and the timestamp written on the claim. */
+export interface ClaimOptions {
+  kinds?: OperationKind[];
+  /** Claim time; defaults to the store clock. Staleness is measured from it. */
+  now?: string;
+  /**
+   * Also claim rows that already carry a payout reference, whatever their kind.
+   * Such a row needs **settlement only** (the signer already ran), so it must be
+   * picked up even when signing for that kind is disabled.
+   */
+  includeRecordedPayouts?: boolean;
+  /**
+   * Skip unpaid deposits in the claim. Used while the deposit scanner is down:
+   * their receipt cannot be verified, and leaving them queued stops them from
+   * occupying every batch and starving settlement of already-paid rows.
+   */
+  deferDeposits?: boolean;
+}
+
+/** Outcome of reclaiming operations a dead worker left in `processing`. */
+export interface StaleClaimRecovery {
+  /** Returned to `pending`: no signer had run, so a retry is safe. */
+  released: number;
+  /** Marked `failed`: an outcome is ambiguous and needs reconciliation. */
+  flagged: number;
+}
+
+/**
+ * A payout reference is evidence only when it carries at least one ASCII
+ * alphanumeric character. PostgreSQL's `btrim()` strips **spaces only**, so a
+ * tab-or-newline reference survives `btrim(x) = ''` while JavaScript's `trim()`
+ * empties it — the two layers then disagreed about whether a row was paid.
+ * `[[:alnum:]]` is locale-sensitive (`'é'` matches it under `en_US.utf8`), so
+ * the SQL twin pins the `C` collation and the ASCII ranges explicitly:
+ * `payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`. Both sides then agree on every
+ * reference, including non-ASCII ones.
+ */
+export function hasRecordedPayout(op: { payoutRef?: string }): boolean {
+  return !!op.payoutRef && /[A-Za-z0-9]/.test(op.payoutRef);
+}
+
+/**
+ * A payout reference that can actually settle this operation. External
+ * (Ethereum) releases and distributor transfers additionally require a real
+ * `0x…` transaction hash: `'0x'` and `'pending'` carry an ASCII alphanumeric
+ * but identify no transaction and must never retire supply.
+ */
+export function hasUsablePayout(op: { kind: OperationKind; payoutRef?: string }): boolean {
+  if (!hasRecordedPayout(op)) return false;
+  return !isExternalPayoutKind(op.kind) || isEvmTransactionHash(op.payoutRef);
+}
+
+/** A non-blank external reference with the wrong Ethereum hash shape. */
+export function isMalformedExternalPayout(op: { kind: OperationKind; payoutRef?: string }): boolean {
+  return isExternalPayoutKind(op.kind)
+    && hasRecordedPayout(op)
+    && !isEvmTransactionHash(op.payoutRef);
+}
+
+/**
+ * True only when a signer may have run **without reporting** a reference. A
+ * usable payout is *not* ambiguous: the hash proves the signer already ran, so
+ * the executor resumes at settlement and never signs again. Any unusable
+ * reference (blank, punctuation-only, or a malformed Ethereum hash) is
+ * ambiguous: it must be reconciled, never reopened as signable work.
+ */
+export function isAmbiguousClaim(op: Operation): boolean {
+  if (hasUsablePayout(op)) return false;
+  if (op.payoutRef !== undefined) return true;
+  return !!op.payoutAttemptedAt || op.issuanceRef === 'attempted';
+}
+
 /** Per-asset caps applied when mint capacity is reserved. */
 export interface MintCaps {
   maxSupplyRaw: bigint;
@@ -57,7 +159,7 @@ export interface MintCaps {
 }
 
 /** `exceeds` means the reservation would breach the reserve or a cap. */
-export type MintReserveResult = 'reserved' | 'exceeds';
+export type MintReserveResult = 'reserved' | 'exceeds' | 'claim-lost';
 
 /** Increment applied when a finalized deposit is observed. */
 export interface ReserveDelta {
@@ -76,6 +178,8 @@ export type SettleEffect =
   | { kind: 'release'; amountRaw: bigint }
   | { kind: 'transfer'; amountRaw: bigint };
 
+export type ClaimUpdate = Pick<Operation, 'id' | 'attempts' | 'status' | 'error' | 'issuanceRef' | 'payoutAttemptedAt' | 'updatedAt'>;
+
 export interface Store {
   saveOperation(op: Operation): Promise<void>;
   getOperation(id: string): Promise<Operation | undefined>;
@@ -87,9 +191,37 @@ export interface Store {
   /**
    * Atomically move up to `limit` pending operations to `processing` and
    * return them. This is the executor's claim: two workers must never see the
-   * same row (Postgres: `FOR UPDATE SKIP LOCKED`).
+   * same row (Postgres: `FOR UPDATE SKIP LOCKED`). `kinds` limits the claim to
+   * work this deployment can actually execute — claiming a mint with signing
+   * disabled would fail it instead of leaving it queued.
    */
-  claimPending(limit: number): Promise<Operation[]>;
+  claimPending(limit: number, options?: ClaimOptions): Promise<Operation[]>;
+  /**
+   * Rename/extend the lease on a claim: true only when `attempts` still matches
+   * and the row is `processing`. Every claim increments `attempts`, so this is
+   * the ownership token — a worker that lost its claim (recovered by another
+   * worker) can no longer renew, and must abort before any signer call.
+   */
+  renewClaim(operationId: string, attempts: number): Promise<boolean>;
+  /** Update signer markers/status only if this processing generation still owns the row. */
+  saveClaim(op: ClaimUpdate): Promise<boolean>;
+  recordPayout(id: string, attempt: number, txHash: string): Promise<boolean>;
+  unresolvedFailures(): Promise<number>;
+  /**
+   * Recover claims abandoned by a dead worker. A row still `processing` after
+   * the stale window is returned to `pending` when no signer had started, and
+   * marked `failed` when a payout/issuance was attempted (its outcome is
+   * ambiguous, so it must be reconciled before a retry).
+   */
+  recoverStaleClaims(olderThanIso: string, now: string): Promise<StaleClaimRecovery>;
+  /**
+   * Atomically move a `failed` operation back to `pending`. The write is
+   * conditional on the row still being `failed` **and** (unless
+   * `allowAmbiguous`) not ambiguous, so a concurrent requeue or claim cannot be
+   * clobbered by a stale snapshot. Generation, payout and issuance references
+   * are preserved: a retry must never look like a fresh claim.
+   */
+  requeueOperation(id: string, now: string, allowAmbiguous: boolean): Promise<Operation | undefined>;
   /** Executor scan: oldest pending operations first, across all accounts. */
   listOperationsByStatus(status: OperationStatus, limit: number): Promise<Operation[]>;
   getReserve(assetId: string): Promise<ReserveEntry | undefined>;
@@ -120,6 +252,14 @@ export interface Store {
   getScanCursor(chain: string): Promise<number | undefined>;
   putScanCursor(chain: string, block: number): Promise<void>;
   /**
+   * Position inside the window that has not completed yet. It is keyed by the
+   * window's block range, so progress from a different/finished window is never
+   * applied to unrelated blocks.
+   */
+  getScanProgress(chain: string): Promise<ScanProgress | undefined>;
+  putScanProgress(chain: string, progress: ScanProgress): Promise<void>;
+  clearScanProgress(chain: string): Promise<void>;
+  /**
    * Credit the reserve and record the observed deposit in **one** write.
    * False when the chain reference was already recorded, so a crash between
    * the two old writes cannot inflate the reserve on the next pass.
@@ -134,12 +274,19 @@ export interface Store {
    */
   putRedeemRequest(record: RedeemIntentRecord, op: Operation, debitRaw: bigint): Promise<RedeemRequestResult>;
   /**
+   * Move `debitRaw` from available to pending **and** enqueue the transfer in
+   * one write. Debiting before enqueueing (two calls) can strand a holder's
+   * balance when the second write fails, and enqueueing first lets a worker pay
+   * a transfer the holder could not fund.
+   */
+  putTransfer(op: Operation, debitRaw: bigint): Promise<TransferReserveResult>;
+  /**
    * Reserve mint headroom **before** the L1 signer runs. Concurrent operations
    * read the same `supply_raw`, so an execution-time read alone lets two mints
    * pass the check and over-issue; the reservation is serialized and counted
    * (with other reservations) against the reserve and the asset caps.
    */
-  reserveMint(operationId: string, assetId: string, amountRaw: bigint, caps: MintCaps): Promise<MintReserveResult>;
+  reserveMint(operationId: string, assetId: string, amountRaw: bigint, caps: MintCaps, expectedClaim?: number): Promise<MintReserveResult>;
   /** Release a reservation after a signer failure (or an explicit cancel). */
   releaseMintReservation(operationId: string): Promise<void>;
   /**
@@ -152,12 +299,13 @@ export interface Store {
    * Complete an operation and apply its ledger effect atomically. Returns
    * false when the operation was already completed (a retry is a no-op).
    */
-  settleOperation(op: Operation, effect: SettleEffect): Promise<boolean>;
+  settleOperation(op: Operation, effect: SettleEffect, expectedClaim?: number): Promise<boolean>;
 }
 
 /** In-memory store: the test double, and the reference for the SQL schema. */
 export class MemoryStore implements Store {
   private readonly operations = new Map<string, Operation>();
+  private readonly payoutReceipts = new Map<string, Set<string>>();
   private readonly byKey = new Map<string, string>();
   private readonly reserves = new Map<string, ReserveEntry>();
   private readonly balances = new Map<string, HolderBalance>();
@@ -166,6 +314,7 @@ export class MemoryStore implements Store {
   private readonly depositByAddress = new Map<string, string>();
   private readonly redeemIntents = new Map<string, RedeemIntentRecord>();
   private readonly scanCursors = new Map<string, number>();
+  private readonly scanProgress = new Map<string, ScanProgress>();
   private readonly mintReservations = new Map<string, { assetId: string; amountRaw: bigint }>();
 
   async saveOperation(op: Operation): Promise<void> {
@@ -207,14 +356,93 @@ export class MemoryStore implements Store {
       .map((op) => ({ ...op }));
   }
 
-  async claimPending(limit: number): Promise<Operation[]> {
+  async claimPending(limit: number, options: ClaimOptions = {}): Promise<Operation[]> {
+    const allow = options.kinds ? new Set(options.kinds) : undefined;
+    const claimedAt = options.now ?? new Date().toISOString();
     const claimed = [...this.operations.values()]
-      .filter((op) => op.status === 'pending')
+      .filter((op) => op.status === 'pending' && (
+        !allow || allow.has(op.kind) || (options.includeRecordedPayouts && hasRecordedPayout(op))
+      ))
+      .filter((op) => !options.deferDeposits
+        || op.kind !== 'deposit'
+        || hasRecordedPayout(op))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .slice(0, Math.max(0, limit))
-      .map((op) => ({ ...op, status: 'processing' as const, attempts: op.attempts + 1 }));
+      .map((op) => ({
+        ...op,
+        status: 'processing' as const,
+        attempts: op.attempts + 1,
+        // The claim time is the clock staleness is measured from.
+        updatedAt: claimedAt,
+      }));
     for (const op of claimed) this.operations.set(op.id, op);
     return claimed.map((op) => ({ ...op }));
+  }
+
+  async recoverStaleClaims(olderThanIso: string, now: string): Promise<StaleClaimRecovery> {
+    const result: StaleClaimRecovery = { released: 0, flagged: 0 };
+    for (const op of [...this.operations.values()]) {
+      if (op.status !== 'processing' || op.updatedAt >= olderThanIso) continue;
+      if (isAmbiguousClaim(op)) {
+        this.operations.set(op.id, {
+          ...op,
+          status: 'failed',
+          error: 'worker stopped after the signer was started; reconcile before requeue',
+          updatedAt: now,
+        });
+        result.flagged += 1;
+      } else {
+        this.operations.set(op.id, { ...op, status: 'pending', error: undefined, updatedAt: now });
+        result.released += 1;
+      }
+    }
+    return result;
+  }
+
+  async renewClaim(operationId: string, attempts: number): Promise<boolean> {
+    const op = this.operations.get(operationId);
+    if (!op || op.status !== 'processing' || op.attempts !== attempts) return false;
+    this.operations.set(operationId, { ...op, updatedAt: new Date().toISOString() });
+    return true;
+  }
+
+  async requeueOperation(id: string, now: string, allowAmbiguous: boolean): Promise<Operation | undefined> {
+    const op = this.operations.get(id);
+    if (!op || op.status !== 'failed') return undefined;
+    if (!allowAmbiguous && isAmbiguousClaim(op)) return undefined;
+    const next: Operation = { ...op, status: 'pending', error: undefined, updatedAt: now };
+    this.operations.set(id, next);
+    return { ...next };
+  }
+
+  async saveClaim(op: ClaimUpdate): Promise<boolean> {
+    const current = this.operations.get(op.id);
+    if (current?.status !== 'processing' || current.attempts !== op.attempts) return false;
+    this.operations.set(op.id, { ...current, status: op.status, error: op.error, updatedAt: op.updatedAt,
+      issuanceRef: op.issuanceRef, payoutAttemptedAt: op.payoutAttemptedAt });
+    return true;
+  }
+
+  async recordPayout(id: string, attempt: number, txHash: string): Promise<boolean> {
+    const op = this.operations.get(id);
+    // The same rule the claims and recovery use: a reference without an ASCII
+    // alphanumeric character is not evidence. Reject it *before* journalling or
+    // settling, so an unusable signer response can never complete a payout.
+    if (!op || !hasRecordedPayout({ payoutRef: txHash })) throw new Error('invalid payout receipt');
+    const receipts = this.payoutReceipts.get(id) ?? new Set<string>();
+    receipts.add(txHash);
+    this.payoutReceipts.set(id, receipts);
+    // A reference without an alphanumeric character is not evidence and may be
+    // replaced; a usable one is immutable unless the same hash is reported.
+    const existing = hasRecordedPayout(op) ? (op.payoutRef ?? '').trim() : '';
+    if (op.attempts !== attempt || (existing && existing !== txHash)) return false;
+    this.operations.set(id, { ...op, payoutRef: txHash });
+    return op.status === 'processing';
+  }
+
+  async unresolvedFailures(): Promise<number> {
+    return [...this.operations.values()].filter(op => op.status === 'failed' ||
+      [...(this.payoutReceipts.get(op.id) ?? [])].some(hash => hash !== op.payoutRef)).length;
   }
 
   async getReserve(assetId: string): Promise<ReserveEntry | undefined> {
@@ -315,6 +543,27 @@ export class MemoryStore implements Store {
     this.scanCursors.set(chain, block);
   }
 
+  async getScanProgress(chain: string): Promise<ScanProgress | undefined> {
+    const progress = this.scanProgress.get(chain);
+    return progress ? { ...progress } : undefined;
+  }
+
+  async putScanProgress(chain: string, progress: ScanProgress): Promise<void> {
+    const existing = this.scanProgress.get(chain);
+    const next: ScanProgress = { ...existing, ...progress };
+    // A per-batch update omits the plan; keep the plan already stored for this
+    // open window instead of clearing it.
+    if (progress.plan === undefined && existing?.plan !== undefined) next.plan = existing.plan;
+    if (progress.planFingerprint === undefined && existing?.planFingerprint !== undefined) {
+      next.planFingerprint = existing.planFingerprint;
+    }
+    this.scanProgress.set(chain, next);
+  }
+
+  async clearScanProgress(chain: string): Promise<void> {
+    this.scanProgress.delete(chain);
+  }
+
   async creditDeposit(delta: ReserveDelta, op: Operation): Promise<boolean> {
     if (op.ref && this.byKey.has(`chain:${chainKey(op.ref)}`)) return false;
     if (this.operations.has(op.id)) return false;
@@ -360,12 +609,30 @@ export class MemoryStore implements Store {
     return { ok: true, debited: false };
   }
 
+  async putTransfer(op: Operation, debitRaw: bigint): Promise<TransferReserveResult> {
+    if (this.operations.has(op.id)) return 'replay';
+    if (op.idempotencyKey && this.byKey.has(`idem:${op.idempotencyKey}`)) return 'replay';
+    const key = `${op.assetId}:${op.account}`;
+    const balance = this.balances.get(key);
+    if (!balance || balance.availableRaw < debitRaw) return 'insufficient';
+    this.balances.set(key, {
+      ...balance,
+      availableRaw: balance.availableRaw - debitRaw,
+      pendingRaw: balance.pendingRaw + debitRaw,
+    });
+    await this.saveOperation(op);
+    return 'reserved';
+  }
+
   async reserveMint(
     operationId: string,
     assetId: string,
     amountRaw: bigint,
     caps: MintCaps,
+    expectedClaim?: number,
   ): Promise<MintReserveResult> {
+    const op = this.operations.get(operationId);
+    if (expectedClaim !== undefined && (op?.status !== 'processing' || op.attempts !== expectedClaim)) return 'claim-lost';
     // Idempotent: a requeue after a crash already holds this operation's slot.
     if (this.mintReservations.has(operationId)) return 'reserved';
     if (amountRaw <= 0n || amountRaw > caps.maxMintRaw) return 'exceeds';
@@ -391,10 +658,11 @@ export class MemoryStore implements Store {
     )).length;
   }
 
-  async settleOperation(op: Operation, effect: SettleEffect): Promise<boolean> {
+  async settleOperation(op: Operation, effect: SettleEffect, expectedClaim?: number): Promise<boolean> {
     const current = this.operations.get(op.id);
     if (!current) throw new Error(`unknown operation: ${op.id}`);
     if (current.status === 'completed') return false;
+    if (expectedClaim !== undefined && (current.status !== 'processing' || current.attempts !== expectedClaim)) return false;
     const amount = effect.amountRaw;
     const balanceKey = `${op.assetId}:${op.account}`;
     const balance = this.balances.get(balanceKey) ?? {

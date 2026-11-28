@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from "vitest";
 import { Pool } from "pg";
-import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, rm, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { FsBlobStore, EncryptedBlobStore, S3BlobStore, MemBlobStore, blobStoreFromEnv } from "../src/blob.js";
 import { BlobSettlementStore } from "../src/storeBlob.js";
 import { PgSettlementStore, type Queryable } from "../src/store.js";
@@ -31,6 +31,88 @@ describe("FsBlobStore", () => {
     await s.del("profiles", "did:x|wechat");
     expect(await s.get("profiles", "did:x|wechat")).toBeNull();
     expect(await s.list("profiles")).toEqual(["did:x|alipay"]);
+  });
+
+  it("distinguishes a missing object from an unreadable or corrupt one", async () => {
+    const s = new FsBlobStore(dir);
+    await s.put("instructions", "swap-1", { remark: "abc" });
+    // Missing → absent (null), which is what the legacy path may treat as
+    // "never written".
+    expect(await s.get("instructions", "swap-2")).toBeNull();
+
+    // The store-only secrets must never degrade to null on corruption: a
+    // caller would rebuild them from mutable state (the seller profile).
+    const file = join(
+      dir,
+      Buffer.from("instructions", "utf8").toString("base64url"),
+      `${createHash("sha256").update("swap-1", "utf8").digest("hex")}.json`,
+    );
+    await writeFile(file, '{"key":"swap-1","value":', "utf8");
+    await expect(s.get("instructions", "swap-1")).rejects.toThrow();
+
+    await writeFile(file, JSON.stringify({ key: "someone-else", value: {} }), "utf8");
+    await expect(s.get("instructions", "swap-1")).rejects.toThrow(/not a valid envelope/);
+
+    // A present file with no usable value is truncated, never "never written".
+    for (const value of [undefined, null, false, 0, ""]) {
+      await writeFile(file, JSON.stringify({ key: "swap-1", value }), "utf8");
+      await expect(s.get("instructions", "swap-1")).rejects.toThrow(/no usable value/);
+    }
+    // An authenticated envelope carrying a non-record is corrupt too.
+    const enc = new EncryptedBlobStore(new FsBlobStore(dir), KEY);
+    for (const value of [null, false, 0, ""]) {
+      await enc.put("instructions", `swap-bad-${String(value)}`, value);
+      await expect(enc.get("instructions", `swap-bad-${String(value)}`)).rejects.toThrow(/no usable value/);
+    }
+    // The in-memory backend applies the same rule.
+    const mem = new MemBlobStore();
+    await mem.put("instructions", "k", false);
+    await expect(mem.get("instructions", "k")).rejects.toThrow(/no usable value/);
+  });
+});
+
+describe("PgSettlementStore — instruction freeze conflicts", () => {
+  const valid = {
+    method: "wechat",
+    rail: "wechat",
+    accountName: "Zhang San",
+    account: "wxid_pay888",
+    amount: "715",
+    currency: "CNY",
+    remark: "a1b2c3d4e5f6",
+    payBy: 1_700_000_900,
+    issuedAt: 1_700_000_000_000,
+  };
+  /** A store whose two queries (INSERT, SELECT) return the given rows. */
+  function storeWith(...responses: Array<{ payload?: unknown } | null>) {
+    let i = 0;
+    const db = {
+      query: async () => {
+        const r = responses[Math.min(i++, responses.length - 1)];
+        return r ? { rows: [{ payload: r.payload }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      },
+    };
+    return new PgSettlementStore(db as never);
+  }
+
+  it("returns the conflict winner from the store", async () => {
+    const s = storeWith(null, { payload: valid });
+    await expect(s.putSwapInstructions("swap-1", valid)).resolves.toEqual(valid);
+  });
+
+  it("fails when the conflict winner cannot be read", async () => {
+    const s = storeWith(null, null);
+    await expect(s.putSwapInstructions("swap-1", valid)).rejects.toThrow(/no stored record/);
+  });
+
+  it("fails when the winning row is invalid", async () => {
+    const s = storeWith(null, { payload: { ...valid, payBy: "soon" } });
+    await expect(s.putSwapInstructions("swap-1", valid)).rejects.toThrow(/invalid payment instructions/);
+  });
+
+  it("validates the RETURNING row too", async () => {
+    const s = storeWith({ payload: { ...valid, payBy: 0 } });
+    await expect(s.putSwapInstructions("swap-1", valid)).rejects.toThrow(/invalid payment instructions/);
   });
 });
 
@@ -116,6 +198,14 @@ describe("S3BlobStore (SigV4)", () => {
     const s = new S3BlobStore({ endpoint: "http://x", bucket: "b", region: "r", accessKey: "a", secretKey: "s", fetchImpl });
     expect(await s.get("profiles", "nope")).toBeNull();
   });
+
+  it("does not turn a 200 with no record into \"absent\"", async () => {
+    for (const body of ["null", "false", "0", '""']) {
+      const { fetchImpl } = recorder(() => new Response(body, { status: 200 }));
+      const s = new S3BlobStore({ endpoint: "http://x", bucket: "b", region: "r", accessKey: "a", secretKey: "s", fetchImpl });
+      await expect(s.get("instructions", "swap-1")).rejects.toThrow(/no usable value/);
+    }
+  });
 });
 
 describe("BlobSettlementStore", () => {
@@ -193,6 +283,81 @@ describe("BlobSettlementStore", () => {
     // The buyer can also repair/replace it explicitly.
     await two.setSwapReceiveAddress(swap.swapId, "1RepairedAddress");
     expect((await two.getSwap(swap.swapId))?.receiveAddress).toBe("1RepairedAddress");
+  });
+
+  it("persists the frozen payment instructions across a projection rebuild", async () => {
+    const blobs = new FsBlobStore(dir);
+    const issued = {
+      method: "wechat" as const,
+      rail: "wechat",
+      accountName: "Zhang San",
+      account: "wxid_frozen",
+      amount: "715",
+      currency: "CNY",
+      remark: "a1b2c3d4e5f6",
+      payBy: 1_700_000_900,
+      issuedAt: 1_700_000_000_000,
+    };
+    const one = new BlobSettlementStore(blobs);
+    await one.putSwapInstructions("swap-eeeeeeeeeeeeeeee", issued);
+    // An unusable record is refused at the boundary, not stored for a later
+    // read to turn into "no snapshot" or "past due".
+    await expect(
+      one.putSwapInstructions("swap-ffffffffffffffff", {
+        ...issued,
+        payBy: Number.NaN,
+      }),
+    ).rejects.toThrow(/invalid payment instructions/);
+
+    // A restart replays the swap from L1-SOCIAL, which never carries the
+    // destination (PII); the frozen snapshot is merged back from the blob.
+    const two = new BlobSettlementStore(blobs);
+    expect(await two.getSwapInstructions("swap-eeeeeeeeeeeeeeee")).toMatchObject({
+      account: "wxid_frozen",
+      remark: "a1b2c3d4e5f6",
+      payBy: 1_700_000_900,
+    });
+  });
+
+  it("keeps the projection's frozen destination after a failed blob write", async () => {
+    class FailOnce extends MemBlobStore {
+      fail = true;
+      async put(collection: string, key: string, value: unknown): Promise<void> {
+        if (collection === "instructions" && this.fail) {
+          this.fail = false;
+          throw new Error("blob disk full");
+        }
+        return super.put(collection, key, value);
+      }
+    }
+    const blobs = new FailOnce();
+    const store = new BlobSettlementStore(blobs);
+    const first = {
+      method: "wechat" as const,
+      rail: "wechat",
+      accountName: "Zhang San",
+      account: "wxid_frozen",
+      amount: "715",
+      currency: "CNY",
+      remark: "a1b2c3d4e5f6",
+      payBy: 1_700_000_900,
+      issuedAt: 1_700_000_000_000,
+    };
+    await expect(store.putSwapInstructions("swap-gggggggggggggggg", first))
+      .rejects.toThrow(/disk full/);
+    // The projection froze `first` before the blob write failed. A retry with
+    // a new profile candidate must persist/return that frozen copy, not move
+    // the in-flight destination.
+    const retried = await store.putSwapInstructions("swap-gggggggggggggggg", {
+      ...first,
+      account: "wxid_moved",
+      remark: "ffffffffffff",
+    });
+    expect(retried).toMatchObject({ account: "wxid_frozen", remark: "a1b2c3d4e5f6" });
+    // And the repaired blob is what a restart reads.
+    const restarted = new BlobSettlementStore(blobs);
+    expect(await restarted.getSwapInstructions("swap-gggggggggggggggg"))
+      .toMatchObject({ account: "wxid_frozen", remark: "a1b2c3d4e5f6" });
   });
 
   it("persists engine-intake orders across a projection rebuild", async () => {

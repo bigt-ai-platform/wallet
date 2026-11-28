@@ -277,6 +277,7 @@ describe("CNY rails (docs/p2p.md)", () => {
     store.swapEvents.clear();
     store.paymentProfiles.clear();
     store.paymentProofs.clear();
+    store.swapInstructions.clear();
     anchored.length = 0;
     await saveProfile(await app());
   });
@@ -709,6 +710,475 @@ describe("CNY rails (docs/p2p.md)", () => {
     });
     expect(dup.statusCode).toBe(409);
     expect(dup.json().error).toContain("PAYMENT_PENDING");
+  });
+
+  it("freezes the payment destination so a profile edit cannot move an in-flight payment", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const read = () =>
+      a.inject({
+        method: "POST",
+        url: path,
+        payload: signed(buyer, buyerDid, {
+          requestMethod: "POST",
+          requestPath: path,
+        }),
+      });
+    const first = await read();
+    expect(first.statusCode).toBe(201);
+    const issued = first.json();
+    expect(issued.account).toBe("wxid_pay888");
+    expect(issued.remark).toMatch(/^[0-9a-f]{12}$/);
+
+    // The seller replaces their collection account while the buyer is paying.
+    bump();
+    await saveProfile(a, "wechat", "wxid_moved");
+    bump();
+
+    const again = await read();
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toMatchObject({
+      account: issued.account,
+      accountName: issued.accountName,
+      amount: issued.amount,
+      currency: issued.currency,
+      remark: issued.remark,
+      payBy: issued.payBy,
+    });
+    // The swap's own remark is the frozen one, so a proof carrying it still
+    // matches the instructions the buyer actually paid against.
+    expect((await store.getSwap(swapId))?.remark).toBe(issued.remark);
+  });
+
+  it("lets the seller confirm a paid-but-unclaimed transfer (rescue hatch)", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const ins = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(ins.statusCode).toBe(201);
+    // The buyer never taps “I have paid”; the seller sees the money in their
+    // own statement and confirms anyway (docs/p2p.md §9).
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_PENDING");
+    bump();
+    const confirmPath = `/swaps/${swapId}/confirm`;
+    const confirmed = await a.inject({
+      method: "POST",
+      url: confirmPath,
+      payload: signed(seller, sellerDid, {
+        requestMethod: "POST",
+        requestPath: confirmPath,
+      }),
+    });
+    expect(confirmed.statusCode).toBe(200);
+    expect(confirmed.json().status).toBe("PAYMENT_VERIFIED");
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_VERIFIED");
+  });
+
+  it("freezes one destination under concurrent first reads", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const read = () =>
+      a.inject({
+        method: "POST",
+        url: path,
+        payload: signed(buyer, buyerDid, {
+          requestMethod: "POST",
+          requestPath: path,
+        }),
+      });
+    // Force both requests to observe "no snapshot yet" before either writes.
+    const original = store.getSwapInstructions.bind(store);
+    let readers = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    store.getSwapInstructions = async (id) => {
+      const snap = await original(id);
+      if (id === swapId && readers < 2) {
+        readers++;
+        if (readers === 2) release();
+        await gate;
+      }
+      return snap;
+    };
+    try {
+      const [x, y] = await Promise.all([read(), read()]);
+      // One request creates the swap state; the other loses the event race
+      // (409) — but both must agree on the destination.
+      expect([x.statusCode, y.statusCode].sort()).toEqual([201, 409]);
+      const winner = x.statusCode === 201 ? x : y;
+      const frozen = await original(swapId);
+      expect(frozen).not.toBeNull();
+      expect(frozen!.account).toBe(winner.json().account);
+      expect(frozen!.remark).toBe(winner.json().remark);
+      // The winning event carries the same reference, and a later read serves
+      // the frozen copy (the loser's write must not have replaced it).
+      expect((await store.getSwap(swapId))?.remark).toBe(winner.json().remark);
+      const again = await read();
+      expect(again.statusCode).toBe(200);
+      expect(again.json().remark).toBe(winner.json().remark);
+      expect(again.json().account).toBe(winner.json().account);
+    } finally {
+      store.getSwapInstructions = original;
+    }
+  });
+
+  it("refuses to rebuild instructions when the snapshot store is unavailable", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const original = store.getSwapInstructions.bind(store);
+    store.getSwapInstructions = async () => {
+      throw new Error("blob store unreachable");
+    };
+    try {
+      const r = await a.inject({
+        method: "POST",
+        url: path,
+        payload: signed(buyer, buyerDid, {
+          requestMethod: "POST",
+          requestPath: path,
+        }),
+      });
+      // A read outage is retryable; it must never fall back to the current
+      // profile and re-point the payment.
+      expect(r.statusCode).toBe(503);
+      expect(store.swapInstructions.get(swapId)).toBeUndefined();
+    } finally {
+      store.getSwapInstructions = original;
+    }
+  });
+
+  it("re-freezes a legacy swap only when the destination and window are provable", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const read = () =>
+      a.inject({
+        method: "POST",
+        url: path,
+        payload: signed(buyer, buyerDid, {
+          requestMethod: "POST",
+          requestPath: path,
+        }),
+      });
+    const first = await read();
+    expect(first.statusCode).toBe(201);
+
+    // Simulate a swap issued before snapshots existed. Without a recorded ad
+    // window the original payBy cannot be proven (it came from the env), so the
+    // destination must not be guessed.
+    store.swapInstructions.delete(swapId);
+    bump();
+    const noWindow = await read();
+    expect(noWindow.statusCode).toBe(409);
+    expect(noWindow.json().error).toMatch(/reconciliation required/);
+
+    // The anchored ad window (`payWindowSec`) makes the deadline provable, and
+    // the untouched profile is provably the one the buyer saw.
+    const latest = (await store.getSwap(swapId))!;
+    await store.appendEvent({
+      ...latest,
+      seq: latest.seq + 1,
+      payWindowSec: 900,
+      at: latest.at,
+    });
+    store.swapInstructions.delete(swapId);
+    bump();
+    const recovered = await read();
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.json()).toMatchObject({
+      account: first.json().account,
+      remark: first.json().remark,
+      payBy: first.json().payBy,
+    });
+
+    // Profile edited after issue: a lost snapshot must not be rebuilt from the
+    // new account, even with a known window.
+    store.swapInstructions.delete(swapId);
+    bump();
+    await saveProfile(a, "wechat", "wxid_after_issue");
+    bump();
+    const refused = await read();
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error).toMatch(/reconciliation required/);
+    expect(store.swapInstructions.get(swapId)).toBeUndefined();
+  });
+
+  it("never invites payment to an already-expired snapshot", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    // A first attempt wrote the snapshot but its swap event never landed; by
+    // the retry the window is over.
+    await store.putSwapInstructions(swapId, {
+      method: "wechat",
+      rail: "wechat",
+      accountName: "Zhang San",
+      account: "wxid_pay888",
+      amount: "715",
+      currency: "CNY",
+      remark: "deadbeefcafe",
+      payBy: Math.floor(clock / 1000) - 10,
+      issuedAt: clock - 3_600_000,
+    });
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const r = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(r.statusCode).toBe(409);
+    expect(r.json().error).toMatch(/expired/);
+    // The swap was not advanced into PAYMENT_PENDING by the refusal.
+    expect((await store.getSwap(swapId))?.status).toBe("ESCROW_LOCKED");
+  });
+
+  it("expires on the frozen deadline even when the configured window shrinks", async () => {
+    const a = await app({ SETTLEMENT_CNY_REMARK_TTL: "900" });
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const ins = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(ins.statusCode).toBe(201);
+    const payBy = ins.json().payBy as number;
+
+    // A restart (or an ops change) with a much shorter window must not expire
+    // the swap before the deadline the buyer was shown.
+    const short = await app({ SETTLEMENT_CNY_REMARK_TTL: "1" });
+    clock = payBy * 1000 - 60_000;
+    await sweepTick(short);
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_PENDING");
+
+    bump();
+    const expirePath = `/swaps/${swapId}/transitions`;
+    const early = await short.inject({
+      method: "POST",
+      url: expirePath,
+      payload: signed(seller, sellerDid, {
+        action: "expire",
+        requestMethod: "POST",
+        requestPath: expirePath,
+      }),
+    });
+    expect(early.statusCode).toBe(409);
+    expect(early.json().error).toMatch(/deadline/);
+
+    // Past the frozen deadline both paths may expire it (mem/dev mode settles
+    // the refund immediately, hence EXPIRED or ESCROW_REFUNDED).
+    clock = payBy * 1000 + 1_000;
+    await sweepTick(short);
+    expect(["EXPIRED", "ESCROW_REFUNDED"]).toContain(
+      (await store.getSwap(swapId))?.status,
+    );
+  });
+
+  it("serves the frozen reference when a replay dropped it from the swap event", async () => {
+    const a = await app();
+    const swapId = "swap-00000000000000aa";
+    const remark = "0a1b2c3d4e5f";
+    // A blob-mode projection rebuild restores the swap from L1-SOCIAL, which
+    // never carries the per-swap reference — the event arrives without it.
+    await store.appendEvent({
+      swapId,
+      seq: 0,
+      status: "PAYMENT_PENDING",
+      eventType: "instructions",
+      sellerDid,
+      buyerDid,
+      wantAmount: "715",
+      wantCurrency: "CNY",
+      wantRail: "wechat",
+      at: clock,
+    });
+    await store.putSwapInstructions(swapId, {
+      method: "wechat",
+      rail: "wechat",
+      accountName: "Zhang San",
+      account: "wxid_pay888",
+      amount: "715",
+      currency: "CNY",
+      remark,
+      payBy: Math.floor(clock / 1000) + 900,
+      issuedAt: clock,
+    });
+
+    bump();
+    const got = await a.inject({
+      method: "POST",
+      url: "/swaps/get",
+      payload: signed(buyer, buyerDid, {
+        swapId,
+        requestMethod: "POST",
+        requestPath: "/swaps/get",
+      }),
+    });
+    expect(got.statusCode).toBe(200);
+    expect(got.json().swap.remark).toBe(remark);
+
+    bump();
+    const proofPath = `/swaps/${swapId}/proof`;
+    const proof = await a.inject({
+      method: "POST",
+      url: proofPath,
+      payload: signed(buyer, buyerDid, {
+        txId: "TX-FROZEN-1",
+        remark,
+        requestMethod: "POST",
+        requestPath: proofPath,
+      }),
+    });
+    expect(proof.statusCode).toBe(200);
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_CLAIMED");
+    expect((await store.proofs(swapId))[0]).toMatchObject({ txId: "TX-FROZEN-1", remark });
+  });
+
+  it("never expires a pending swap whose deadline cannot be proven", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const ins = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(ins.statusCode).toBe(201);
+    const issuedAt = (await store.getSwap(swapId))!.at;
+    const window = 900;
+
+    // Projection rebuild lost the snapshot and the window came from the env:
+    // no deadline is provable, so the escrow waits for reconciliation.
+    store.swapInstructions.delete(swapId);
+    clock = issuedAt + (window + 60) * 1000;
+    await sweepTick(a);
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_PENDING");
+    bump();
+    const expirePath = `/swaps/${swapId}/transitions`;
+    const manual = await a.inject({
+      method: "POST",
+      url: expirePath,
+      payload: signed(seller, sellerDid, {
+        action: "expire",
+        requestMethod: "POST",
+        requestPath: expirePath,
+      }),
+    });
+    expect(manual.statusCode).toBe(409);
+    expect(manual.json().error).toMatch(/deadline/);
+
+    // The anchored ad window makes the deadline provable, so it may expire.
+    const latest = (await store.getSwap(swapId))!;
+    await store.appendEvent({
+      ...latest,
+      seq: latest.seq + 1,
+      payWindowSec: window,
+      at: latest.at,
+    });
+    clock = issuedAt + (window + 60) * 1000;
+    await sweepTick(a);
+    expect(["EXPIRED", "ESCROW_REFUNDED"]).toContain(
+      (await store.getSwap(swapId))?.status,
+    );
+  });
+
+  it("stops serving a destination once its window has passed", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const first = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(first.statusCode).toBe(201);
+    const payBy = first.json().payBy as number;
+
+    clock = payBy * 1000 + 1_000;
+    const again = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error).toMatch(/expired/);
+    // Never hand out the account/QR for a window that is over.
+    expect(again.json().account).toBeUndefined();
+    expect(again.json().remark).toBeUndefined();
+  });
+
+  it("treats a malformed snapshot as unreadable, never as expired", async () => {
+    const a = await app();
+    const swapId = await toEscrowLocked(a);
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const ins = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid,
+        {
+          requestMethod: "POST",
+          requestPath: path,
+        }),
+    });
+    expect(ins.statusCode).toBe(201);
+    const valid = (await store.getSwapInstructions(swapId))!;
+    // Valid JSON, unusable record: `payBy` is not a number, so every deadline
+    // comparison would be false and look "past due".
+    store.swapInstructions.set(swapId, { ...valid, payBy: "soon" } as never);
+
+    const reread = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(reread.statusCode).toBe(503);
+
+    // Neither expiry path may read the malformed record as "deadline passed".
+    clock += 10 * 86_400_000;
+    await sweepTick(a);
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_PENDING");
+    bump();
+    const expirePath = `/swaps/${swapId}/transitions`;
+    const manual = await a.inject({
+      method: "POST",
+      url: expirePath,
+      payload: signed(seller, sellerDid, {
+        action: "expire",
+        requestMethod: "POST",
+        requestPath: expirePath,
+      }),
+    });
+    expect(manual.statusCode).toBe(409);
+    expect((await store.getSwap(swapId))?.status).toBe("PAYMENT_PENDING");
   });
 
   it("gates confirm: seller-only, PAYMENT_CLAIMED only, CNY rails only", async () => {

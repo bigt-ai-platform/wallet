@@ -1,4 +1,5 @@
 import { Page, expect } from '@playwright/test';
+import path from 'node:path';
 
 export async function waitForApp(page: Page, timeout = 20000) {
   await page.goto('/', { waitUntil: 'load', timeout });
@@ -184,6 +185,30 @@ export async function createWallet(page: Page, password: string) {
   const d = await dl;
   if (d) await d.saveAs(`/tmp/e2e-wallet-${Date.now()}.json`);
   await page.waitForTimeout(1500);
+  const done = page.getByText('Done').first();
+  if (await done.isVisible().catch(() => false)) await done.click();
+  await page.waitForTimeout(500);
+}
+
+/**
+ * Import the unencrypted legacy `.wallet` fixture and leave it unlocked. Unlike
+ * `createWallet` (which stores an **encrypted** wallet), a plain wallet is not
+ * locked when the app goes to the background — needed to observe a mounted P2P
+ * card across a suspension.
+ */
+export async function importPlainOldWallet(page: Page) {
+  page.on('dialog', (d) => { d.accept().catch(() => {}); });
+  await page.goto('/', { waitUntil: 'load' });
+  await page.waitForTimeout(3000);
+  await goToKeys(page);
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
+  await page.getByText('Import Old Wallet (.wallet)').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles(
+    path.resolve(__dirname, '../../../packages/bigt-ai-ts/test/oldwallet/cui.wallet'),
+  );
+  // Unencrypted: no password prompt, straight to the saved state.
+  await expect(page.getByText('Wallet Saved Successfully!').first()).toBeAttached({ timeout: 20000 });
   const done = page.getByText('Done').first();
   if (await done.isVisible().catch(() => false)) await done.click();
   await page.waitForTimeout(500);

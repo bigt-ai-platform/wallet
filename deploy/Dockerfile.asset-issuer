@@ -20,7 +20,7 @@ COPY packages ./packages
 COPY services/asset-issuer ./services/asset-issuer
 
 RUN yarn install --frozen-lockfile --ignore-scripts --ignore-engines \
-    --production=false 2>/dev/null || yarn install --ignore-scripts --ignore-engines
+    --production=false
 
 RUN yarn workspace bigt-ai-ts build \
  && yarn workspace asset-issuer build
@@ -28,6 +28,8 @@ RUN yarn workspace bigt-ai-ts build \
 FROM node:20-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
+COPY webapp/native/relay-ca/relay-ca.crt /app/certs/l1-relay-ca.crt
+ENV L1_RELAY_CA_FILE=/app/certs/l1-relay-ca.crt
 
 # The compiled service plus the workspace package it imports at runtime.
 COPY --from=build /app/node_modules ./node_modules

@@ -8,6 +8,8 @@
  *     -f services/asset-issuer/schema.sql
  *   npx tsx services/asset-issuer/test/pg-smoke.ts
  */
+import { readFile } from 'node:fs/promises';
+import { Pool } from 'pg';
 import { DEFAULT_ASSETS } from '../src/config.js';
 import { PgStore } from '../src/store.pg.js';
 
@@ -146,6 +148,22 @@ async function main() {
 
   await store.putScanCursor('ethereum', 123);
   check('scan cursor round-trips', (await store.getScanCursor('ethereum')) === 123);
+  await store.putScanProgress('ethereum', {
+    windowFrom: 100, windowTo: 199, nextBatch: 4, planFingerprint: 'plan-abc', plan: 'plan-json',
+  });
+  check('scan progress round-trips',
+    (await store.getScanProgress('ethereum'))?.windowFrom === 100
+      && (await store.getScanProgress('ethereum'))?.windowTo === 199
+      && (await store.getScanProgress('ethereum'))?.nextBatch === 4
+      && (await store.getScanProgress('ethereum'))?.planFingerprint === 'plan-abc'
+      && (await store.getScanProgress('ethereum'))?.plan === 'plan-json');
+  await store.putScanProgress('ethereum', { windowFrom: 100, windowTo: 199, nextBatch: 5 });
+  check('a per-batch checkpoint preserves the open window plan',
+    (await store.getScanProgress('ethereum'))?.nextBatch === 5
+      && (await store.getScanProgress('ethereum'))?.planFingerprint === 'plan-abc'
+      && (await store.getScanProgress('ethereum'))?.plan === 'plan-json');
+  await store.clearScanProgress('ethereum');
+  check('scan progress clears', (await store.getScanProgress('ethereum')) === undefined);
 
   // Mint capacity reservations: serialize headroom, consume on settlement.
   // Use a clean asset so the numbers prove consumption, not a coincidence.
@@ -173,6 +191,238 @@ async function main() {
   check('settlement freed the reservation (900 fits exactly)',
     (await store.reserveMint('smoke_mint_c', 'usd', 900n, caps)) === 'reserved');
   await store.releaseMintReservation('smoke_mint_c');
+
+  // Claim ownership + stale recovery. `updated_at` on the claim is the lease;
+  // `attempts` is the ownership token another worker cannot forge.
+  await store.putReserve({ assetId: 'gold', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+  await store.saveOperation({
+    ...op,
+    id: 'smoke_claim',
+    assetId: 'gold',
+    ref: { chain: 'ethereum', txHash: '0xCLAIM', logIndex: 0 },
+    idempotencyKey: 'smoke-claim',
+    amountRaw: '10',
+    l1AmountRaw: '10',
+  });
+  const claimed = (await store.claimPending(10, {
+    kinds: ['deposit'],
+    now: '2026-01-01T00:00:00.000Z',
+  })).find((row) => row.id === 'smoke_claim');
+  check('claim is filtered by kind and owns the row',
+    claimed !== undefined && claimed.attempts >= 1);
+  check('an empty kind list claims nothing',
+    (await store.claimPending(10, { kinds: [] })).length === 0);
+  check('the owner can renew its lease',
+    await store.renewClaim('smoke_claim', claimed?.attempts ?? -1));
+  check('another generation cannot renew it',
+    !(await store.renewClaim('smoke_claim', (claimed?.attempts ?? 0) + 5)));
+
+  // A recorded payout is not ambiguous: recovery must hand it back to pending so
+  // only the settlement runs again.
+  await store.saveOperation({
+    ...op,
+    id: 'smoke_paid',
+    assetId: 'gold',
+    ref: { chain: 'ethereum', txHash: '0xPAID', logIndex: 0 },
+    idempotencyKey: 'smoke-paid',
+    status: 'processing',
+    attempts: 1,
+    payoutRef: '0xpaid',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  });
+  const recovered = await store.recoverStaleClaims(
+    '2026-01-01T00:10:00.000Z',
+    '2026-01-01T00:20:00.000Z',
+  );
+  check('stale claims are released', recovered.released >= 1);
+  check('a recorded payout resumes at settlement',
+    (await store.getOperation('smoke_paid'))?.status === 'pending');
+  // The renewed lease is fresh, so recovery must leave it to its worker...
+  check('a renewed lease is not reclaimed',
+    (await store.getOperation('smoke_claim'))?.status === 'processing');
+  // ...and a released row cannot be renewed by the generation that lost it.
+  check('a released claim cannot be renewed by its old generation',
+    !(await store.renewClaim('smoke_paid', 1)));
+
+  const [next] = await store.claimPending(1, { kinds: ['deposit'] });
+  if (!next) throw new Error('expected a recovered deposit');
+  const stale = { ...next, attempts: next.attempts - 1 };
+  check('stale signer cannot persist an attempt', !(await store.saveClaim({ ...stale, issuanceRef: 'attempted' })));
+  check('stale signer cannot reserve mint capacity',
+    await store.reserveMint(stale.id, stale.assetId, 1n, caps, stale.attempts) === 'claim-lost');
+  check('stale signer cannot settle a recovered claim',
+    !(await store.settleOperation(stale, { kind: 'mint', amountRaw: 1n }, stale.attempts)));
+  const receipt = next.payoutRef ?? '0xknown';
+  let invalidReceiptRefused = false;
+  try {
+    await store.recordPayout(next.id, next.attempts, '---');
+  } catch (error) {
+    invalidReceiptRefused = String(error).includes('invalid payout receipt');
+  }
+  check('an unusable signer receipt is rejected', invalidReceiptRefused);
+  let nonAsciiReceiptRefused = false;
+  try {
+    await store.recordPayout(next.id, next.attempts, 'é');
+  } catch (error) {
+    nonAsciiReceiptRefused = String(error).includes('invalid payout receipt');
+  }
+  check('a non-ASCII signer receipt is rejected', nonAsciiReceiptRefused);
+  check('a rejected receipt is not stored as a payout reference',
+    (await store.getOperation(next.id))?.payoutRef === next.payoutRef);
+  check('current generation can still write', await store.recordPayout(next.id, next.attempts, receipt));
+  const before = await store.unresolvedFailures();
+  check('a conflicting late receipt cannot take over the claim', !(await store.recordPayout(next.id, stale.attempts, '0xlate')));
+  check('unmatched receipt is visible in durable health', await store.unresolvedFailures() === before + 1);
+  check('the accepted payout is preserved', (await store.getOperation(next.id))?.payoutRef === receipt);
+
+  // Conditional requeue: only a failed row moves, and a stale snapshot cannot
+  // reopen one that a worker has since claimed.
+  await store.saveOperation({
+    ...op, id: 'smoke_requeue', assetId: 'gold', idempotencyKey: 'smoke-requeue',
+    ref: { chain: 'ethereum', txHash: '0xREQUEUE', logIndex: 0 }, status: 'failed', attempts: 4,
+  });
+  check('requeue moves a failed row to pending',
+    (await store.requeueOperation('smoke_requeue', now(), false))?.status === 'pending');
+  check('requeue refuses a row that is no longer failed',
+    (await store.requeueOperation('smoke_requeue', now(), false)) === undefined);
+  const reclaim = (await store.claimPending(10, { kinds: ['deposit'] }))
+    .find((row) => row.id === 'smoke_requeue');
+  check('a claimed row cannot be requeued by a stale snapshot',
+    reclaim !== undefined && (await store.requeueOperation('smoke_requeue', now(), true)) === undefined
+      && (await store.getOperation('smoke_requeue'))?.attempts === reclaim.attempts);
+
+  await store.saveOperation({
+    ...op, id: 'smoke_ambiguous', assetId: 'gold', idempotencyKey: 'smoke-ambiguous',
+    ref: { chain: 'ethereum', txHash: '0xAMB', logIndex: 0 }, status: 'failed',
+    payoutAttemptedAt: now(),
+  });
+  check('an ambiguous row is refused without force',
+    (await store.requeueOperation('smoke_ambiguous', now(), false)) === undefined);
+  const forcedRequeue = await store.requeueOperation('smoke_ambiguous', now(), true);
+  check('a forced requeue keeps the signer evidence',
+    forcedRequeue?.status === 'pending' && !!forcedRequeue.payoutAttemptedAt);
+
+  // A blank payout reference is not evidence: it must not be claimed as
+  // settlement-only work (which is how a report-only worker could sign it).
+  await store.saveOperation({
+    ...op, id: 'smoke_blank_payout', assetId: 'gold', idempotencyKey: 'smoke-blank',
+    ref: { chain: 'ethereum', txHash: '0xBLANK', logIndex: 0 }, status: 'pending', payoutRef: '   ',
+  });
+  const blankClaim = (await store.claimPending(50, { kinds: [], includeRecordedPayouts: true }))
+    .find((row) => row.id === 'smoke_blank_payout');
+  check('a blank payout reference is not settlement-only work', blankClaim === undefined);
+
+  await store.saveOperation({
+    ...op, id: 'smoke_blank_ambiguous', assetId: 'gold', idempotencyKey: 'smoke-blank-amb',
+    ref: { chain: 'ethereum', txHash: '0xBLANKAMB', logIndex: 0 }, status: 'failed',
+    payoutRef: '', payoutAttemptedAt: now(),
+  });
+  check('a blank payout reference stays ambiguous without force',
+    (await store.requeueOperation('smoke_blank_ambiguous', now(), false)) === undefined);
+
+  // A whitespace-only reference is not evidence on the SQL side either: the
+  // decoder keeps it (so the executor can quarantine it) and the claim filter
+  // must not treat it as settlement-only work.
+  await store.saveOperation({
+    ...op, id: 'smoke_tab_ref', assetId: 'gold', idempotencyKey: 'smoke-tab-ref',
+    ref: { chain: 'ethereum', txHash: '0xTABREF', logIndex: 0 }, status: 'pending',
+    payoutRef: '\t',
+  });
+  check('the decoder keeps a whitespace-only reference',
+    (await store.getOperation('smoke_tab_ref'))?.payoutRef === '\t');
+  check('a whitespace-only reference is not settlement-only work',
+    (await store.claimPending(50, { kinds: [], includeRecordedPayouts: true }))
+      .every((row) => row.id !== 'smoke_tab_ref'));
+  await store.saveOperation({
+    ...op, id: 'smoke_tab_ambiguous', assetId: 'gold', idempotencyKey: 'smoke-tab-amb',
+    ref: { chain: 'ethereum', txHash: '0xTABAMB', logIndex: 0 }, status: 'failed',
+    payoutRef: '\t', payoutAttemptedAt: now(),
+  });
+  check('a whitespace-only reference stays ambiguous for requeue',
+    (await store.requeueOperation('smoke_tab_ambiguous', now(), false)) === undefined);
+
+  // Non-ASCII letters are NOT evidence: `[[:alnum:]]` matches 'é' under
+  // en_US.utf8 while JavaScript /[A-Za-z0-9]/ does not, so both the claim and
+  // requeue predicates pin the locale-independent `C` collation.
+  await store.saveOperation({
+    ...op, id: 'smoke_nonascii_ref', assetId: 'gold', idempotencyKey: 'smoke-nonascii-ref',
+    ref: { chain: 'ethereum', txHash: '0xNONASCII', logIndex: 0 }, status: 'pending',
+    payoutRef: 'é',
+  });
+  check('a non-ASCII reference is not settlement-only work',
+    (await store.claimPending(50, { kinds: [], includeRecordedPayouts: true }))
+      .every((row) => row.id !== 'smoke_nonascii_ref'));
+  await store.saveOperation({
+    ...op, id: 'smoke_nonascii_ambiguous', assetId: 'gold', idempotencyKey: 'smoke-nonascii-amb',
+    ref: { chain: 'ethereum', txHash: '0xNONASCIIAMB', logIndex: 0 }, status: 'failed',
+    payoutRef: 'é', payoutAttemptedAt: now(),
+  });
+  check('a non-ASCII reference stays ambiguous for requeue',
+    (await store.requeueOperation('smoke_nonascii_ambiguous', now(), false)) === undefined);
+
+  // An external payout needs a real Ethereum hash: `'pending'` is alphanumeric
+  // but not evidence. It must not reopen as signable work, and stale recovery
+  // must flag it instead of releasing it to `pending`.
+  await store.saveOperation({
+    ...op, id: 'smoke_bad_evm_ref', kind: 'redeem', assetId: 'gold',
+    idempotencyKey: 'smoke-bad-evm-ref',
+    ref: { chain: 'l1-order', txHash: '0xBADREF', logIndex: 0 }, status: 'failed',
+    destination: '0x2222222222222222222222222222222222222222',
+    payoutRef: 'pending',
+  });
+  check('a malformed Ethereum payout reference is refused without force',
+    (await store.requeueOperation('smoke_bad_evm_ref', now(), false)) === undefined);
+  await store.saveOperation({
+    ...op, id: 'smoke_bad_evm_stale', kind: 'redeem', assetId: 'gold',
+    idempotencyKey: 'smoke-bad-evm-stale',
+    ref: { chain: 'l1-order', txHash: '0xBADSTALE', logIndex: 0 }, status: 'processing',
+    destination: '0x2222222222222222222222222222222222222222',
+    payoutRef: 'pending', updatedAt: '2026-01-01T00:00:00.000Z',
+  });
+  await store.recoverStaleClaims('2026-01-01T00:10:00.000Z', now());
+  check('stale recovery flags a malformed Ethereum payout',
+    (await store.getOperation('smoke_bad_evm_stale'))?.status === 'failed');
+
+  // Claim-time deferral: an outage must not let unpaid deposits fill the batch
+  // and hide recorded payouts behind them.
+  await store.saveOperation({
+    ...op, id: 'smoke_defer_dep', assetId: 'gold', idempotencyKey: 'smoke-defer-dep',
+    ref: { chain: 'ethereum', txHash: '0xDEFERDEP', logIndex: 0 }, status: 'pending',
+  });
+  await store.saveOperation({
+    ...op, id: 'smoke_defer_paid', assetId: 'gold', idempotencyKey: 'smoke-defer-paid',
+    ref: { chain: 'ethereum', txHash: '0xDEFERPAID', logIndex: 0 }, status: 'pending',
+    payoutRef: '0xpaid-defer',
+  });
+  const deferred = await store.claimPending(50, {
+    kinds: [], includeRecordedPayouts: true, deferDeposits: true,
+  });
+  check('an outage excludes unpaid deposits but keeps recorded payouts',
+    deferred.some((row) => row.id === 'smoke_defer_paid')
+      && !deferred.some((row) => row.id === 'smoke_defer_dep'));
+  const normal = await store.claimPending(50, { kinds: ['deposit'], includeRecordedPayouts: true });
+  check('without an outage the deposit is claimable',
+    normal.some((row) => row.id === 'smoke_defer_dep'));
+
+  // The migration must apply the same rule to legacy rows. `[[:alnum:]]` marked
+  // 'é' as alphanumeric under en_US.utf8, so a real re-apply of schema.sql has
+  // to quarantine it (status failed, reference cleared) instead of leaving it
+  // claimable as settlement-only work.
+  await store.saveOperation({
+    ...op, id: 'smoke_legacy_nonascii', assetId: 'gold', idempotencyKey: 'smoke-legacy-nonascii',
+    ref: { chain: 'ethereum', txHash: '0xLEGACYNA', logIndex: 0 }, status: 'pending',
+    payoutRef: 'é',
+  });
+  const schemaPool = new Pool({ connectionString: url });
+  try {
+    await schemaPool.query(await readFile(new URL('../schema.sql', import.meta.url), 'utf8'));
+  } finally {
+    await schemaPool.end();
+  }
+  const migrated = await store.getOperation('smoke_legacy_nonascii');
+  check('the migration quarantines a legacy non-ASCII reference',
+    migrated?.status === 'failed' && migrated?.payoutRef === undefined
+      && /unusable/.test(migrated?.error ?? ''));
 
   await store.close();
   console.log(failures === 0 ? '\nRESULT=OK' : `\nRESULT=FAIL(${failures})`);

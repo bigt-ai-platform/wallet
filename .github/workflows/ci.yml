@@ -2,9 +2,12 @@ name: CI - Test & Lint
 
 on:
   workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
 
 env:
-  NODE_VERSION: '20'
+  NODE_VERSION: '22'
 
 jobs:
   # Job 1: Lint and Type Check
@@ -26,13 +29,11 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
-      - name: Build bigt-ai-ts
-        working-directory: ./packages/bigt-ai-ts
-        run: yarn build
-
-      - name: Build chain-discovery
-        working-directory: ./packages/chain-discovery
-        run: yarn build
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
 
       - name: Run type check
         working-directory: ./expo-app
@@ -48,12 +49,18 @@ jobs:
             exit 1
           }
 
-      - name: Check for linting issues
-        
+      # No ESLint configuration is checked in for the app/services, so the
+      # blocking "lint" evidence is the TypeScript compiler for every shipped
+      # workspace, not a placeholder echo. Wallet typecheck runs above.
+      - name: Type check services
         run: |
-          echo "Running code quality checks..."
-          # Add eslint if configured
-          # yarn lint
+          npx tsc -p services/asset-issuer/tsconfig.json --noEmit
+          npx tsc -p services/p2p-engine/tsconfig.json --noEmit
+
+      - name: Run service unit tests
+        run: |
+          yarn workspace asset-issuer test
+          yarn workspace p2p-engine test
 
   # Job 2: Unit Tests
   unit-tests:
@@ -74,10 +81,21 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
+      # The app imports workspace packages through their compiled dist/ (which
+      # is gitignored), so a fresh checkout must build them before vitest
+      # resolves p2p-protocol / mobile-control / etc.
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
+
+      # Scope to the app's real unit suites. The repo-wide collection also
+      # picks up the Detox/Playwright specs under expo-app/e2e, which need a
+      # device/build and are not unit evidence.
       - name: Run unit tests
         working-directory: ./expo-app
-        run: yarn test -- --run
-        continue-on-error: true
+        run: yarn test -- --run sources
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
@@ -106,6 +124,12 @@ jobs:
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile
+
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
 
       - name: Install CocoaPods dependencies
         working-directory: ./expo-app
@@ -171,6 +195,12 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
@@ -210,26 +240,69 @@ jobs:
           path: expo-app/artifacts/**/*.png
           retention-days: 7
 
-  # Job 5: API Tests
-  api-tests:
-    name: API Tests
+  # Job 5: Java-backed remote integration tests.
+  #
+  # These are the ports under packages/bigt-ai-ts/test/testintegration and run
+  # against the same L0/L1/MCMC infra as the Java remote suite (e2eremote.sh ->
+  # ../blockchain remote.sh). They are only run when the Java reference is
+  # checked out; the obsolete expo-app/e2e/tests/api.test.ts (which used a
+  # truncated 32-byte ML-DSA fixture and an unrelated server image) is not
+  # evidence for any wallet build.
+  remote-tests:
+    name: Remote Tests (Java-backed)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    if: ${{ vars.BLOCKCHAIN_REPOSITORY != '' }}
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: root
-          POSTGRES_PASSWORD: test1234
-          POSTGRES_DB: info
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
+    steps:
+      - name: Checkout wallet
+        uses: actions/checkout@v4
+        with:
+          path: wallet
+
+      - name: Checkout Java reference
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.BLOCKCHAIN_REPOSITORY }}
+          path: blockchain
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'yarn'
+          cache-dependency-path: wallet/yarn.lock
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        working-directory: ./wallet
+        run: yarn install --frozen-lockfile
+
+      - name: Build workspace packages
+        working-directory: ./wallet
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
+
+      # The script expects the Java repo at ../blockchain and starts the same
+      # infra as the Java tests; it always tears the infra down.
+      - name: Run Java-backed remote tests
+        working-directory: ./wallet
+        run: ./e2eremote.sh
+
+  # Job 5b: the actual Capacitor shell. The Detox job above runs Expo's native
+  # app, which is not what webapp.sh ships, so this builds the Capacitor APK and
+  # exercises the native binary transport used by payments on device.
+  capacitor-apk:
+    name: Capacitor APK (binary transport)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout code
@@ -246,39 +319,43 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Start Bigt-Ai Server
-        run: |
-          docker run -d --name test-bigt-ai \
-            --network host \
-            -e DB_HOSTNAME=localhost \
-            -e DB_PORT=5432 \
-            -e DB_USERNAME=root \
-            -e DB_PASSWORD=test1234 \
-            -e DB_NAME=info \
-            ghcr.io/bigt-ai/server:latest
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Wait for server to be ready
-        run: |
-          timeout 60 bash -c 'until curl -f http://localhost:8088/health 2>/dev/null; do sleep 2; done' || true
-          sleep 10
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses || true
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
-      - name: Run API tests
-        working-directory: ./expo-app
-        run: yarn test -- e2e/tests/api.test.ts
-        continue-on-error: true
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
 
-      - name: Upload API test results
+      - name: Native binary transport tests
+        run: |
+          ( cd expo-app && npx vitest run sources/services/__tests__/binaryPost.test.ts )
+          ( cd packages/bigt-ai-ts && npx vitest run test/utils/OkHttp3UtilTransportTest.ts )
+
+      - name: Build Capacitor APK
+        run: ./webapp.sh --env=test --no-install
+
+      - name: Verify the built package
+        run: |
+          APK=webapp/android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          "$ANDROID_HOME/build-tools/"*/aapt dump badging "$APK" | grep -q "package: name='ai.bigt.wallet'"
+
+      - name: Upload Capacitor APK
         uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: api-test-results
-          path: expo-app/test-results/
-          retention-days: 30
+          name: capacitor-debug-apk
+          path: webapp/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
 
   # Job 6: Build Check
   build-check:
@@ -304,6 +381,12 @@ jobs:
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile
+
+      - name: Build workspace packages
+        run: |
+          for pkg in bigt-ai-ts chain-discovery did record-sig mobile-control p2p-protocol p2p-verify; do
+            yarn workspace "$pkg" build
+          done
 
       - name: Check Expo configuration
         
@@ -354,7 +437,7 @@ jobs:
   ci-summary:
     name: CI Summary
     runs-on: ubuntu-latest
-    needs: [lint-and-typecheck, unit-tests, build-check, security-audit]
+    needs: [lint-and-typecheck, unit-tests, remote-tests, capacitor-apk, e2e-tests-android, e2e-tests-ios, build-check, security-audit]
     if: always()
 
     steps:
@@ -364,12 +447,19 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "- **Lint & Type Check**: ${{ needs.lint-and-typecheck.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- **Unit Tests**: ${{ needs.unit-tests.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Remote Tests (Java-backed)**: ${{ needs.remote-tests.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Capacitor APK**: ${{ needs.capacitor-apk.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **E2E Tests (Android)**: ${{ needs.e2e-tests-android.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **E2E Tests (iOS)**: ${{ needs.e2e-tests-ios.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- **Build Check**: ${{ needs.build-check.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- **Security Audit**: ${{ needs.security-audit.result }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
           if [ "${{ needs.lint-and-typecheck.result }}" == "success" ] && \
              [ "${{ needs.unit-tests.result }}" == "success" ] && \
+             { [ "${{ needs.remote-tests.result }}" == "success" ] || [ "${{ needs.remote-tests.result }}" == "skipped" ]; } && \
+             [ "${{ needs.capacitor-apk.result }}" == "success" ] && \
+             [ "${{ needs.e2e-tests-android.result }}" == "success" ] && \
              [ "${{ needs.build-check.result }}" == "success" ]; then
             echo "✅ All checks passed!" >> $GITHUB_STEP_SUMMARY
             exit 0

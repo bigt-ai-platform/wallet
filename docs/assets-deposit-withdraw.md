@@ -262,8 +262,9 @@ Sidebar → TRADE → **Deposit** (below Portfolio), matching the exchange flow
 3. Address step: QR (EIP-681), checksummed address, memo/tag when the issuer
    returns one, the "send only X on network Y" warning, minimum, the L1 credit
    address and its USDT balance, plus deposit history.
-4. Optional **Pay from this wallet**: signs an ERC-20 `transfer` to the issuer
-   address on Ethereum (same signer as `/ethereum`) and adds a pending row.
+4. Optional **Pay from this wallet**: estimates the network fee first, shows it
+   on the confirm sheet, and signs an ERC-20 `transfer` to the issuer address on
+   Ethereum (same signer and fee ceiling as `/withdraw`) and adds a pending row.
 
 Issuer side (contract in `services/ethBridge.ts`):
 

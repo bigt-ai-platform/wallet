@@ -29,18 +29,48 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT"
 
+SOURCE_COMMIT="$(git rev-parse HEAD)"
+SOURCE_DIRTY=0
+if [ -n "$(git status --porcelain)" ]; then
+  SOURCE_DIRTY=1
+fi
+if [ "$SOURCE_DIRTY" = 1 ] && [ "${ALLOW_DIRTY_RELEASE:-0}" != "1" ]; then
+  echo -e "${RED}refusing to build release images from a dirty tree — commit it or set ALLOW_DIRTY_RELEASE=1 for a local-only build${NC}" >&2
+  exit 1
+fi
+# A dirty build may only ever produce local docker-save tars. Publishing it
+# under a release tag would attribute bytes to a commit that does not contain
+# them (a later clean checkout could then pass the manifest check).
+if [ "$SOURCE_DIRTY" = 1 ] && { [ -n "${APP_IMAGE:-}" ] || [ -n "${P2P_IMAGE:-}" ] || [ -n "${ASSET_ISSUER_IMAGE:-}" ]; }; then
+  echo -e "${RED}refusing to push images built from a dirty tree — commit the tree first${NC}" >&2
+  exit 1
+fi
+
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/network.sh"
 
 VERSION="${1:-}"
 # Bake the release version into the web bundle (shown in Settings/About).
 export EXPO_PUBLIC_APP_VERSION="${VERSION:-$(node -p "require('./expo-app/package.json').version" 2>/dev/null || echo 0.0.0)}"
+# A production export must never inherit a test harness switch from the caller's
+# shell: E2E_AUTOCONFIRM bypasses the transaction approval boundary.
+export EXPO_PUBLIC_E2E_AUTOCONFIRM=0
+export EXPO_PUBLIC_E2E_ALLOW_TESTNET=0
 # The P2P engine is same-origin behind this vhost's /p2p/* proxy (region.sh), so
 # the bundle bakes the RELATIVE path — same model as /l0, /l1. p2pConfigured()
 # only checks non-empty (services/p2p.ts); the SPA route /p2p is served by
 # nginx while /p2p/<api> goes to the engine. e2e overrides this with its local
 # engine URL (e2e/e2etest.sh), so the export there is unaffected.
 export EXPO_PUBLIC_P2P_ENGINE_URL="${P2P_ENGINE_URL:-/p2p}"
+# The USDT asset issuer is part of the release train (deploy.sh pins
+# wallet-asset-issuer and deploy/region.sh wires its /issuer/* vhost), so the
+# bundle must point at it. Same-origin relative path, exactly like /p2p and
+# /l0: region.sh strips the prefix before the container, which serves
+# /assets, /deposit-address and /deposits. Leaving it unset made a deployed
+# issuer unreachable from the app (USDT markets and the deposit page silently
+# disappeared). A deployment without the issuer still fails closed: every read
+# 404s, so the wallet omits the issuer-backed market instead of inventing one.
+export EXPO_PUBLIC_ISSUER_API_URL="${ISSUER_API_URL:-/issuer}"
 # Trusted escrow keys baked into the bundle: without them the wallet trusts the
 # engine's own /capabilities key, so a compromised engine host could swap it.
 if [ -z "${P2P_ENGINE_PUBKEYS:-}" ]; then
@@ -143,6 +173,31 @@ else
   docker save "${IMAGE_BASE}:latest" -o "$TAR"
   du -h "$TAR"
 fi
+
+# 3b. Write the release manifest: the source commit each image was built from
+#     and the exact image IDs, so region.sh can refuse to run a tag that resolves
+#     to different bytes (a stale tar, or a failed pull relabelled).
+mkdir -p "$TAR_DIR"
+WEB_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_BASE}:latest")"
+P2P_ID="$(docker image inspect --format '{{.Id}}' wallet-p2p-engine:latest)"
+ISSUER_ID="$(docker image inspect --format '{{.Id}}' wallet-asset-issuer:latest)"
+node -e '
+const fs = require("fs");
+const [out, commit, version, dirty, web, p2p, issuer] = process.argv.slice(1);
+fs.writeFileSync(out, JSON.stringify({
+  sourceCommit: commit,
+  version: version || "latest",
+  sourceDirty: dirty === "1",
+  builtAt: new Date().toISOString(),
+  images: {
+    web: { id: web },
+    p2p: { id: p2p },
+    issuer: { id: issuer },
+  },
+}, null, 2) + "\n");
+' "$TAR_DIR/release-manifest.json" "$SOURCE_COMMIT" "$VERSION" "$SOURCE_DIRTY" "$WEB_ID" "$P2P_ID" "$ISSUER_ID" \
+  || { echo -e "${RED}could not write release manifest${NC}" >&2; exit 1; }
+echo -e "${GREEN}--- release manifest: $TAR_DIR/release-manifest.json ---${NC}"
 
 # 4. Keep the local docker data root small. Every release adds a ~54 MB
 #    wallet-web tag, a ~206 MB wallet-p2p-engine tag and a ~200 MB

@@ -191,6 +191,7 @@ beforeEach(async () => {
   store.paymentProfiles.clear();
   store.paymentProofs.clear();
   store.paymentVerifications.clear();
+  store.swapInstructions.clear();
   anchored.length = 0;
   await saveProfile(await app());
 });
@@ -350,6 +351,94 @@ describe("device-side payment verification (docs/p2p.md §12)", () => {
     expect(stored.eventType).toBe("payment_confirm");
     expect(stored.verifySource).toBe("device_read");
     expect(stored.actorDid).toBe(sellerDid);
+  });
+
+  it("does not machine-confirm when the swap reference is unknown", async () => {
+    const a = await app({ SETTLEMENT_CNY_AUTO_RELEASE_ON: "seller_receipt" });
+    const swapId = await toEscrowLocked(a);
+    const remark = await instructions(a, swapId);
+    await claim(a, swapId, remark);
+
+    // Projection rebuild after the snapshot was lost: neither the event nor the
+    // frozen snapshot carries the reference any more.
+    const latest = (await store.getSwap(swapId))!;
+    delete latest.remark;
+    store.swapInstructions.delete(swapId);
+
+    const sellerSide = await verify(
+      a,
+      swapId,
+      signed(seller, sellerDid, {
+        ...receivedVerdict(remark),
+        requestMethod: "POST",
+        requestPath: `/swaps/${swapId}/verify`,
+      }),
+    );
+    expect(sellerSide.statusCode).toBe(200);
+    // Evidence is stored, but without a reference it cannot be tied to this
+    // trade, so it must never act as the confirm.
+    expect(sellerSide.json()).toMatchObject({
+      stored: true,
+      machineConfirmed: false,
+      advanced: false,
+    });
+    expect((await store.getSwap(swapId))!.status).toBe("PAYMENT_CLAIMED");
+    expect(await store.verifications(swapId)).toHaveLength(1);
+  });
+
+  it("does not promote a receipt filed while the reference was unknown", async () => {
+    const a = await app({ SETTLEMENT_CNY_AUTO_RELEASE_ON: "seller_receipt" });
+    const swapId = await toEscrowLocked(a);
+    const remark = await instructions(a, swapId);
+    await claim(a, swapId, remark);
+    const snapshot = (await store.getSwapInstructions(swapId))!;
+    const latest = (await store.getSwap(swapId))!;
+    delete latest.remark;
+    store.swapInstructions.delete(swapId);
+
+    // While nobody can say which reference this trade carries, the seller
+    // files a bank receipt for a different one.
+    const early = await verify(
+      a,
+      swapId,
+      signed(seller, sellerDid, {
+        side: "seller",
+        observed: "received",
+        txId: "4200009999999999",
+        amount: "715",
+        remark: "999999999999",
+        paidAt: clock,
+        evidenceKind: "bank_ereceipt",
+        receiptVerified: true,
+        requestMethod: "POST",
+        requestPath: `/swaps/${swapId}/verify`,
+      }),
+    );
+    expect(early.statusCode).toBe(200);
+    expect(early.json()).toMatchObject({
+      machineConfirmed: false,
+      advanced: false,
+    });
+
+    // The reference comes back: the old receipt must not be promoted, and a
+    // fresh matching read still confirms (its own signature attests).
+    await store.putSwapInstructions(swapId, snapshot);
+    const fresh = await verify(
+      a,
+      swapId,
+      signed(seller, sellerDid, {
+        ...receivedVerdict(remark),
+        requestMethod: "POST",
+        requestPath: `/swaps/${swapId}/verify`,
+      }),
+    );
+    expect(fresh.statusCode).toBe(200);
+    expect(fresh.json()).toMatchObject({ machineConfirmed: true, advanced: true });
+    const stored = (await store.getSwap(swapId))!;
+    // device_read is the fresh verdict; bank_ereceipt would mean the early one
+    // was used.
+    expect(stored.verifySource).toBe("device_read");
+    expect(stored.status).toBe("PAYMENT_VERIFIED");
   });
 
   it("two_sided: both ledgers must agree on one 流水号", async () => {

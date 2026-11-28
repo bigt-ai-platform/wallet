@@ -21,13 +21,13 @@
  */
 
 import Fastify, { type FastifyInstance } from 'fastify';
+import { Address, MainNetParams, PQAddress, TestParams } from 'bigt-ai-ts';
 import { DEFAULT_ASSETS, findAssetConfig, type AssetConfig } from './config.js';
 import {
   canMint,
   chainKey,
   formatAmount,
   reconcile,
-  transition,
   withinCaps,
   type ChainRef,
   type Operation,
@@ -92,6 +92,20 @@ export interface ServerOptions {
    * `redemptionAddress`. Without it `/redeem-intents` fails closed.
    */
   verifyRedemption?: (operation: Operation, asset: AssetConfig) => Promise<RedemptionMatch>;
+  /**
+   * True only when this deployment can actually **pay** a redemption (a live
+   * treasury release is wired). Verification alone is not enough: the wallet
+   * funds the L1 return before submitting the intent, so advertising the
+   * redemption address without a release would take the tokens and strand
+   * them behind `RefusingTreasury`.
+   */
+  redemptionReady?: boolean;
+  /**
+   * Enables `POST /transfers`. Off unless a distributor settlement executor is
+   * wired: otherwise the route would accept a debit it can never complete.
+   * Still requires account-bound auth (`AUTH_MODE=hmac`).
+   */
+  transfersEnabled?: boolean;
 }
 
 interface OperationBody {
@@ -170,6 +184,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
 
   const enabled = () => assets.filter((a) => a.enabled);
+  // Redemption is offered only when the whole path exists: the L1 return can be
+  // verified *and* the treasury can release. Anything less would let a user
+  // send tokens that the issuer then refuses (or cannot pay).
+  const redemptionEnabled = !!options.verifyRedemption && options.redemptionReady === true;
 
   /** Asset for the deposit page: explicit id, else the configured default, else the first EVM asset. */
   function requireDepositAsset(assetId: string | undefined): AssetConfig {
@@ -212,6 +230,31 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const value = (account ?? '').trim();
     if (!value) throw new HttpError(400, 'account is required');
     return value;
+  }
+
+  // A deposit address allocates an L1 beneficiary. A non-address string can be
+  // allocated (and later paid to) but no wallet can ever spend it, so validate
+  // the beneficiary before deriving/storing a per-user address. Both account
+  // forms the chain uses are accepted: a PQ address (35-byte hex envelope) and a
+  // legacy EC base58 address with this network's header.
+  const l1Network = options.network ?? 'Test';
+  const l1Params = l1Network === 'Mainnet' ? new MainNetParams() : new TestParams();
+  function requireL1Account(account: string | undefined): string {
+    const value = requireAccount(account);
+    if (/^[0-9a-fA-F]{70}$/.test(value)) {
+      try {
+        PQAddress.fromHex(value);
+        return value;
+      } catch {
+        throw new HttpError(400, 'account must be a valid L1 beneficiary address');
+      }
+    }
+    try {
+      Address.fromBase58(l1Params, value);
+      return value;
+    } catch {
+      throw new HttpError(400, `account must be a valid ${l1Network} L1 beneficiary address`);
+    }
   }
 
   async function idempotent(key: string | undefined): Promise<Operation | undefined> {
@@ -290,22 +333,34 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.get('/assets', async () => ({
-    items: enabled().map((a) => ({
-      assetId: a.assetId,
-      symbol: a.symbol,
-      decimals: a.l1Decimals,
-      depositKind: a.depositKind,
-      ...(a.depositInstructions ? { depositInstructions: a.depositInstructions } : {}),
-      ...(a.depositAddress ? { depositAddress: a.depositAddress } : {}),
-      ...(a.depositAddressMode ? { depositAddressMode: a.depositAddressMode } : {}),
-      ...(a.referencePrefix ? { referencePrefix: a.referencePrefix } : {}),
-      // The wallet must send L1 tokens here before it can sign a redemption;
-      // exposing it is what makes the funding leg possible.
-      ...(a.redemptionAddress ? { redemptionAddress: a.redemptionAddress } : {}),
-      // The canonical L1 token id: the wallet must pay this exact token, not a
-      // same-named token it happens to hold.
-      ...(a.l1TokenId ? { l1TokenId: a.l1TokenId } : {}),
-    })),
+    items: enabled().map((a) => {
+      // An EVM deposit address must come from `/deposit-address` (per-user):
+      // a static shared address cannot be attributed (no memo on an ERC-20
+      // transfer), and in per-user mode the configured `depositAddress` is
+      // unused. Publishing either would invite a client to send funds into
+      // unattributable custody.
+      const publishDepositAddress = !!a.depositAddress && a.depositKind !== 'evm';
+      return {
+        assetId: a.assetId,
+        symbol: a.symbol,
+        decimals: a.l1Decimals,
+        depositKind: a.depositKind,
+        ...(a.depositInstructions ? { depositInstructions: a.depositInstructions } : {}),
+        ...(publishDepositAddress ? { depositAddress: a.depositAddress } : {}),
+        ...(a.depositAddressMode ? { depositAddressMode: a.depositAddressMode } : {}),
+        ...(a.referencePrefix ? { referencePrefix: a.referencePrefix } : {}),
+        // The wallet must send L1 tokens here before it can sign a redemption;
+        // exposing it is what makes the funding leg possible. Published only when
+        // the return can be verified **and** released: otherwise the wallet would
+        // send the tokens and the intent would be refused.
+        ...(a.redemptionAddress && redemptionEnabled
+          ? { redemptionAddress: a.redemptionAddress }
+          : {}),
+        // The canonical L1 token id: the wallet must pay this exact token, not a
+        // same-named token it happens to hold.
+        ...(a.l1TokenId ? { l1TokenId: a.l1TokenId } : {}),
+      };
+    }),
   }));
 
   /**
@@ -317,7 +372,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
    */
   app.get('/deposit-address', async (request) => {
     const query = request.query as { account?: string; assetId?: string };
-    const account = requireAccount(query.account);
+    const account = requireL1Account(query.account);
     const asset = requireDepositAsset(query.assetId);
     const memo = asset.depositMemo ? { memo: asset.depositMemo } : {};
 
@@ -346,6 +401,18 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
     const address = asset.depositAddress ?? asset.custodyAddress;
     if (!address) throw new HttpError(404, `no deposit address configured for ${asset.assetId}`);
+    // A shared ERC-20 address has no memo, so a transfer to it cannot say which
+    // L1 account it belongs to: attributing it by sender credits an exchange
+    // hot wallet (or an address that cannot be paid on L1 at all). Refuse to
+    // hand out an address whose deposits we cannot credit, instead of losing
+    // them in custody.
+    if (asset.depositKind === 'evm') {
+      throw new HttpError(
+        503,
+        `static EVM deposits are not creditable for ${asset.assetId}: `
+          + 'enable depositAddressMode="per-user" (DEPOSIT_XPUB) so each account has its own address',
+      );
+    }
     return { address: displayAddress(address), ...memo };
   });
 
@@ -356,7 +423,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
    */
   app.get('/deposits', async (request) => {
     const query = request.query as { account?: string; assetId?: string; limit?: string };
-    const account = requireAccount(query.account);
+    const account = requireL1Account(query.account);
     const assetFilter = (query.assetId ?? '').trim().toLowerCase();
     const limit = Math.min(200, Math.max(1, Number(query.limit ?? 50) || 50));
     const operations = await store.listDeposits(account, assetFilter || undefined, limit);
@@ -413,6 +480,25 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post('/transfers', async (request) => {
+    // A distributor transfer is a write against a holder's balance. Two gates:
+    //
+    // 1. A shared bearer (the token shipped in the web bundle) cannot prove it
+    //    owns the account it debits, so transfers require account-bound auth.
+    // 2. Without a configured transfer executor the operation could never
+    //    settle, leaving the debit in `pending` forever. Refuse instead of
+    //    accepting work the service cannot complete.
+    if (auth.mode === 'bearer') {
+      throw new HttpError(
+        403,
+        'transfers require account-bound auth: set AUTH_MODE=hmac (a shared bearer cannot prove account ownership)',
+      );
+    }
+    if (!options.transfersEnabled) {
+      throw new HttpError(
+        501,
+        'transfers are not configured: wire the distributor settlement executor before enabling this route',
+      );
+    }
     const body = (request.body ?? {}) as OperationBody;
     const account = requireAccount(body.account);
     const asset = requireAsset(body.assetId);
@@ -423,16 +509,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       const existing = await idempotent(body.idempotencyKey);
       if (existing) return { id: existing.id, status: existing.status };
     }
-    const balance = await store.getHolderBalance(asset.assetId, account);
-    if (!balance || balance.availableRaw < amount) {
-      throw new HttpError(409, 'insufficient balance');
-    }
-    await store.putHolderBalance({
-      ...balance,
-      availableRaw: balance.availableRaw - amount,
-      pendingRaw: balance.pendingRaw + amount,
-    });
-    const op = await createOperation('transfer', {
+    const timestamp = now();
+    const op: Operation = {
+      id: newId(),
+      kind: 'transfer',
       assetId: asset.assetId,
       account,
       amountRaw: amount.toString(),
@@ -440,7 +520,17 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       // The executor needs the recipient; dropping it turned every transfer
       // into a payment to the empty address.
       externalRef: to,
-    }, body.idempotencyKey);
+      ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
+      status: 'pending',
+      attempts: 0,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    // Debit and enqueue in one write: a holder's balance must never be held by
+    // an operation that was not recorded, or vice versa.
+    const reserved = await store.putTransfer(op, amount);
+    if (reserved === 'insufficient') throw new HttpError(409, 'insufficient balance');
+    if (reserved === 'replay') throw new HttpError(409, 'operation already exists');
     return { id: op.id, status: op.status };
   });
 
@@ -521,7 +611,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     if (!options.verifyRedemption) {
       throw new HttpError(
         503,
-        'redemption is not configured: the issuer needs L1_URL + L1_ISSUER_KEY to verify the L1 return',
+        'redemption is not configured: the issuer needs L1_URL + a redemption address to verify the L1 return',
+      );
+    }
+    // Checked before anything is stored or debited: accepting the intent would
+    // make the wallet's L1 return unspendable and the release impossible.
+    if (options.redemptionReady !== true) {
+      throw new HttpError(
+        503,
+        'redemption is not enabled on this deployment: no treasury release is configured '
+          + '(TREASURY_RELEASE_COMMAND + ALLOW_LIVE_TREASURY=1)',
       );
     }
 
@@ -597,21 +696,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   return app;
-}
-
-/** Exported for the executor, which advances operations once chain events land. */
-export async function advance(
-  store: Store,
-  operationId: string,
-  to: OperationStatus,
-  now: () => string = () => new Date().toISOString(),
-  error?: string,
-): Promise<Operation> {
-  const op = await store.getOperation(operationId);
-  if (!op) throw new Error(`unknown operation: ${operationId}`);
-  const next = transition(op, to, now(), error);
-  await store.saveOperation(next);
-  return next;
 }
 
 /** Idempotency guard used by the deposit watcher before it creates anything. */

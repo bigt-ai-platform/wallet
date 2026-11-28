@@ -14,12 +14,35 @@ export type Amount = string;
 
 export type OperationStatus = 'pending' | 'processing' | 'completed' | 'failed';
 
+/**
+ * Settlement state of an external (Ethereum) payout. A recorded transaction
+ * hash only proves that a signer reported something; it can still be pending,
+ * reverted or unrelated. The ledger may only be written on `confirmed`.
+ */
+export type ExternalPayoutStatus = 'confirmed' | 'pending' | 'reverted' | 'mismatch';
+
 export type OperationKind =
   | 'deposit' // external value observed, waiting to mint on L1
   | 'mint' // reissuance submitted to the L1
   | 'withdrawal' // L1 token received by the issuer
   | 'redeem' // external value released
   | 'transfer'; // distributor-mediated transfer between holders
+
+/** Canonical Ethereum transaction hash: `0x` + exactly 32 bytes of hex. */
+export const EVM_TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+
+export function isEvmTransactionHash(value: string | undefined): boolean {
+  return typeof value === 'string' && EVM_TX_HASH.test(value);
+}
+
+/**
+ * Kinds whose payout happens on Ethereum. Their `payoutRef` must be a real
+ * transaction hash, not merely a non-blank string; mint/deposit references live
+ * on L1 and use a different format.
+ */
+export function isExternalPayoutKind(kind: OperationKind): boolean {
+  return kind === 'withdrawal' || kind === 'redeem' || kind === 'transfer';
+}
 
 /** The natural key of an on-chain observation. */
 export interface ChainRef {
@@ -69,6 +92,15 @@ export interface Operation {
    * unknown); see `requeue`.
    */
   issuanceRef?: string;
+  /**
+   * Set immediately **before** the payout signer runs (the L1 mint payment or
+   * the treasury release). The signer broadcasts before it can report a hash,
+   * so a crash/timeout leaves the outcome unknown — and the local signer is not
+   * idempotent. `requeue` refuses to retry while this is set and `payoutRef` is
+   * absent, exactly like `issuanceRef === 'attempted'`: reconcile on chain
+   * first, then requeue with force.
+   */
+  payoutAttemptedAt?: string;
   attempts: number;
   error?: string;
   createdAt: string;

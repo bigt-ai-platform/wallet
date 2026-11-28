@@ -57,6 +57,33 @@ done
 
 if [ "$DEPLOY_ONLY" = 1 ]; then
   VERSION="${VERSION:-latest}"
+  # A deploy-only run must never silently ship whatever `:latest` happens to be
+  # on a registry. It uses the manifest from a real build of this exact commit,
+  # and region.sh then verifies every pulled/loaded image against its digest.
+  MANIFEST="$SCRIPT_DIR/.image/release-manifest.json"
+  if [ ! -f "$MANIFEST" ]; then
+    echo -e "${RED}--deploy-only requires $MANIFEST from a reviewed clean build — refusing to select :latest blindly${NC}" >&2
+    exit 1
+  fi
+  SOURCE_COMMIT="$(git rev-parse HEAD)"
+  node -e '
+const j = require(process.argv[1]);
+const commit = process.argv[2];
+if (j.sourceCommit !== commit) {
+  console.error(`release manifest names ${j.sourceCommit}, HEAD is ${commit}`);
+  process.exit(1);
+}
+if (j.sourceDirty !== false) {
+  console.error("release manifest has no clean-build provenance (sourceDirty is not false)");
+  process.exit(1);
+}
+if (!j.images?.web?.id || !j.images?.p2p?.id || !j.images?.issuer?.id) {
+  console.error("release manifest does not pin all three image digests");
+  process.exit(1);
+}
+' "$MANIFEST" "$SOURCE_COMMIT" \
+    || { echo -e "${RED}release manifest is not a clean build of HEAD — refusing to deploy${NC}" >&2; exit 1; }
+  export RELEASE_MANIFEST="$MANIFEST"
 else
   if [ -z "$VERSION" ]; then
     CUR="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -1 || true)"
@@ -129,14 +156,46 @@ if [ "$DEPLOY_ONLY" != 1 ]; then
       echo "committing working tree…"
       git add -A && git commit -q -m "release $VERSION"
     else
-      echo -e "${YELLOW}dirty tree — run with --commit to auto-commit, or commit manually (continuing)${NC}"
+      # The image/tag below is built from the working tree, while `git tag`
+      # points at HEAD: continuing would publish an artifact that no commit
+      # identifies (and testing HEAD would not test what ships).
+      echo -e "${RED}dirty tree — commit it or rerun with --commit; refusing to tag HEAD for uncommitted code${NC}" >&2
+      exit 1
     fi
   fi
+  # Belt and braces: the tag must point at the exact tree the build reads.
+  [ -z "$(git status --porcelain)" ] || {
+    echo -e "${RED}working tree still dirty after the release commit — refusing to tag${NC}" >&2
+    exit 1
+  }
   echo -e "\n${GREEN}--- git tag v$VERSION ---${NC}"
   git tag -a "v$VERSION" -m "wallet-web $VERSION"
 
   echo -e "\n${GREEN}--- deploy/tag.sh $VERSION ($TAGGED / $P2P_TAGGED / $ISSUER_TAGGED) ---${NC}"
   APP_IMAGE="$TAGGED" P2P_IMAGE="$P2P_TAGGED" ASSET_ISSUER_IMAGE="$ISSUER_TAGGED" ./deploy/tag.sh "$VERSION"
+
+  # The images must be the ones this commit produced. tag.sh writes the source
+  # commit and exact image IDs; region.sh verifies each host resolves to them.
+  MANIFEST="$SCRIPT_DIR/.image/release-manifest.json"
+  [ -f "$MANIFEST" ] || {
+    echo -e "${RED}release manifest missing: $MANIFEST — refusing to deploy unverified images${NC}" >&2
+    exit 1
+  }
+  SOURCE_COMMIT="$(git rev-parse HEAD)"
+  node -e '
+const j = require(process.argv[1]);
+const commit = process.argv[2];
+if (j.sourceCommit !== commit) {
+  console.error(`release manifest names ${j.sourceCommit}, HEAD is ${commit}`);
+  process.exit(1);
+}
+if (j.sourceDirty !== false) {
+  console.error("release manifest has no clean-build provenance (sourceDirty is not false)");
+  process.exit(1);
+}
+' "$MANIFEST" "$SOURCE_COMMIT" \
+    || { echo -e "${RED}release manifest does not match HEAD — refusing to deploy${NC}" >&2; exit 1; }
+  export RELEASE_MANIFEST="$MANIFEST"
 
   # tag.sh pushes $TAGGED (:v); also refresh :latest so fresh checkouts and the
   # region.conf default stay on the newest release (analog dai tag.sh).

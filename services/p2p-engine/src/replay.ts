@@ -94,6 +94,19 @@ export async function ensureWatchSchema(db: Queryable): Promise<void> {
        receive_address TEXT NOT NULL
      )`,
   );
+  // The payment destination frozen at first instruction (PII: store-only, so a
+  // profile edit cannot move an in-flight payment). Additive.
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS p2p_swap_instructions (
+       swap_id TEXT PRIMARY KEY,
+       payload JSONB NOT NULL
+     )`,
+  );
+  // Background workers scan by status, not by recency (server.ts escrow hook +
+  // conflict sweep); the latest-event join still filters per swap.
+  await db.query(
+    `CREATE INDEX IF NOT EXISTS p2p_swap_events_status_idx ON p2p_swap_events (status)`,
+  );
   await db.query(
     `CREATE TABLE IF NOT EXISTS p2p_watch_cursor (
        id         BOOLEAN PRIMARY KEY DEFAULT true,

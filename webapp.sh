@@ -78,6 +78,13 @@ for a in "$@"; do
   esac
 done
 
+# Test-only switches must never be baked into a shipped artifact, even when the
+# caller's shell exported them. Debug/demo builds keep them for the harness.
+if [ "$BUILD_TYPE" = "release" ] || [ "$BUILD_TYPE" = "aab" ]; then
+  export EXPO_PUBLIC_E2E_AUTOCONFIRM=0
+  export EXPO_PUBLIC_E2E_ALLOW_TESTNET=0
+fi
+
 # Release version identity for the OTA updater: baked into the APK (gradle
 # versionName/versionCode via patch-android.mjs) and written into the manifest
 # by deploy.apk.sh. versionCode is a monotonic integer derived from semver so
@@ -345,6 +352,24 @@ if [ "$WITH_P2P" -eq 1 ]; then
     warn "--no-install/--aab: skipping the engine and the adb reverse (nothing to reach it from)"
   fi
 fi
+# A published APK must be connectable to the exact source and version it was
+# built from. deploy.apk.sh refuses --skip-build without this record, so a stale
+# APK in the build directory cannot be uploaded under a newly computed manifest.
+write_build_metadata() {
+  mkdir -p "$OUT_DIR"
+  node -e '
+const fs = require("fs");
+const crypto = require("crypto");
+const cp = require("child_process");
+const [apk, buildType, name, code, appEnv, root, out] = process.argv.slice(1);
+const sha256 = crypto.createHash("sha256").update(fs.readFileSync(apk)).digest("hex");
+const sourceCommit = cp.execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+const sourceDirty = cp.execFileSync("git", ["-C", root, "status", "--porcelain"], { encoding: "utf8" }).trim() !== "";
+fs.writeFileSync(out, JSON.stringify({ sourceCommit, sourceDirty, versionName: name, versionCode: Number(code), buildType, appEnv, apk: require("path").basename(apk), sha256, builtAt: new Date().toISOString() }, null, 2) + "\n");
+' "$APK" "$BUILD_TYPE" "$APP_VERSION_NAME" "$APP_VERSION_CODE" "$APP_ENV" "$ROOT" "$OUT_DIR/apk-build.json" \
+    || die "could not write build metadata"
+}
+
 # Last gate before the artifact reaches a device or an upload: a non-production
 # signing key makes every upgrade of the installed app fail as incompatible.
 node "$WEBAPP_DIR/scripts/signing.mjs" artifact "$APK" \
@@ -353,4 +378,13 @@ node "$WEBAPP_DIR/scripts/signing.mjs" artifact "$APK" \
 # real app instead of upgrading it, so the wallet file lands in the wrong app.
 node "$WEBAPP_DIR/scripts/appid.mjs" artifact "$APK" \
   || die "$APK declares the wrong Android package — see above"
+# Provenance belongs to the artifact that was just built. `--skip-build` reuses
+# an existing APK, so it must not refresh the metadata to name the current HEAD
+# and time (deploy.apk.sh would then publish old bytes under a new candidate).
+# It requires the original record written by the real build instead.
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  write_build_metadata
+else
+  [ -f "$OUT_DIR/apk-build.json" ] || warn "--skip-build: no $OUT_DIR/apk-build.json; deploy.apk.sh will refuse to publish this APK"
+fi
 if [ "$DO_INSTALL" -eq 1 ]; then install_and_run; else info "APK ready: $APK"; fi

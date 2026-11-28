@@ -119,6 +119,7 @@ import {
   isFiatRail,
   type CnyRail,
   type EscrowSigning,
+  type PaymentInstructions,
   type PaymentProfile,
   type PaymentVerification,
   type P2pOrder,
@@ -126,6 +127,7 @@ import {
   type P2pSwapView,
   type StoredPairing,
   type SwapAction,
+  type SwapCursor,
 } from "./types.js";
 import type { SettlementStore } from "./store.js";
 
@@ -544,40 +546,126 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
       : 900;
   }
 
-  async function paymentDeadline(swap: P2pSwapEvent): Promise<number> {
-    const instructions = (await deps.store.events(swap.swapId)).find(
-      (event) => event.eventType === "instructions",
-    );
-    return (
-      (Math.floor((instructions?.at ?? swap.at) / 1000) +
-        paymentWindowSec(swap)) *
-      1000
-    );
+  /**
+   * The window deadline for an issue time. `payBy` in the frozen snapshot is
+   * computed from the same instant as the `instructions` event's `at`, so the
+   * buyer's deadline and the sweep's expiry can never disagree.
+   */
+  function paymentDeadlineAt(swap: P2pSwapEvent, issuedAt: number): number {
+    return (Math.floor(issuedAt / 1000) + paymentWindowSec(swap)) * 1000;
+  }
+
+  /**
+   * The payment deadline for a pending swap — the **single** rule used by
+   * instruction reads, manual expiry and the sweep.
+   *
+   *  · a frozen snapshot is authoritative (the buyer's `payBy`);
+   *  · a legacy swap is provable only from its anchored ad window
+   *    (`payWindowSec`) plus the instructions event's issue time — an
+   *    env-derived window was never recorded, and using today's config would
+   *    guess the deadline;
+   *  · anything else (no snapshot and no provable window, or an unreadable
+   *    store) has **no** deadline: the escrow waits for reconciliation instead
+   *    of expiring/refunding on a guess.
+   */
+  async function pendingDeadline(swap: P2pSwapEvent): Promise<number | null> {
+    try {
+      const frozen = await deps.store.getSwapInstructions(swap.swapId);
+      if (frozen) return frozen.payBy * 1000;
+    } catch {
+      return null;
+    }
+    if (!swap.payWindowSec || swap.payWindowSec <= 0) return null;
+    const issuedAt = [...(await deps.store.events(swap.swapId))]
+      .reverse()
+      .find((event) => event.eventType === "instructions")?.at;
+    if (issuedAt === undefined) return null;
+    return paymentDeadlineAt(swap, issuedAt);
   }
 
   async function expiryDeadline(swap: P2pSwapEvent): Promise<number | null> {
-    if (swap.status === "PAYMENT_PENDING") return paymentDeadline(swap);
+    if (swap.status === "PAYMENT_PENDING") return pendingDeadline(swap);
     const duration = secondsMs(env.SETTLEMENT_CNY_EXPIRE_AFTER, 3600);
     return duration > 0 ? swap.at + duration : null;
   }
 
-  async function instructionsView(
+  /**
+   * Build the payment destination for a swap. Called **once**, when the buyer
+   * first pulls instructions: the result is frozen in the store before it is
+   * returned, so re-reads cannot drift when the seller edits their profile
+   * (docs/p2p.md §9). Amount/currency/remark/payBy belong to the snapshot for
+   * the same reason.
+   */
+  function buildInstructions(
     swap: P2pSwapEvent,
     profile: PaymentProfile,
     remark: string,
-  ) {
+    payBySec: number,
+    /** The instant `payBy` was derived from (and the event's `at`). */
+    issuedAt: number,
+  ): PaymentInstructions {
     return {
       method: profile.method,
-      rail: swap.wantRail,
+      rail: swap.wantRail ?? profile.method,
       accountName: profile.accountName,
       account: profile.account,
       ...(profile.bankName ? { bankName: profile.bankName } : {}),
       ...(profile.qr ? { qr: profile.qr } : {}),
-      amount: swap.wantAmount,
-      currency: swap.wantCurrency,
+      amount: swap.wantAmount ?? "",
+      currency: swap.wantCurrency ?? "",
       remark,
-      payBy: Math.floor((await paymentDeadline(swap)) / 1000),
+      payBy: payBySec,
+      issuedAt,
     };
+  }
+
+  /** The public read shape — never the snapshot's bookkeeping. `serverNow` /
+   *  `serverNowMs` (engine clock) let a client translate the frozen deadline
+   *  into its own clocks using elapsed time only, so a skewed device clock
+   *  cannot keep a stale destination on screen past the engine's window. */
+  function instructionsView(ins: PaymentInstructions, nowMs: number) {
+    return {
+      method: ins.method,
+      rail: ins.rail,
+      accountName: ins.accountName,
+      account: ins.account,
+      ...(ins.bankName ? { bankName: ins.bankName } : {}),
+      ...(ins.qr ? { qr: ins.qr } : {}),
+      amount: ins.amount,
+      currency: ins.currency,
+      remark: ins.remark,
+      payBy: ins.payBy,
+      serverNow: Math.floor(nowMs / 1000),
+      serverNowMs: nowMs,
+    };
+  }
+
+  /**
+   * The per-swap reference the buyer must carry. `remark` is store-only (never
+   * anchored), so a blob-mode projection rebuild loses the copy on the swap
+   * event; the frozen instructions snapshot is then the authoritative source
+   * for party-facing reads, proofs and verdict expectations.
+   */
+  async function frozenRemark(
+    swap: P2pSwapEvent,
+    strict = false,
+  ): Promise<string | undefined> {
+    if (swap.remark) return swap.remark;
+    if (!isFiatRail(swap.wantRail)) return undefined;
+    if (
+      swap.status !== "PAYMENT_PENDING" &&
+      swap.status !== "PAYMENT_CLAIMED" &&
+      swap.status !== "PAYMENT_VERIFIED"
+    )
+      return undefined;
+    try {
+      return (await deps.store.getSwapInstructions(swap.swapId))?.remark;
+    } catch (e) {
+      // List reads must not fail on a store hiccup; the proof/verdict paths
+      // pass `strict` so an outage is a retryable 503, never a bogus mismatch.
+      if (strict) throw e;
+      return undefined;
+    }
   }
 
   function escrowFor(
@@ -1111,6 +1199,62 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
     return { ok: true, status: swap.status, txHash, pending: true };
   }
 
+  // ── background workers: status-scoped, paginated scans ────────────────────
+  // The workers used to read the newest 500 swaps and filter in memory, so a
+  // long tail of finished swaps could push an older eligible one (a verified
+  // swap waiting for its presigned release, a claim waiting for its dispute
+  // timer) out of every tick. The store filters by status, and a keyset cursor
+  // walks the whole eligible set. The cursor is **kept across ticks**: hitting
+  // the per-tick page cap resumes where it stopped instead of rescanning the
+  // same front page forever.
+  function positiveInt(raw: string | undefined, fallback: number): number {
+    const n = Number(raw?.trim() || fallback);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  }
+  const WORKER_PAGE = positiveInt(env.SETTLEMENT_WORKER_PAGE, 200);
+  const WORKER_MAX_PAGES = positiveInt(env.SETTLEMENT_WORKER_MAX_PAGES, 25);
+  /** Statuses the escrow hook settles (release / refund). */
+  const SETTLE_SCAN_STATUSES = [
+    "PAYMENT_VERIFIED",
+    "EXPIRED",
+    "CANCELLED",
+  ] as const;
+  /** Statuses the conflict sweep may act on (expiry / auto-dispute / disputes). */
+  const SWEEP_SCAN_STATUSES = [
+    "MATCHED",
+    "ESCROW_LOCKED",
+    "PAYMENT_PENDING",
+    "PAYMENT_CLAIMED",
+  ] as const;
+  /** Per-worker continuation position (`undefined` = start from the newest). */
+  const settleScan: { cursor?: SwapCursor } = {};
+  const sweepScan: { cursor?: SwapCursor } = {};
+
+  async function scanSwaps(
+    statuses: readonly string[],
+    visit: (swap: P2pSwapEvent) => Promise<void>,
+    scan: { cursor?: SwapCursor },
+  ): Promise<void> {
+    for (let page = 0; page < WORKER_MAX_PAGES; page++) {
+      const rows = await deps.store.listSwapsByStatus(
+        statuses,
+        WORKER_PAGE,
+        scan.cursor,
+      );
+      for (const swap of rows) await visit(swap);
+      if (rows.length < WORKER_PAGE) {
+        scan.cursor = undefined; // whole eligible set scanned
+        return;
+      }
+      const last = rows[rows.length - 1];
+      scan.cursor = { at: last.at, swapId: last.swapId };
+    }
+    app.log.warn(
+      { statuses, pages: WORKER_MAX_PAGES, cursor: scan.cursor },
+      "worker scan paused at its page cap; resuming next tick",
+    );
+  }
+
   // ── escrow settlement hook ────────────────────────────────────────────────
   // Finishes pre-signed swaps while nobody is watching: release at
   // PAYMENT_VERIFIED, refund at EXPIRED or after a post-lock CANCELLED (the
@@ -1120,69 +1264,74 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
   // SETTLEMENT_ESCROW_HOOK_MS=0 (the default) disables the timer — the tick
   // stays exported for tests.
   const inFlight = new Set<string>();
+  /** Set before the first await: a second tick must not start a parallel scan. */
+  let settleRunning = false;
   const escrowHookTick = async () => {
-    if (inFlight.size || !deps.chain) return;
-    let swaps: P2pSwapEvent[] = [];
+    if (settleRunning || inFlight.size || !deps.chain) return;
+    settleRunning = true;
     try {
-      swaps = await deps.store.listSwaps(500);
-    } catch {
-      return;
-    }
-    for (const swap of swaps) {
-      const refundable =
-        swap.status === "EXPIRED" || swap.status === "CANCELLED";
-      if (swap.status !== "PAYMENT_VERIFIED" && !refundable) continue;
-      if (inFlight.has(swap.swapId)) continue;
-      const row = await deps.store.getEscrowSigning(swap.swapId);
-      if (!row) continue;
-      const kind: EscrowKind =
-        swap.status === "PAYMENT_VERIFIED" ? "release" : "refund";
-      const hasSig = kind === "release" ? !!row.releaseSig : !!row.refundSig;
-      const hasTx =
-        kind === "release" ? !!row.releaseTxHash : !!row.refundTxHash;
-      if (!hasSig && !hasTx) continue;
-      if (kind === "release" && !swap.receiveAddress) continue;
-      if (kind === "refund" && !row.refundAddress) continue;
-      inFlight.add(swap.swapId);
-      try {
-        const signerDid =
-          kind === "release" ? row.releaseSignerDid : row.refundSignerDid;
-        let signerKey: PQKey | null = null;
-        if (signerDid) {
-          try {
-            signerKey = keyFromDid(signerDid);
-          } catch {
-            signerKey = null;
-          }
-        }
-        const res = await settleEscrow({
-          swap,
-          kind,
-          sigHex: null,
-          signerDid: signerDid || swap.sellerDid || "",
-          signerKey,
-          refundAddress: row.refundAddress,
-          actorDid:
-            kind === "release"
-              ? engineDid() || swap.sellerDid || ""
-              : swap.sellerDid || "",
-        });
-        if (!res.ok) {
-          app.log.warn(
-            { swapId: swap.swapId, kind, reason: res.reason },
-            "escrow hook: settlement deferred",
-          );
-        }
-      } catch (e) {
-        app.log.warn(
-          { swapId: swap.swapId, kind, err: String(e) },
-          "escrow hook: settlement failed",
-        );
-      } finally {
-        inFlight.delete(swap.swapId);
-      }
+      await scanSwaps(SETTLE_SCAN_STATUSES, settleOne, settleScan);
+    } catch (e) {
+      app.log.warn({ err: String(e) }, "escrow hook: scan failed");
+    } finally {
+      settleRunning = false;
     }
   };
+
+  async function settleOne(swap: P2pSwapEvent): Promise<void> {
+    const refundable =
+      swap.status === "EXPIRED" || swap.status === "CANCELLED";
+    if (swap.status !== "PAYMENT_VERIFIED" && !refundable) return;
+    if (inFlight.has(swap.swapId)) return;
+    const row = await deps.store.getEscrowSigning(swap.swapId);
+    if (!row) return;
+    const kind: EscrowKind =
+      swap.status === "PAYMENT_VERIFIED" ? "release" : "refund";
+    const hasSig = kind === "release" ? !!row.releaseSig : !!row.refundSig;
+    const hasTx =
+      kind === "release" ? !!row.releaseTxHash : !!row.refundTxHash;
+    if (!hasSig && !hasTx) return;
+    if (kind === "release" && !swap.receiveAddress) return;
+    if (kind === "refund" && !row.refundAddress) return;
+    inFlight.add(swap.swapId);
+    try {
+      const signerDid =
+        kind === "release" ? row.releaseSignerDid : row.refundSignerDid;
+      let signerKey: PQKey | null = null;
+      if (signerDid) {
+        try {
+          signerKey = keyFromDid(signerDid);
+        } catch {
+          signerKey = null;
+        }
+      }
+      const res = await settleEscrow({
+        swap,
+        kind,
+        sigHex: null,
+        signerDid: signerDid || swap.sellerDid || "",
+        signerKey,
+        refundAddress: row.refundAddress,
+        actorDid:
+          kind === "release"
+            ? engineDid() || swap.sellerDid || ""
+            : swap.sellerDid || "",
+      });
+      if (!res.ok) {
+        app.log.warn(
+          { swapId: swap.swapId, kind, reason: res.reason },
+          "escrow hook: settlement deferred",
+        );
+      }
+    } catch (e) {
+      app.log.warn(
+        { swapId: swap.swapId, kind, err: String(e) },
+        "escrow hook: settlement failed",
+      );
+    } finally {
+      inFlight.delete(swap.swapId);
+    }
+  }
   app.decorate("escrowHookTick", escrowHookTick);
 
   const hookRaw = Number(env.SETTLEMENT_ESCROW_HOOK_MS ?? "");
@@ -1281,129 +1430,146 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
   }
 
   const sweepInFlight = new Set<string>();
+  /** Set before the first await: a second tick must not share the scan cursor. */
+  let sweepRunning = false;
   const sweepTick = async () => {
-    if (sweepInFlight.size) return;
-    let swaps: P2pSwapEvent[] = [];
-    try {
-      swaps = await deps.store.listSwaps(500);
-    } catch {
-      return;
-    }
+    if (sweepRunning || sweepInFlight.size) return;
+    sweepRunning = true;
     const confirmMs = secondsMs(env.SETTLEMENT_CNY_CONFIRM_TIMEOUT, 900);
     // Unarbitrated disputes past SETTLEMENT_DISPUTE_TTL (s) take SETTLEMENT_DISPUTE_DEFAULT; `none` keeps them open.
     const disputeTtlMs = secondsMs(env.SETTLEMENT_DISPUTE_TTL, 259_200);
     const disputeDefault = normalizeDisputeDefault(
       env.SETTLEMENT_DISPUTE_DEFAULT,
     );
-    for (const swap of swaps) {
-      if (sweepInFlight.has(swap.swapId)) continue;
-      if (swap.dispute && swap.dispute !== "RESOLVED") {
-        const due =
-          disputeDefault !== "none" &&
-          disputeTtlMs > 0 &&
-          now() - swap.at >= disputeTtlMs;
-        if (
-          due &&
-          (disputeDefault === "refund" ||
-            canTransition(swap.status, "PAYMENT_VERIFIED"))
-        ) {
-          sweepInFlight.add(swap.swapId);
-          try {
-            const res = await resolveDispute(swap, disputeDefault);
-            app.log.warn(
-              {
-                swapId: swap.swapId,
-                outcome: disputeDefault,
-                settled: res.settled,
-              },
-              "sweep: dispute timed out",
-            );
-          } catch (e) {
-            app.log.warn(
-              { swapId: swap.swapId, err: String(e) },
-              "sweep: dispute default failed",
-            );
-          } finally {
-            sweepInFlight.delete(swap.swapId);
-          }
-        }
-        continue;
-      }
-      const idle = now() - swap.at;
-      if (swap.status === "PAYMENT_CLAIMED") {
-        if (confirmMs > 0 && idle >= confirmMs) {
-          sweepInFlight.add(swap.swapId);
-          try {
-            await persist({
-              ...swap,
-              seq: swap.seq + 1,
-              eventType: "dispute_open",
-              actorDid: engineDid() || undefined,
-              dispute: "OPEN",
-              disputeReason: `auto: payment claim unconfirmed for ${Math.round(
-                confirmMs / 1000,
-              )}s`,
-              at: now(),
-            });
-          } catch (e) {
-            app.log.warn(
-              { swapId: swap.swapId, err: String(e) },
-              "sweep: auto-dispute failed",
-            );
-          } finally {
-            sweepInFlight.delete(swap.swapId);
-          }
-        }
-        continue;
-      }
-      if (
-        swap.status !== "MATCHED" &&
-        swap.status !== "ESCROW_LOCKED" &&
-        swap.status !== "PAYMENT_PENDING"
-      )
-        continue;
-      const deadline = await expiryDeadline(swap);
-      if (deadline === null || now() < deadline) continue;
-      sweepInFlight.add(swap.swapId);
-      try {
-        const stored = await persist({
-          ...swap,
-          seq: swap.seq + 1,
-          status: "EXPIRED",
-          eventType: "expire",
-          actorDid: engineDid() || undefined,
-          at: now(),
-        });
-        if (swap.escrowTxHash) {
-          // Bring the locked tokens home while nobody is watching: the
-          // seller's presign finishes the refund; without one it waits for
-          // the seller to cosign (nothing is ever self-asserted).
-          const row = await deps.store.getEscrowSigning(swap.swapId);
-          const res = await settleEscrow({
-            swap: stored,
-            kind: "refund",
-            sigHex: null,
-            signerDid: row?.refundSignerDid || swap.sellerDid || "",
-            signerKey: null,
-            refundAddress: row?.refundAddress || "",
-            actorDid: swap.sellerDid || "",
-          });
-          if (!res.ok)
-            app.log.warn(
-              { swapId: swap.swapId, reason: res.reason },
-              "sweep: refund deferred",
-            );
-        }
-      } catch (e) {
-        app.log.warn(
-          { swapId: swap.swapId, err: String(e) },
-          "sweep: auto-expire failed",
-        );
-      } finally {
-        sweepInFlight.delete(swap.swapId);
-      }
+    try {
+      await scanSwaps(
+        SWEEP_SCAN_STATUSES,
+        (swap) => sweepOne(swap, { confirmMs, disputeTtlMs, disputeDefault }),
+        sweepScan,
+      );
+    } catch (e) {
+      app.log.warn({ err: String(e) }, "sweep: scan failed");
+    } finally {
+      sweepRunning = false;
     }
   };
+
+  async function sweepOne(
+    swap: P2pSwapEvent,
+    opts: {
+      confirmMs: number;
+      disputeTtlMs: number;
+      disputeDefault: ReturnType<typeof normalizeDisputeDefault>;
+    },
+  ): Promise<void> {
+    const { confirmMs, disputeTtlMs, disputeDefault } = opts;
+    if (sweepInFlight.has(swap.swapId)) return;
+    if (swap.dispute && swap.dispute !== "RESOLVED") {
+      const due =
+        disputeDefault !== "none" &&
+        disputeTtlMs > 0 &&
+        now() - swap.at >= disputeTtlMs;
+      if (
+        due &&
+        (disputeDefault === "refund" ||
+          canTransition(swap.status, "PAYMENT_VERIFIED"))
+      ) {
+        sweepInFlight.add(swap.swapId);
+        try {
+          const res = await resolveDispute(swap, disputeDefault);
+          app.log.warn(
+            {
+              swapId: swap.swapId,
+              outcome: disputeDefault,
+              settled: res.settled,
+            },
+            "sweep: dispute timed out",
+          );
+        } catch (e) {
+          app.log.warn(
+            { swapId: swap.swapId, err: String(e) },
+            "sweep: dispute default failed",
+          );
+        } finally {
+          sweepInFlight.delete(swap.swapId);
+        }
+      }
+      return;
+    }
+    const idle = now() - swap.at;
+    if (swap.status === "PAYMENT_CLAIMED") {
+      if (confirmMs > 0 && idle >= confirmMs) {
+        sweepInFlight.add(swap.swapId);
+        try {
+          await persist({
+            ...swap,
+            seq: swap.seq + 1,
+            eventType: "dispute_open",
+            actorDid: engineDid() || undefined,
+            dispute: "OPEN",
+            disputeReason: `auto: payment claim unconfirmed for ${Math.round(
+              confirmMs / 1000,
+            )}s`,
+            at: now(),
+          });
+        } catch (e) {
+          app.log.warn(
+            { swapId: swap.swapId, err: String(e) },
+            "sweep: auto-dispute failed",
+          );
+        } finally {
+          sweepInFlight.delete(swap.swapId);
+        }
+      }
+      return;
+    }
+    if (
+      swap.status !== "MATCHED" &&
+      swap.status !== "ESCROW_LOCKED" &&
+      swap.status !== "PAYMENT_PENDING"
+    )
+      return;
+    const deadline = await expiryDeadline(swap);
+    if (deadline === null || now() < deadline) return;
+    sweepInFlight.add(swap.swapId);
+    try {
+      const stored = await persist({
+        ...swap,
+        seq: swap.seq + 1,
+        status: "EXPIRED",
+        eventType: "expire",
+        actorDid: engineDid() || undefined,
+        at: now(),
+      });
+      if (swap.escrowTxHash) {
+        // Bring the locked tokens home while nobody is watching: the
+        // seller's presign finishes the refund; without one it waits for
+        // the seller to cosign (nothing is ever self-asserted).
+        const row = await deps.store.getEscrowSigning(swap.swapId);
+        const res = await settleEscrow({
+          swap: stored,
+          kind: "refund",
+          sigHex: null,
+          signerDid: row?.refundSignerDid || swap.sellerDid || "",
+          signerKey: null,
+          refundAddress: row?.refundAddress || "",
+          actorDid: swap.sellerDid || "",
+        });
+        if (!res.ok)
+          app.log.warn(
+            { swapId: swap.swapId, reason: res.reason },
+            "sweep: refund deferred",
+          );
+      }
+    } catch (e) {
+      app.log.warn(
+        { swapId: swap.swapId, err: String(e) },
+        "sweep: auto-expire failed",
+      );
+    } finally {
+      sweepInFlight.delete(swap.swapId);
+    }
+  }
   app.decorate("sweepTick", sweepTick);
 
   const sweepRaw = Number(env.SETTLEMENT_SWEEP_MS ?? "");
@@ -2526,8 +2692,10 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
    * offers the presign retry only while this is false).
    */
   async function walletView(swap: P2pSwapEvent): Promise<P2pSwapView> {
+    const remark = await frozenRemark(swap);
+    const view = remark && !swap.remark ? { ...swap, remark } : swap;
     return {
-      ...redact(swap),
+      ...redact(view),
       presigned: !!(await deps.store.getEscrowSigning(swap.swapId)),
       hasReceiveAddress: !!swap.receiveAddress,
     };
@@ -2628,19 +2796,87 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
       const frozenReason = frozen(swap);
       if (frozenReason)
         return reply.code(422).send({ error: `swap frozen: ${frozenReason}` });
-      const profile = await deps.store.getProfile(
-        swap.sellerDid,
-        swap.wantRail,
-      );
-      if (!profile)
-        return reply
+      const noProfile = () =>
+        reply
           .code(409)
           .send({ error: "seller has no payment profile for this rail" });
-      if (swap.status === "PAYMENT_PENDING" && swap.remark) {
+      const unavailable = () =>
+        reply
+          .code(503)
+          .send({ error: "payment instructions unavailable; retry" });
+      const expired = () =>
+        reply.code(409).send({
+          error:
+            "payment instructions have expired; the swap is due for expiry — do not pay",
+        });
+      // The destination was frozen when the instructions were first issued;
+      // every re-read returns that snapshot, so a profile edit (or a deleted
+      // profile) cannot move the payment of an in-flight swap. A read failure
+      // is retryable — it must never look like "legacy swap, rebuild it".
+      let frozenInstructions: PaymentInstructions | null;
+      try {
+        frozenInstructions = await deps.store.getSwapInstructions(swapId);
+      } catch {
+        return unavailable();
+      }
+      if (swap.status === "PAYMENT_PENDING") {
+        if (frozenInstructions) {
+          // Never re-serve a destination whose window is over: the sweep may
+          // be about to refund, so "pay here" would be advice to lose money.
+          if (frozenInstructions.payBy * 1000 <= now()) return expired();
+          return {
+            swapId,
+            status: swap.status,
+            ...instructionsView(frozenInstructions, now()),
+          };
+        }
+        // Legacy swap issued before snapshots existed. The current profile is
+        // only provably the one the buyer saw when the seller has not edited it
+        // since the instructions were issued; otherwise reconciliation is
+        // required (a re-read must never silently re-point the payment).
+        const issuedAt = [...(await deps.store.events(swapId))]
+          .reverse()
+          .find((event) => event.eventType === "instructions")?.at;
+        const profile = await deps.store.getProfile(
+          swap.sellerDid,
+          swap.wantRail,
+        );
+        if (!profile) return noProfile();
+        // The reference, the destination AND the window must be recoverable:
+        // the ad's `payWindowSec` is anchored with the swap, while a window
+        // taken from SETTLEMENT_CNY_REMARK_TTL was never recorded — guessing it
+        // from today's config would both misstate `payBy` and drive expiry.
+        if (
+          !issuedAt ||
+          !swap.remark ||
+          !swap.payWindowSec ||
+          profile.updatedAt > issuedAt
+        ) {
+          return reply.code(409).send({
+            error:
+              "payment instructions predate the frozen destination and cannot be reconstructed; reconciliation required",
+          });
+        }
+        let instructions: PaymentInstructions;
+        try {
+          instructions = await deps.store.putSwapInstructions(
+            swapId,
+            buildInstructions(
+              swap,
+              profile,
+              swap.remark,
+              Math.floor(paymentDeadlineAt(swap, issuedAt) / 1000),
+              issuedAt,
+            ),
+          );
+        } catch {
+          return unavailable();
+        }
+        if (instructions.payBy * 1000 <= now()) return expired();
         return {
           swapId,
           status: swap.status,
-          ...(await instructionsView(swap, profile, swap.remark)),
+          ...instructionsView(instructions, now()),
         };
       }
       if (swap.status !== "ESCROW_LOCKED") {
@@ -2650,22 +2886,59 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
             error: `instructions require ESCROW_LOCKED (swap is ${swap.status})`,
           });
       }
-      const remark = randomBytes(6).toString("hex");
+      // First issue. `putSwapInstructions` is first-write-wins, so a concurrent
+      // request (or one whose event persist lost the race) uses the stored
+      // snapshot for both the event and the response — they cannot diverge.
+      let instructions = frozenInstructions;
+      if (!instructions) {
+        const profile = await deps.store.getProfile(
+          swap.sellerDid,
+          swap.wantRail,
+        );
+        if (!profile) return noProfile();
+        // One clock read for the window, the snapshot and the event: a tick
+        // between them could otherwise make the buyer's `payBy` and the
+        // sweep's expiry differ by a second.
+        const issuedAt = now();
+        try {
+          instructions = await deps.store.putSwapInstructions(
+            swapId,
+            buildInstructions(
+              swap,
+              profile,
+              randomBytes(6).toString("hex"),
+              Math.floor(paymentDeadlineAt(swap, issuedAt) / 1000),
+              issuedAt,
+            ),
+          );
+        } catch {
+          return unavailable();
+        }
+      }
+      // A snapshot left behind by a failed event write can already be stale:
+      // never invite payment to a window that is over (the sweep may refund).
+      if (instructions.payBy * 1000 <= now()) return expired();
       const stored = await persist({
         ...swap,
         seq: swap.seq + 1,
         status: "PAYMENT_PENDING",
         eventType: "instructions",
         actorDid: swap.buyerDid,
-        remark,
-        at: now(),
+        remark: instructions.remark,
+        // Normally the same instant the snapshot used. A snapshot left by an
+        // earlier failed event write must never backdate this event before the
+        // swap it belongs to.
+        at: Math.max(instructions.issuedAt, swap.at),
       });
+      // The persist can be slow: re-check so a 201 never carries a deadline
+      // that has already passed.
+      if (instructions.payBy * 1000 <= now()) return expired();
       return reply
         .code(201)
         .send({
           swapId,
           status: stored.status,
-          ...(await instructionsView(stored, profile, remark)),
+          ...instructionsView(instructions, now()),
         });
     },
   );
@@ -2717,7 +2990,17 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
           .code(400)
           .send({ error: "invalid txId (1..64: alnum . _ -)" });
       }
-      if (body.remark !== undefined && body.remark !== swap.remark) {
+      // `remark` is not on the anchored swap record, so a projection rebuild
+      // loses it; the frozen instructions snapshot keeps the check intact.
+      let expectedRemark: string | undefined;
+      try {
+        expectedRemark = await frozenRemark(swap, true);
+      } catch {
+        return reply
+          .code(503)
+          .send({ error: "payment instructions unavailable; retry" });
+      }
+      if (body.remark !== undefined && body.remark !== expectedRemark) {
         return reply
           .code(400)
           .send({ error: "remark does not match the instructions" });
@@ -2757,7 +3040,7 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
       await deps.store.addProof({
         swapId,
         txId,
-        ...(swap.remark ? { remark: swap.remark } : {}),
+        ...(expectedRemark ? { remark: expectedRemark } : {}),
         ...(sha ? { receiptSha256: sha } : {}),
         ...(receipt !== undefined ? { receipt } : {}),
         paidAt,
@@ -2906,9 +3189,17 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
         ? claims[claims.length - 1].txId
         : undefined;
       const history = await deps.store.events(swapId);
+      let expectedRemark: string | undefined;
+      try {
+        expectedRemark = await frozenRemark(swap, true);
+      } catch {
+        return reply
+          .code(503)
+          .send({ error: "payment instructions unavailable; retry" });
+      }
       const check = validatePaymentVerdict(verdict, {
         amount: swap.wantAmount ?? "",
-        ...(swap.remark ? { remark: swap.remark } : {}),
+        ...(expectedRemark ? { remark: expectedRemark } : {}),
         ...(claimedTxId ? { claimedTxId } : {}),
         paidFrom: history.length ? history[0].at : swap.at,
         paidTo: now(),
@@ -2948,12 +3239,18 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
 
       // Policy-gated machine confirmation (docs/p2p.md §12). The signature on
       // the qualifying verdict is the attestation — the engine adds no trust of
-      // its own, and a frozen swap never advances.
-      const verdicts = await deps.store.verifications(swapId);
-      const confirm = machineConfirm(
-        env.SETTLEMENT_CNY_AUTO_RELEASE_ON,
-        verdicts,
-      );
+      // its own, and a frozen swap never advances. Only verdicts that carry the
+      // **authoritative** reference may qualify: a receipt filed before the
+      // reference was known (legacy swap, lost snapshot) can carry anything, so
+      // restoring the reference must not retroactively promote it.
+      const verdicts = expectedRemark
+        ? (await deps.store.verifications(swapId)).filter(
+            (v) => v.remark === expectedRemark,
+          )
+        : [];
+      const confirm = expectedRemark
+        ? machineConfirm(env.SETTLEMENT_CNY_AUTO_RELEASE_ON, verdicts)
+        : null;
       let advanced = false;
       if (
         confirm &&
@@ -3152,9 +3449,17 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
       const side = did === swap.buyerDid ? "buyer" : "seller";
       const claims = await deps.store.proofs(swapId);
       const history = await deps.store.events(swapId);
+      let expectedRemark: string | undefined;
+      try {
+        expectedRemark = await frozenRemark(swap, true);
+      } catch {
+        return reply
+          .code(503)
+          .send({ error: "payment instructions unavailable; retry" });
+      }
       const expected: VerdictExpectation = {
         amount: swap.wantAmount ?? "",
-        ...(swap.remark ? { remark: swap.remark } : {}),
+        ...(expectedRemark ? { remark: expectedRemark } : {}),
         ...(claims.length
           ? { claimedTxId: claims[claims.length - 1].txId }
           : {}),

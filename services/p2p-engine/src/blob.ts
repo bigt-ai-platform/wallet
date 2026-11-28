@@ -48,12 +48,30 @@ export class FsBlobStore implements BlobStore {
   }
 
   async get(collection: string, key: string): Promise<Record<string, unknown> | null> {
+    let raw: string;
     try {
-      const rec = JSON.parse(await readFile(this.path(collection, key), "utf8")) as { key?: string; value?: unknown };
-      return rec.key === key ? (rec.value as Record<string, unknown>) : null;
-    } catch {
-      return null;
+      raw = await readFile(this.path(collection, key), "utf8");
+    } catch (e) {
+      // Only a missing object is "absent". Permission, I/O and other errors
+      // must surface: a store-only secret (e.g. the frozen payment
+      // destination) that cannot be read is not the same as one that was never
+      // written, and callers fall back on "never written".
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw e;
     }
+    // A torn or foreign object is corruption, not absence (and never a silent
+    // `null` that lets a caller rebuild from mutable state).
+    const rec = JSON.parse(raw) as { key?: unknown; value?: unknown } | null;
+    if (!rec || typeof rec !== "object" || rec.key !== key)
+      throw new Error("blob object is not a valid envelope");
+    // A present file with no value is truncated, not "never written" — the
+    // difference decides whether a caller may rebuild the record. Primitives
+    // (`false`, `0`, `""`) are not records either: they would otherwise read
+    // as absent through a falsy check downstream.
+    const value = rec.value;
+    if (value === undefined || value === null || typeof value !== "object")
+      throw new Error("blob object has no usable value");
+    return value as Record<string, unknown>;
   }
 
   async put(collection: string, key: string, value: unknown): Promise<void> {
@@ -95,7 +113,13 @@ export class MemBlobStore implements BlobStore {
     return `${collection}\u0000${key}`;
   }
   async get(collection: string, key: string): Promise<Record<string, unknown> | null> {
-    return (this.data.get(this.id(collection, key)) as Record<string, unknown>) ?? null;
+    const value = this.data.get(this.id(collection, key));
+    if (value === undefined) return null;
+    // Same rule as the persistent backends: only a real object/array is a
+    // record, so a stored primitive never reads as "absent".
+    if (value === null || typeof value !== "object")
+      throw new Error("blob object has no usable value");
+    return value as Record<string, unknown>;
   }
   async put(collection: string, key: string, value: unknown): Promise<void> {
     this.data.set(this.id(collection, key), value);
@@ -187,7 +211,11 @@ export class S3BlobStore implements BlobStore {
     const res = await this.send("GET", this.objectKey(collection, key), new Uint8Array(0));
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`blob get ${res.status}`);
-    return (await res.json()) as Record<string, unknown>;
+    const body = (await res.json()) as unknown;
+    // A 200 with no usable body is corruption, not a missing object.
+    if (body === null || typeof body !== "object")
+      throw new Error("blob object has no usable value");
+    return body as Record<string, unknown>;
   }
 
   async put(collection: string, key: string, value: unknown): Promise<void> {
@@ -240,7 +268,13 @@ export class EncryptedBlobStore implements BlobStore {
   async get(collection: string, key: string): Promise<Record<string, unknown> | null> {
     const env = await this.inner.get(collection, key);
     if (!env) return null;
-    return JSON.parse(this.decrypt(env)) as Record<string, unknown>;
+    const decoded = JSON.parse(this.decrypt(env)) as unknown;
+    // An authenticated envelope carrying no value is corrupt, not absent (a
+    // caller must not treat a lost record as "never written"). Primitives are
+    // not records either.
+    if (decoded === null || typeof decoded !== "object")
+      throw new Error("blob envelope has no usable value");
+    return decoded as Record<string, unknown>;
   }
 
   async put(collection: string, key: string, value: unknown): Promise<void> {

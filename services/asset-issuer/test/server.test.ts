@@ -2,12 +2,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { AssetConfig } from '../src/config.js';
 import { MemoryStore } from '../src/store.js';
-import { buildServer, advance } from '../src/server.js';
+import { buildServer } from '../src/server.js';
+import { transition } from '../src/domain.js';
 import { authFromEnv, signRequest } from '../src/auth.js';
 import { PQKey, TestParams, Utils } from 'bigt-ai-ts';
 import {
   REDEEM_INTENT_DOMAIN, intentHash, type RedeemIntent,
 } from '../src/intent.js';
+
+// Valid L1 beneficiaries (PQ address envelope) for the deposit-page tests.
+const L1_A = '010102b1e43e2dee9359dd4b4cc5f08505cb5e78d2edc2eefb66674c970425433fa69d';
+const L1_B = '0101028e2ae11dbd7daffb228ae713e3f8650c0debeeed07a4d1b64ca7a572ddcc18dc';
 
 let app: FastifyInstance;
 let appClosed = false;
@@ -23,7 +28,11 @@ beforeEach(async () => {
     now: () => `2026-01-01T00:00:0${tick++}.000Z`,
     newId: () => `op${tick}`,
     mintToken: 'mint-secret',
+    // The distributor route is off in production until a settlement executor is
+    // wired; these tests exercise its bookkeeping.
+    transfersEnabled: true,
     verifyRedemption: async () => ({ status: 'ok', txHash: CANONICAL_L1_TX, logIndex: 3 }),
+    redemptionReady: true,
   });
 });
 
@@ -242,6 +251,7 @@ describe('signed redeem intents', () => {
       now: () => `2026-01-01T00:00:0${tick++}.000Z`,
       newId: () => `op${tick}`,
       verifyRedemption: async () => ({ status: 'pending' }),
+      redemptionReady: true,
     });
     const pending = await app.inject({ method: 'POST', url: '/redeem-intents', payload: body() });
     expect(pending.statusCode).toBe(409);
@@ -252,6 +262,7 @@ describe('signed redeem intents', () => {
       now: () => `2026-01-01T00:00:0${tick++}.000Z`,
       newId: () => `op${tick}`,
       verifyRedemption: async () => ({ status: 'invalid' }),
+      redemptionReady: true,
     });
     const invalid = await app.inject({ method: 'POST', url: '/redeem-intents', payload: body() });
     expect(invalid.statusCode).toBe(409);
@@ -259,14 +270,47 @@ describe('signed redeem intents', () => {
     expect((await store.getHolderBalance('gold', account))?.pendingRaw).toBe(0n);
   });
 
-  it('fails closed when L1 redemption verification is not configured', async () => {
-    await rebuild({
+  it('fails closed when L1 redemption verification is not configured', async () => {    await rebuild({
       store,
       now: () => `2026-01-01T00:00:0${tick++}.000Z`,
       newId: () => `op${tick}`,
     });
     const res = await app.inject({ method: 'POST', url: '/redeem-intents', payload: body() });
     expect(res.statusCode).toBe(503);
+    expect((await store.getHolderBalance('gold', account))?.pendingRaw).toBe(0n);
+  });
+
+  it('withholds redemption until a treasury release is wired', async () => {
+    // Verification alone is not a payout path: advertising the address would
+    // take the user's L1 return and then fail at `RefusingTreasury`.
+    await rebuild({
+      store,
+      assets: [
+        usdt({ redemptionAddress: 'REDEEM-ADDR' }),
+        {
+          assetId: 'gold',
+          symbol: 'GOLD',
+          depositKind: 'vault',
+          redemptionAddress: 'REDEEM-GOLD',
+          externalDecimals: 6,
+          l1Decimals: 6,
+          maxSupplyRaw: 10n ** 15n,
+          maxMintRaw: 10n ** 12n,
+          enabled: true,
+        },
+      ],
+      now: () => `2026-01-01T00:00:0${tick++}.000Z`,
+      newId: () => `op${tick}`,
+      verifyRedemption: async () => ({ status: 'ok', txHash: CANONICAL_L1_TX, logIndex: 3 }),
+      // redemptionReady intentionally absent
+    });
+    const assetsRes = await app.inject({ method: 'GET', url: '/assets' });
+    const items = (assetsRes.json() as { items: Array<Record<string, unknown>> }).items;
+    expect(items.every((entry) => !('redemptionAddress' in entry))).toBe(true);
+
+    const res = await app.inject({ method: 'POST', url: '/redeem-intents', payload: body() });
+    expect(res.statusCode).toBe(503);
+    expect((res.json() as { error: string }).error).toMatch(/treasury/);
     expect((await store.getHolderBalance('gold', account))?.pendingRaw).toBe(0n);
   });
 
@@ -306,6 +350,36 @@ describe('signed redeem intents', () => {
       payload: { account, assetId: 'gold', amount: '2000000' },
     });
     expect(unsigned.statusCode).toBe(400);
+  });
+});
+
+describe('transfers gate', () => {
+  it('is closed until a distributor settlement executor is wired', async () => {
+    await rebuild({ store, auth: authFromEnv({}) });
+    const res = await app.inject({
+      method: 'POST', url: '/transfers',
+      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+    });
+    // Accepting it would debit a balance that no worker can ever settle.
+    expect(res.statusCode).toBe(501);
+    expect(await store.getHolderBalance('hkd', ACCOUNT)).toBeUndefined();
+  });
+
+  it('refuses the shared bearer, which cannot prove account ownership', async () => {
+    await rebuild({
+      store,
+      auth: authFromEnv({ AUTH_MODE: 'bearer', API_TOKEN: 'bearer-secret' }),
+      transfersEnabled: true,
+    });
+    await seedBalance('hkd', 100n);
+    const res = await app.inject({
+      method: 'POST', url: '/transfers',
+      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      headers: { authorization: 'Bearer bearer-secret' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect((res.json() as { error: string }).error).toMatch(/account ownership/);
+    expect((await store.getHolderBalance('hkd', ACCOUNT))?.availableRaw).toBe(100n);
   });
 });
 
@@ -393,34 +467,76 @@ describe('deposit page endpoints', () => {
       store,
       assets: [usdt({ redemptionAddress: 'REDEEM-ADDR' })],
       defaultDepositAssetId: 'usdt',
+      verifyRedemption: async () => ({ status: 'ok' as const, txHash: 't', logIndex: 0 }),
+      redemptionReady: true,
     });
     const res = await app.inject({ method: 'GET', url: '/assets' });
     expect(res.statusCode).toBe(200);
-    expect((res.json() as { items: Array<Record<string, unknown>> }).items[0]).toMatchObject({
+    const item = (res.json() as { items: Array<Record<string, unknown>> }).items[0];
+    expect(item).toMatchObject({
       assetId: 'usdt',
       l1TokenId: 'token',
       redemptionAddress: 'REDEEM-ADDR',
     });
+    // Per-user EVM deposits come from /deposit-address; the configured static
+    // field is unused and must not be advertised as a destination.
+    expect(item).not.toHaveProperty('depositAddress');
   });
 
-  it('returns the static custody address when the asset is not per-user', async () => {
+  it('withholds the redemption address when a return cannot be verified', async () => {
+    // The wallet pays the L1 return *before* it submits the intent, so an
+    // address the service cannot verify would take the user's tokens and then
+    // answer 503. Publishing nothing keeps the card unusable instead.
+    await rebuild({
+      store,
+      assets: [usdt({ redemptionAddress: 'REDEEM-ADDR' })],
+      defaultDepositAssetId: 'usdt',
+    });
+    const res = await app.inject({ method: 'GET', url: '/assets' });
+    expect(res.statusCode).toBe(200);
+    const item = (res.json() as { items: Array<Record<string, unknown>> }).items[0];
+    expect(item).not.toHaveProperty('redemptionAddress');
+    expect(item.l1TokenId).toBe('token');
+  });
+
+  it('refuses a static EVM deposit address nobody can credit', async () => {
+    // A shared ERC-20 address carries no memo: the transfer cannot say which L1
+    // account it belongs to, so the credit would be a guess (the sender is
+    // usually an exchange hot wallet). Handing out the address loses funds.
     await rebuild({
       store,
       assets: [usdt({ depositAddressMode: 'static', depositAddress: '0x5555555555555555555555555555555555555555' })],
       defaultDepositAssetId: 'usdt',
     });
 
-    const res = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-1' });
-    expect(res.statusCode).toBe(200);
-    expect((res.json() as { address: string }).address).toBe('0x5555555555555555555555555555555555555555');
+    const res = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}` });
+    expect(res.statusCode).toBe(503);
+    expect((res.json() as { error: string }).error).toMatch(/per-user/);
+
+    // Discovery must not publish the address either: an older client could use
+    // it without ever calling /deposit-address.
+    const assets = await app.inject({ method: 'GET', url: '/assets' });
+    const item = (assets.json() as { items: Array<Record<string, unknown>> }).items[0];
+    expect(item).not.toHaveProperty('depositAddress');
+  });
+
+  it('refuses to allocate a deposit address to an invalid L1 beneficiary', async () => {
+    await rebuild({ store, assets: [usdt()], depositXpub: XPUB, defaultDepositAssetId: 'usdt' });
+    const res = await app.inject({ method: 'GET', url: '/deposit-address?account=not-an-address' });
+    expect(res.statusCode).toBe(400);
+    expect((res.json() as { error: string }).error).toMatch(/valid .*L1 beneficiary/);
+    expect(await store.listDepositAddresses('usdt')).toHaveLength(0);
+
+    const history = await app.inject({ method: 'GET', url: '/deposits?account=not-an-address&assetId=usdt' });
+    expect(history.statusCode).toBe(400);
   });
 
   it('allocates one stable per-user address per L1 account', async () => {
     await rebuild({ store, assets: [usdt()], depositXpub: XPUB, defaultDepositAssetId: 'usdt' });
 
-    const first = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-1' });
-    const again = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-1' });
-    const other = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-2' });
+    const first = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}` });
+    const again = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}` });
+    const other = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_B}` });
 
     expect(first.statusCode).toBe(200);
     const a = (first.json() as { address: string }).address;
@@ -428,12 +544,12 @@ describe('deposit page endpoints', () => {
     expect((again.json() as { address: string }).address).toBe(a);
     expect((other.json() as { address: string }).address).not.toBe(a);
 
-    expect(await store.findAccountByDepositAddress('usdt', a)).toBe('l1-1');
+    expect(await store.findAccountByDepositAddress('usdt', a)).toBe(L1_A);
   });
 
   it('reports a derivation failure instead of returning a wrong address', async () => {
     await rebuild({ store, assets: [usdt()], depositXpub: 'xpub-not-a-key', defaultDepositAssetId: 'usdt' });
-    const res = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-1' });
+    const res = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}` });
     expect(res.statusCode).toBe(503);
     expect((res.json() as { error: string }).error).toMatch(/derivation failed/);
     expect(await store.listDepositAddresses('usdt')).toHaveLength(0);
@@ -441,7 +557,7 @@ describe('deposit page endpoints', () => {
 
   it('fails closed when per-user is requested without an xpub', async () => {
     await rebuild({ store, assets: [usdt()], defaultDepositAssetId: 'usdt' });
-    const res = await app.inject({ method: 'GET', url: '/deposit-address?account=l1-1' });
+    const res = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}` });
     expect(res.statusCode).toBe(503);
     expect((res.json() as { error: string }).error).toMatch(/DEPOSIT_XPUB/);
     expect(await store.listDepositAddresses('usdt')).toHaveLength(0);
@@ -454,7 +570,7 @@ describe('deposit page endpoints', () => {
       id: 'op-credited',
       kind: 'deposit',
       assetId: 'usdt',
-      account: 'l1-1',
+      account: L1_A,
       amountRaw: '100000000',
       l1AmountRaw: '100000000',
       status: 'completed',
@@ -467,7 +583,7 @@ describe('deposit page endpoints', () => {
       id: 'op-failed',
       kind: 'deposit',
       assetId: 'usdt',
-      account: 'l1-1',
+      account: L1_A,
       amountRaw: '2000000',
       l1AmountRaw: '2000000',
       status: 'failed',
@@ -481,7 +597,7 @@ describe('deposit page endpoints', () => {
       id: 'op-mint',
       kind: 'mint',
       assetId: 'usdt',
-      account: 'l1-1',
+      account: L1_A,
       amountRaw: '100000000',
       l1AmountRaw: '100000000',
       status: 'completed',
@@ -490,7 +606,7 @@ describe('deposit page endpoints', () => {
       updatedAt: '2026-01-01T00:06:00.000Z',
     });
 
-    const res = await app.inject({ method: 'GET', url: '/deposits?account=l1-1&assetId=usdt' });
+    const res = await app.inject({ method: 'GET', url: `/deposits?account=${L1_A}&assetId=usdt` });
     expect(res.statusCode).toBe(200);
     const body = res.json() as {
       items: Array<{ hash: string; amount: string; status: string; creditedAt?: string }>;
@@ -506,7 +622,7 @@ describe('deposit page endpoints', () => {
 
   it('returns an empty list for an account with no deposits', async () => {
     await rebuild({ store, assets: [usdt()], defaultDepositAssetId: 'usdt' });
-    const res = await app.inject({ method: 'GET', url: '/deposits?account=nobody' });
+    const res = await app.inject({ method: 'GET', url: `/deposits?account=${L1_B}` });
     expect(res.statusCode).toBe(200);
     expect((res.json() as { items: unknown[] }).items).toEqual([]);
   });
@@ -532,7 +648,7 @@ describe('authentication', () => {
 
   it('binds an HMAC request to the account and rejects a tampered body', async () => {
     const auth = authFromEnv({ AUTH_MODE: 'hmac', API_HMAC_SECRET: 'hmac-secret' });
-    await rebuild({ store, auth });
+    await rebuild({ store, auth, transfersEnabled: true });
 
     const timestamp = String(Date.now());
     const body = { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' };
@@ -575,9 +691,9 @@ describe('executor transitions', () => {
     });
     const { id } = created.json() as { id: string };
 
-    await advance(store, id, 'processing');
-    const done = await advance(store, id, 'completed');
+    const processing = transition((await store.getOperation(id))!, 'processing', new Date().toISOString());
+    const done = transition(processing, 'completed', new Date().toISOString());
     expect(done.status).toBe('completed');
-    await expect(advance(store, id, 'pending')).rejects.toThrow(/illegal operation transition/);
+    expect(() => transition(done, 'pending', new Date().toISOString())).toThrow(/illegal operation transition/);
   });
 });

@@ -21,7 +21,7 @@ COPY services/p2p-verify ./services/p2p-verify
 # The engine's workspace deps are the packages above; a full-workspace install
 # (expo/webapp) is neither available nor wanted in this image.
 RUN yarn install --frozen-lockfile --ignore-scripts --ignore-engines \
-    --production=false 2>/dev/null || yarn install --ignore-scripts --ignore-engines
+    --production=false
 
 RUN yarn workspace chain-discovery build \
  && yarn workspace bigt-ai-ts build \

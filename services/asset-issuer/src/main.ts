@@ -11,6 +11,7 @@ import { assertAuthAllowsNetwork, authFromEnv } from './auth.js';
 import { assetsFromEnv } from './config.js';
 import { BigtAiRedemptionVerifier } from './l1.js';
 import { createBigtAiWallet } from './l1.bigt-ai.js';
+import { NodeOutputsSource, type OutputsSource } from './l1.read.js';
 import { buildServer } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
@@ -47,19 +48,37 @@ if (databaseUrl) {
   console.warn('[asset-issuer] WARNING: in-memory store — operations and idempotency keys are lost on restart');
 }
 
-// A redemption is only accepted when the L1 return can be verified, so the
-// HTTP process needs read access to the issuer's L1 wallet as well. It never
-// signs here (minting/releasing runs in the executor).
-const redemptionVerifier = process.env.L1_URL && process.env.L1_ISSUER_KEY
-  ? new BigtAiRedemptionVerifier(
-    createBigtAiWallet({
+// A redemption is only accepted when the L1 return can be verified. The signer
+// is not needed for that: with an HSM/MPC mint key there is no `L1_ISSUER_KEY`
+// here, so the return is read through the node's public outputs API for the
+// published redemption addresses. Wired before `/assets` publishes any address,
+// because the wallet funds the return *before* it submits the intent.
+const redemptionAddresses = assets
+  .filter((asset) => asset.enabled && asset.redemptionAddress)
+  .map((asset) => asset.redemptionAddress as string);
+
+const outputsSource: OutputsSource | undefined = process.env.L1_URL
+  ? process.env.L1_ISSUER_KEY
+    ? createBigtAiWallet({
       url: process.env.L1_URL,
       network,
       issuerKeyHex: process.env.L1_ISSUER_KEY,
-    }),
-    assets,
-  )
+    })
+    : redemptionAddresses.length > 0
+      ? new NodeOutputsSource({
+        url: process.env.L1_URL,
+        addresses: redemptionAddresses,
+      })
+      : undefined
   : undefined;
+
+const redemptionVerifier = outputsSource
+  ? new BigtAiRedemptionVerifier(outputsSource, assets)
+  : undefined;
+// Publishing the redemption address is a promise that a return can be paid out.
+// Require the release path too, not just verification.
+const releaseReady = process.env.ALLOW_LIVE_TREASURY === '1'
+  && !!process.env.TREASURY_RELEASE_COMMAND?.trim();
 
 const app = buildServer({
   store,
@@ -72,6 +91,7 @@ const app = buildServer({
   ...(redemptionVerifier
     ? { verifyRedemption: (op, asset) => redemptionVerifier.check(op, asset) }
     : {}),
+  redemptionReady: releaseReady,
   network,
   auth,
 });

@@ -32,6 +32,13 @@ function wallet(over: Partial<WalletLike> = {}): WalletLike {
 }
 
 describe('L1 minter', () => {
+  it('interrupts signature polling at the signer deadline without paying', async () => {
+    const w = wallet({ pendingSigns: vi.fn(async () => 1) });
+    const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: true,
+      signaturePollMs: 60_000, signerTimeoutMs: 30 });
+    await expect(minter.pay('hkd', 'holder', '100')).rejects.toMatchObject({ name: 'AbortError' });
+    expect(w.pay).not.toHaveBeenCalled();
+  });
   it('refuses to sign unless explicitly enabled', async () => {
     const w = wallet();
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: false });

@@ -200,6 +200,72 @@ export interface PaymentProfile {
   updatedAt: number;
 }
 
+/**
+ * The payment destination **frozen** when a swap's instructions are first
+ * issued (docs/p2p.md §9): account, amount, currency, per-swap remark and the
+ * window close. Store-only (PII — never anchored), and returned unchanged on
+ * every re-read so a seller editing their profile cannot move the destination
+ * of a payment already in flight.
+ */
+export interface PaymentInstructions {
+  method: CnyRail;
+  rail: string;
+  accountName: string;
+  account: string;
+  bankName?: string;
+  qr?: string;
+  amount: string;
+  currency: string;
+  /** Per-swap remark code the buyer must carry in the transfer. */
+  remark: string;
+  /** Unix seconds: the payment window closes here (fixed at issue). */
+  payBy: number;
+  issuedAt: number;
+}
+
+/** Keyset cursor for the background workers' status scans. */
+export interface SwapCursor {
+  at: number;
+  swapId: string;
+}
+
+/**
+ * Structural check for a stored instructions snapshot. A malformed record is a
+ * read failure — never "absent" (which would allow a rebuild from the mutable
+ * profile) and never "expired" (`payBy: NaN` makes every deadline comparison
+ * false). `payBy` must be a positive safe integer: it is used directly as a
+ * millisecond deadline.
+ */
+export function isPaymentInstructions(
+  value: unknown,
+): value is PaymentInstructions {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const nonEmpty = (k: string) =>
+    typeof v[k] === "string" && (v[k] as string).trim().length > 0;
+  if (
+    !nonEmpty("method") ||
+    !nonEmpty("rail") ||
+    !nonEmpty("accountName") ||
+    !nonEmpty("account") ||
+    !nonEmpty("amount") ||
+    !nonEmpty("currency") ||
+    !nonEmpty("remark")
+  )
+    return false;
+  if (v.bankName !== undefined && typeof v.bankName !== "string") return false;
+  if (v.qr !== undefined && typeof v.qr !== "string") return false;
+  return (
+    typeof v.payBy === "number" &&
+    Number.isSafeInteger(v.payBy) &&
+    v.payBy > 0 &&
+    Number.isSafeInteger(v.payBy * 1000) &&
+    typeof v.issuedAt === "number" &&
+    Number.isSafeInteger(v.issuedAt) &&
+    v.issuedAt > 0
+  );
+}
+
 /** The buyer's claim that they paid — receipt bytes live here (store-only), never on the swap event. */
 export interface PaymentProof {
   swapId: string;

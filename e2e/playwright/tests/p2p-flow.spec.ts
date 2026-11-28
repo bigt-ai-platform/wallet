@@ -63,6 +63,13 @@ async function newWalletPage(browser: Browser) {
 /** Seller lists a CNY (WeChat) sell order (create switches to the mine tab). */
 async function listOrder(page: Page, giveAmount: string, wantAmount: string) {
   await clickTab(page, 'P2P');
+  // The listing form lives on My swaps (the Buy/Sell tabs are pure books), so a
+  // freshly mounted P2P screen opens on the book and has no create fields.
+  await el(page, 'p2p-tab-mine').click();
+  // A fiat sell ad cannot be listed without collection details for its rail
+  // (the wallet blocks it and the engine repeats the check). Save a default one
+  // first; the lifecycle test overwrites it with its own account.
+  await saveWechatProfile(page, 'Seller', 'wxid_seller');
   await el(page, 'p2p-give-token').fill('USDT');
   await el(page, 'p2p-give-amount').fill(giveAmount);
   await el(page, 'p2p-want-amount').fill(wantAmount);
@@ -84,7 +91,9 @@ async function saveWechatProfile(page: Page, name: string, account: string) {
 async function matchOrder(page: Page) {
   await clickTab(page, 'P2P');
   await expect(el(page, 'p2p-order-0')).toBeAttached({ timeout: 15000 });
-  await el(page, 'p2p-buy-0').click();
+  // The book renders one-line folder headers; the terms and the buy panel only
+  // exist after the folder is opened.
+  await el(page, 'p2p-order-0-toggle').click();
   await el(page, 'p2p-buy-recv').fill(BUYER_RECEIVE_ADDRESS);
   await el(page, 'p2p-buy-confirm').click();
   // submitBuy switches to the mine tab, where the swap card lives.
@@ -113,19 +122,19 @@ test.describe('P2P Flow', () => {
       // 1. Seller lists a CNY sell order (WeChat rail). USDT is the base.
       await listOrder(seller.page, '10', '70');
 
-      // 2. Seller saves a CNY collection profile (mine tab) so the buyer's
-      //    payment instructions resolve.
+      // 2. Seller updates their CNY collection profile (mine tab) so the
+      //    buyer's payment instructions resolve to this account.
       await saveWechatProfile(seller.page, 'Zhang San', 'wxid_e2e');
 
       // 3. Buyer sees it in the public book: the card shows the TOTAL fiat
       //    (wantAmount) and the implied per-unit price (total / amount).
       await clickTab(buyer.page, 'P2P');
       await expect(el(buyer.page, 'p2p-order-0')).toBeAttached({ timeout: 15000 });
+      await el(buyer.page, 'p2p-order-0-toggle').click();
       await expect(el(buyer.page, 'p2p-order-0-total')).toContainText('70');
       await expect(el(buyer.page, 'p2p-order-0-unit')).toContainText('7');
 
-      // 4. Buyer matches.
-      await el(buyer.page, 'p2p-buy-0').click();
+      // 4. Buyer matches (opening the folder pre-fills the take panel).
       await el(buyer.page, 'p2p-buy-recv').fill(BUYER_RECEIVE_ADDRESS);
       await el(buyer.page, 'p2p-buy-confirm').click();
       await expect(el(page, 'p2p-swap-0-status')).toHaveAttribute('data-status', 'MATCHED', { timeout: 15000 });
@@ -176,6 +185,7 @@ test.describe('P2P Flow', () => {
       await el(seller.page, 'p2p-tab-open').click();
       await el(seller.page, 'p2p-refresh').click();
       await expect(el(seller.page, 'p2p-order-0')).toBeAttached({ timeout: 15000 });
+      await el(seller.page, 'p2p-order-0-toggle').click();
 
       await clickTab(buyer.page, 'P2P');
       await expect(el(buyer.page, 'p2p-order-0')).toBeAttached({ timeout: 15000 });
@@ -193,26 +203,33 @@ test.describe('P2P Flow', () => {
     }
   });
 
-  test('instructions fail loudly when the seller has no profile for the rail', async ({ browser }) => {
-    test.setTimeout(150000);
+  test('listing a sell ad without the rail profile fails loudly', async ({ browser }) => {
+    test.setTimeout(120000);
 
     const seller = await newWalletPage(browser);
     const buyer = await newWalletPage(browser);
 
     try {
-      // No profile is saved — the seller never configured the WeChat rail.
-      await listOrder(seller.page, '10', '70');
-      await matchOrder(buyer.page);
-      await lockEscrow(seller.page);
+      // No profile is saved — the seller never configured the WeChat rail. The
+      // publish action must refuse and point at the profile editor instead of
+      // creating an ad nobody can pay (the engine enforces the same rule).
+      await clickTab(seller.page, 'P2P');
+      await el(seller.page, 'p2p-tab-mine').click();
+      await el(seller.page, 'p2p-give-token').fill('USDT');
+      await el(seller.page, 'p2p-give-amount').fill('10');
+      await el(seller.page, 'p2p-want-amount').fill('70');
+      await el(seller.page, 'p2p-rail-wechat').click();
+      await el(seller.page, 'p2p-want-currency').fill('CNY');
+      await el(seller.page, 'p2p-create').click();
 
+      await expect(el(seller.page, 'p2p-notice')).toContainText('payment channel', {
+        timeout: 10000,
+      });
+
+      // Nothing was listed, so the buyer's book stays empty.
+      await clickTab(buyer.page, 'P2P');
       await el(buyer.page, 'p2p-refresh').click();
-      await expect(el(page, 'p2p-swap-0-status')).toHaveAttribute('data-status', 'ESCROW_LOCKED', { timeout: 15000 });
-      await el(buyer.page, 'p2p-swap-0-instructions').click();
-
-      // The engine answers 409 "seller has no payment profile for this rail";
-      // the wallet surfaces it and the swap must not advance.
-      await expect(el(buyer.page, 'p2p-notice')).toContainText('profile', { timeout: 15000 });
-      await expect(el(page, 'p2p-swap-0-status')).toHaveAttribute('data-status', 'ESCROW_LOCKED');
+      await expect(el(buyer.page, 'p2p-order-0')).toHaveCount(0);
     } finally {
       await seller.context.close();
       await buyer.context.close();

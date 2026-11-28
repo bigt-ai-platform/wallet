@@ -20,7 +20,10 @@
 import type { AssetConfig } from './config.js';
 import type { Operation } from './domain.js';
 import type { SignerContext, L1Minter, Treasury } from './executor.js';
-import type { ChainClient, DepositObservation, RedemptionObservation } from './watcher.js';
+import type { OutputsSource } from './l1.read.js';
+import { withSignerDeadline, l1Signal } from './l1Transport.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { ChainClient, DepositObservation, RedemptionObservation, ScanWindowOptions } from './watcher.js';
 
 export interface L1TokenOutput {
   blockHash: string;
@@ -55,6 +58,7 @@ export interface L1MinterOptions {
   live: boolean;
   /** Delay between multi-sign attempts while a token block is not solid yet. */
   signaturePollMs?: number;
+  signerTimeoutMs?: number;
 }
 
 export class BigtAiL1Minter implements L1Minter {
@@ -72,7 +76,8 @@ export class BigtAiL1Minter implements L1Minter {
     }
     if (BigInt(l1Raw) <= BigInt(0)) throw new Error('mint amount must be > 0');
     if (!this.options.live) throw new Error('L1 minting is disabled (set ALLOW_LIVE_L1=1 on Test)');
-    const { blockHash } = await this.options.wallet.reissue(asset, l1Raw);
+    const { blockHash } = await withSignerDeadline(() => this.options.wallet.reissue(asset, l1Raw), this.options.signerTimeoutMs);
+    if (!blockHash) throw new Error('issuance returned no block hash');
     return { txHash: blockHash };
   }
 
@@ -94,26 +99,26 @@ export class BigtAiL1Minter implements L1Minter {
     // (the issuer signs at creation; the chain's domain key is the second one).
     // Paying before that leaves the mint stuck, so drain first — proven on the
     // Java test infra: without this the token index never moved.
-    await this.drainSignatures(asset.l1TokenId);
-    return this.options.wallet.pay(asset.l1TokenId, account, l1Raw);
+    const tokenId = asset.l1TokenId;
+    return withSignerDeadline(async () => {
+      await this.drainSignatures(tokenId);
+      const paid = await this.options.wallet.pay(tokenId, account, l1Raw);
+      if (!paid.txHash) throw new Error('payment returned no transaction hash');
+      return paid;
+    }, this.options.signerTimeoutMs);
   }
 
   private async drainSignatures(tokenId: string): Promise<void> {
     for (let attempt = 0; attempt < 10; attempt += 1) {
       if ((await this.options.wallet.pendingSigns(tokenId)) === 0) return;
       await this.options.wallet.multiSign(tokenId);
-      await sleep(this.options.signaturePollMs ?? 1000);
+      await sleep(this.options.signaturePollMs ?? 1000, undefined, { signal: l1Signal() });
     }
     const pending = await this.options.wallet.pendingSigns(tokenId);
     if (pending !== 0) {
       throw new Error(`token ${tokenId.slice(0, 12)} still needs ${pending} signature(s)`);
     }
   }
-}
-
-/** Injectable for tests; the default keeps the loop short. */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 /**
@@ -214,7 +219,7 @@ export interface RedemptionMatch {
  */
 export class BigtAiRedemptionVerifier {
   constructor(
-    private readonly wallet: WalletLike,
+    private readonly wallet: OutputsSource,
     private readonly assets: AssetConfig[],
   ) {}
 
@@ -268,9 +273,9 @@ export function composeChainClient(
   redemptions: Pick<ChainClient, 'redemptions'>,
 ): ChainClient {
   return {
-    finalizedBlock: (chain: string) => deposits.finalizedBlock(chain),
-    deposits: (fromBlock: number, toBlock?: number): Promise<DepositObservation[]> =>
-      deposits.deposits(fromBlock, toBlock),
+    finalizedBlock: (chain: string, deadline?: number) => deposits.finalizedBlock(chain, deadline),
+    deposits: (fromBlock: number, toBlock?: number, options?: ScanWindowOptions): Promise<DepositObservation[]> =>
+      deposits.deposits(fromBlock, toBlock, options),
     redemptions: (fromBlock: number) => redemptions.redemptions(fromBlock),
     ...(deposits.depositWindow ? { depositWindow: deposits.depositWindow } : {}),
   };

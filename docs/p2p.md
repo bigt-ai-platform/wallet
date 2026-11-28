@@ -620,7 +620,8 @@ it the DID-derived key is used exactly as before.
 
 - `POST /swaps/:swapId/payment-instructions` — matched profile fields + exact
   amount + remark code; 403 for non-parties; only after `ESCROW_LOCKED`
-  (idempotent while `PAYMENT_PENDING`).
+  (idempotent while `PAYMENT_PENDING`, and the destination is frozen on first
+  issue rather than re-read from the profile).
 - `POST /swaps/:swapId/escrow/context` — reveals exactly the settlement fields
   the spend skeleton needs and nothing else.
 
@@ -642,11 +643,102 @@ compatible. Admin routes retain their token authentication.
 A swap picks its rail from `wantRail` at match time and never touches both.
 The buyer's `payBy` is fixed at the first payment-instructions event, using the
 ad's payment window or `SETTLEMENT_CNY_REMARK_TTL`. Re-reading instructions does
-not extend it. Manual expiry and the sweep enforce that same deadline while
-`PAYMENT_PENDING`; a resolved refund arbitration can bypass the wait.
+not extend it. **The whole destination is frozen with it**: the first
+`payment-instructions` call stores `{account name, account, bank, QR, amount,
+currency, remark, payBy}` in a store-only snapshot (PII, never anchored) and
+every later read returns that snapshot. The write is **first-write-wins**
+(memory and Postgres atomically, blob mode serialized per swap), so concurrent
+first reads converge on one destination and the swap event and the response can
+never disagree. A seller editing — or deleting — their collection profile
+therefore cannot move the account of a payment already in flight; the change
+applies to swaps whose instructions are issued afterwards.
+
+A snapshot read failure is a retryable `503`, never a fallback to the current
+profile — including a filesystem blob whose object is unreadable or corrupt
+(only a missing object is "absent": a wrong key, a missing/non-object value, or
+an authenticated `null` is corruption). A stored snapshot is validated at the
+store boundary (`payBy` must be a positive safe integer, the account/reference
+fields non-empty); a malformed record is a read failure, never "absent" and
+never "expired". The freeze only ever serves a value the store can prove was
+persisted: the PostgreSQL first-write conflict re-reads the winning row through
+the validated getter and fails if it cannot. The only remaining legacy case is a `PAYMENT_PENDING` swap issued
+before snapshots existed: it is re-frozen from the current profile **only** when
+the reference, the destination and the payment window are all provable — the
+seller has not edited that profile since the instructions event, and the ad's
+anchored `payWindowSec` supplies the window (a window taken from
+`SETTLEMENT_CNY_REMARK_TTL` was never recorded, so it cannot be reconstructed).
+Otherwise the read is refused (`409`, reconciliation required).
+
+The same provability rule governs expiry: a pending swap expires at the frozen
+`payBy`; a legacy swap only from its anchored issue time and window; with
+neither, it has **no** deadline and stays locked for reconciliation instead of
+expiring/refunding on a guessed window (an unreadable snapshot fails closed the
+same way). A destination is never re-served past its window — a re-read answers
+`409` "do not pay", and the wallet's cached panel is evaluated against the
+**render-time** clock, re-renders at the deadline and on foreground (timers do
+not run while suspended) and hides the account/QR. The response carries the
+engine clock (`serverNowMs`, plus `serverNow` seconds for compatibility) so the
+client translates the frozen `payBy` into **two** device clocks with elapsed
+time only, anchored at the request: a monotonic anchor that a clock change
+cannot move, and a wall anchor that still advances across deep sleep where a
+monotonic clock can stall — the panel expires when **either** passes, and the
+request anchor means transit can only make it expire early. A seconds-only
+engine clock is taken at the top of its second (conservative). Without a usable
+engine clock there is no deadline and the panel shows the retry state rather
+than trusting the phone. Suspending the app invalidates the cached deadline
+(the monotonic clock may stall and the wall clock may be corrected): every
+cached destination is marked stale, the account/QR is hidden, and each pending
+card revalidates on resume — a failed revalidation leaves the retry state, not
+a payable QR. The revalidation is silent and deduped per swap (signed actions
+such as **I have paid** never wait on it — instruction reads track their own
+per-swap loading, not the screen-wide busy flag), and an instructions response
+that began before the suspension is **discarded** rather than applied: every
+read captures a suspension generation and a backgrounded app rejects it. Reads
+never **start** in the background either — a request that spans a suspension
+must not later pass for the foreground revalidation — and the stale-card
+trigger requires the app to be active first. A card that remounts stale (an
+encrypted wallet locks on background and is unlocked later) revalidates once per
+suspension generation. Invalidating a read also clears its per-swap loading flag
+(guarded by a token), so Retry is usable immediately instead of waiting for the
+discarded request to settle. Notification is the caller's decision: the shared
+network result is reported by a manual Retry even when it deduped onto a silent
+resume read, and a late failure of a discarded read never paints an error over a
+newer valid answer. An open dispute or refund arbitration pauses the panel
+the same way, and a pending swap whose cached deadline is missing or malformed
+is never presented as payable — the panel shows an "unavailable" notice with a
+**retry** that refetches that swap's instructions. **I have paid** stays
+available for someone who already transferred, and a claimed swap keeps the
+details for their records. A re-issue that would reuse a snapshot whose window
+is over is refused the same way, and the check runs again after the event
+persist so a slow write cannot return a `201` that is already stale.
+
+The per-swap reference is store-only (the anchored swap record omits it), so a
+blob-mode projection rebuild loses the copy on the event. Party-facing reads,
+the proof check and the verdict expectations therefore take `remark` from the
+frozen snapshot when the event no longer carries it.
+
 Concurrent stale swap updates or order fills return 409: reload before signing
 a retry with a fresh nonce. Settlement output/address-index fallbacks must
 confirm the exact broadcast transaction, never unrelated recipient history.
+
+The background workers (escrow settlement hook, conflict sweep) scan the store
+**by status** with a keyset cursor (`listSwapsByStatus`) instead of filtering
+the newest N swaps in memory, so a long tail of completed swaps cannot starve an
+older swap awaiting its presigned release or its dispute timeout. The cursor is
+kept across ticks (`SETTLEMENT_WORKER_PAGE` × `SETTLEMENT_WORKER_MAX_PAGES` per
+tick), so a capped scan resumes where it stopped instead of rescanning the same
+front page. A per-worker running flag is taken before the first await, so
+overlapping ticks cannot share that cursor.
+
+The wallet treats `/swaps/mine` as safety state: a load only applies for the
+current wallet, only the newest load may replace membership/order, and a swap is
+merged by its monotonic `seq`, so a late response can never move a swap
+backwards (for example re-show payment details after an open dispute appeared in
+a newer response). A still-successful *superseded* response may only advance
+content (it cannot drop or reorder rows), so a dispute carried by the earlier
+response is not lost just because a later poll started and failed. Switching to
+a different wallet clears wallet-scoped state and invalidates in-flight work; a
+lock/unlock of the same wallet keeps it so the stale copy can be revalidated.
 
 PostgreSQL concurrency regressions run with
 `P2P_TEST_DATABASE_URL=... npx vitest run test/blob.test.ts` from
@@ -660,7 +752,7 @@ disposable database with schema-creation privileges.
 | `POST /swaps/:swapId/escrow/context` | party | escrow signing context (`escrowAddress`, `escrowTxHash`, `receiveAddress`, `presigned`) |
 | `POST /escrow/presign` | seller | pre-sign both spend skeletons (settlement closure; Path B) |
 | `POST /escrow/cosign` | party | co-sign a spend → engine broadcasts + settles (Path A; arbitration forced-release uses the buyer here) |
-| `POST /swaps/:id/payment-instructions` | buyer | matched profile fields + exact amount + remark code; only after `ESCROW_LOCKED` (idempotent while `PAYMENT_PENDING`) |
+| `POST /swaps/:id/payment-instructions` | buyer | matched profile fields + exact amount + remark code; only after `ESCROW_LOCKED` (idempotent while `PAYMENT_PENDING`); the destination is frozen at first issue and the response carries `payBy` + the engine clock (`serverNowMs`, `serverNow`) so the client can translate the deadline without trusting its own clock |
 | `POST /swaps/:id/proof` | buyer | `payment_proof` → `PAYMENT_CLAIMED`. Body: required `txId` (1..64 alnum `._-`), matching `remark`, optional `receipt` image data URL (the engine decodes the payload and recomputes the sha256 of the **image bytes**, not the data-URL string; receipt bytes stay out of the chain) |
 | `POST /swaps/:id/confirm` | seller | checks: status `PAYMENT_CLAIMED` or `PAYMENT_PENDING`, no open dispute → `PAYMENT_VERIFIED`. The engine-signed `release` follows as a separate step (seller cosign/presign) |
 | `POST /swaps/:id/verify` | buyer or seller | a device-side payment verdict (§12): `side` is the signer's role (a party can never file the other side's story), checked against the four fields — amount exact, remark = the swap code, entry inside the swap window, transaction id sane. A claim/observation transaction id mismatch is reported as arbitration evidence, never fatal. Anchored minus PII (§14: the `payment_verify` record carries the small evidence; the name/bytes stay store-only); under `SETTLEMENT_CNY_AUTO_RELEASE_ON` the qualifying verdict acts as the `confirm` (same rules: payment phase, not frozen) with its provenance anchored |
@@ -695,6 +787,8 @@ SETTLEMENT_CNY_EXPIRE_AFTER=3600          # silent pre-payment idle: past it the
 SETTLEMENT_CNY_AUTO_RELEASE_ON=off        # device-verified payment (§12): off | seller_receipt | two_sided | verified_receipt
 SETTLEMENT_CNY_MAX_CENTS=...              # NOT IMPLEMENTED yet — per-trade cap (§16)
 SETTLEMENT_SWEEP_MS=0                     # conflict-sweep tick (the two timers above); 0 = off (the tick is exported for tests)
+SETTLEMENT_WORKER_PAGE=200                # rows per status-scan page (escrow hook + sweep)
+SETTLEMENT_WORKER_MAX_PAGES=25            # pages per tick; the keyset cursor carries over so the next tick resumes
 SETTLEMENT_ESCROW_HOOK_MS=0               # presign settlement hook tick (release at PAYMENT_VERIFIED, refund at EXPIRED/CANCELLED); 0 = off
 SETTLEMENT_ESCROW_POLL_MS=25000           # per-spend CONFIRMED wait before reporting pending
 SETTLEMENT_L1_SOCIAL_URL / _URLS          # social node(s): order txid confirmation + anchor + watcher
@@ -886,7 +980,11 @@ releases.
   whose receipt verification passes on the bank's **public** verification page
   settles it alone (the one near-oracle signal, bank rail). The qualifying
   verdict's signature is the attestation (`verifySource` records how it was
-  obtained); a frozen swap never advances.
+  obtained); a frozen swap never advances, and **only verdicts carrying the
+  swap's authoritative reference may qualify** — a receipt filed while the
+  reference was unknown (legacy swap, lost snapshot) is kept as evidence but is
+  filtered out when the policy is applied, so restoring the reference cannot
+  retroactively promote it.
 - **What it does not change:** a payer still controls their own phone, so a
   one-sided read is evidence (tier 2) and never releases — they could pair an
   endpoint in front of a fake rail app. A *seller's* `received` verdict under

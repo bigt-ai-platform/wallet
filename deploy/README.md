@@ -96,6 +96,12 @@ DEPLOY_REGIONS="europa asia" ./deploy/deploy.sh   # restrict the fleet
 ./deploy/deploy.sh --dry-run          # print the plan, do nothing
 ```
 
+`--deploy-only` requires `deploy/.image/release-manifest.json` from a clean
+build of the same commit and refuses without pinned web/P2P/issuer image IDs.
+`region.sh` syncs an **allowlist** (compose files + the two `schema.sql`
+files) and never the Android signing material under `webapp/`; if an older
+deploy copied it, audit that host/backup and rotate the keystore.
+
 The issuer leg is skipped with a warning when
 `deploy/env/.env.issuer.<ASSET_ISSUER_REGION>` is absent, so a web/P2P-only
 fleet still releases. Create it once from `deploy/env.issuer.example` (see

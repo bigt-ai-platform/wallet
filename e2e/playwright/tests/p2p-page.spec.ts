@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
-import { waitForApp, getElement, clickTab, createWallet } from '../helpers';
+import path from 'node:path';
+import { waitForApp, getElement, clickTab, createWallet, importPlainOldWallet } from '../helpers';
 import type { P2pOrder } from '../../../expo-app/sources/services/p2p';
 
 /**
@@ -195,6 +196,68 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-profile-method-paypal')).toBeVisible();
   });
 
+  test('a late profile response cannot fill a different wallet', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat'] } }));
+    let releaseA!: () => void;
+    const heldA = new Promise<void>((resolve) => { releaseA = resolve; });
+    let calls = 0;
+    await page.route('**/profiles/mine', async (route) => {
+      const did = route.request().postDataJSON().did as string;
+      if (calls++ === 0) {
+        await heldA;
+        return route.fulfill({ json: { profiles: [{
+          sellerDid: did, method: 'wechat', accountName: 'Wallet A', account: 'wxid_a', updatedAt: 1,
+        }] } });
+      }
+      return route.fulfill({ json: { profiles: [{
+        sellerDid: did, method: 'wechat', accountName: 'Wallet B', account: 'wxid_b', updatedAt: 2,
+      }] } });
+    });
+
+    await createWallet(page, 'P2pWalletAPassword123');
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+    // A's collection request is held across the wallet switch.
+    await expect.poll(() => calls).toBe(1);
+
+    // Lock A (an encrypted wallet locks on background), then import the plain
+    // fixture as wallet B on the Keys screen (no reload: the held A request must
+    // still be able to land afterwards).
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await expect(page.getByTestId('p2p-need-unlock')).toBeVisible({ timeout: 10000 });
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await clickTab(page, 'Keys');
+    const chooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
+    await page.getByText('Import Old Wallet (.wallet)').filter({ visible: true }).click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles(
+      path.resolve(__dirname, '../../../packages/bigt-ai-ts/test/oldwallet/cui.wallet'),
+    );
+    await expect(page.getByText('Wallet Saved Successfully!').first()).toBeAttached({ timeout: 20000 });
+    const done = page.getByText('Done').first();
+    if (await done.isVisible().catch(() => false)) await done.click();
+
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').filter({ visible: true }).click();
+    const profileName = page.getByTestId('p2p-profile-name').filter({ visible: true });
+    const profileAccount = page.getByTestId('p2p-profile-account').filter({ visible: true });
+    await expect(profileName).toHaveValue('Wallet B', { timeout: 10000 });
+    await expect(profileAccount).toHaveValue('wxid_b');
+
+    // The discarded response for A must not overwrite B's collection form.
+    releaseA();
+    await expect(profileName).toHaveValue('Wallet B');
+    await expect(profileAccount).toHaveValue('wxid_b');
+  });
+
   test('a newly listed buy bid appears in the Sell book', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     let posted = false;
@@ -294,6 +357,235 @@ test.describe('P2P Page', () => {
     await page.getByTestId('p2p-verify-read').click();
     await expect(page.getByTestId('p2p-verify-result')).toBeVisible();
     expect(reads).toHaveLength(2);
+  });
+
+  test('revalidates payment instructions after a suspension (plain wallet)', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    await page.route('**/swaps/mine', (route) => {
+      const did = route.request().postDataJSON().did as string;
+      route.fulfill({ json: { swaps: [{
+        swapId: 'swap-0-pending', seq: 2, status: 'PAYMENT_PENDING', eventType: 'instructions',
+        wantRail: 'wechat', wantCurrency: 'CNY', giveToken: 'BIG', giveAmount: '100',
+        wantAmount: '700', sellerDid: 'did:pq:seller', buyerDid: did, at: 1,
+        remark: 'a1b2c3d4e5f6', payWindowSec: 900,
+      }] } });
+    });
+    const nowSec = () => Math.floor(Date.now() / 1000);
+    const reply = (account: string) => ({ json: {
+      method: 'wechat', rail: 'wechat', accountName: 'Zhang San', account,
+      amount: '700', currency: 'CNY', remark: 'a1b2c3d4e5f6',
+      payBy: nowSec() + 900, serverNow: nowSec(), serverNowMs: Date.now(),
+    } });
+    // call 0: held across the suspension, then fails late
+    // call 1: a retry started while call 0 is still held — succeeds
+    // call 2: the silent resume revalidation, held while the panel is checked
+    const plan = [
+      { hold: true, fail: true, account: 'wxid_stale' },
+      { hold: false, fail: false, account: 'wxid_new' },
+      { hold: true, fail: false, account: 'wxid_new' },
+      { hold: true, fail: true, account: 'wxid_new' },
+    ];
+    const release: Array<() => void> = [];
+    const gates = plan.map(() => new Promise<void>((resolve) => release.push(resolve)));
+    let calls = 0;
+    await page.route('**/payment-instructions', async (route) => {
+      const i = Math.min(calls++, plan.length - 1);
+      const step = plan[i];
+      if (step.hold) await gates[i];
+      if (step.fail) return route.fulfill({ status: 500, json: { error: 'engine unavailable' } });
+      return route.fulfill(reply(step.account));
+    });
+
+    // A plain (unencrypted) wallet is not locked on background, so the mounted
+    // card can be observed across the suspension.
+    await importPlainOldWallet(page);
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+
+    const fetchButton = page.getByTestId('p2p-swap-0-instructions');
+    const panel = page.getByTestId('p2p-swap-0-instructions-panel');
+    const setVisibility = async (state: 'hidden' | 'visible') => {
+      await page.evaluate((value) => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => value });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, state);
+    };
+    const nextRead = () => page.waitForRequest((r) => r.url().includes('/payment-instructions'));
+
+    // 1. Suspending starts no read, and the in-flight one must not disable the
+    //    signed actions ("I have paid" may be all the buyer has left).
+    const held = nextRead();
+    await fetchButton.click();
+    await held;
+    await setVisibility('hidden');
+    await expect.poll(() => calls, { timeout: 500 }).toBe(1);
+    await expect(page.getByTestId('p2p-swap-0-proof')).toBeEnabled();
+    await setVisibility('visible');
+    // No cached copy → resume has nothing to revalidate.
+    await expect.poll(() => calls, { timeout: 500 }).toBe(1);
+
+    // 2. Retry works while the discarded read is still held. When that read
+    //    finally fails, its error must not be painted over the valid panel.
+    await Promise.all([nextRead(), fetchButton.click()]);
+    await expect(panel).toContainText('wxid_new');
+    const lateFailure = page.waitForResponse(
+      (r) => r.url().includes('/payment-instructions') && r.status() === 500,
+    );
+    release[0]();
+    await lateFailure;
+    await expect(panel).toContainText('wxid_new');
+
+    // 3. On foreground the stale copy is revalidated exactly once, is hidden
+    //    meanwhile, and signed actions stay usable.
+    await setVisibility('hidden');
+    await expect(page.getByTestId('p2p-swap-0-instructions-invalid')).toBeVisible();
+    expect(calls).toBe(2);
+    const silentRead = nextRead();
+    await setVisibility('visible');
+    await silentRead;
+    // The request event can precede the route handler that counts it.
+    await expect.poll(() => calls, { timeout: 1000 }).toBe(3);
+    await expect(panel).not.toContainText('wxid_new');
+    await expect(page.getByTestId('p2p-swap-0-proof')).toBeEnabled();
+    release[2]();
+    await expect(panel).toContainText('wxid_new');
+    await expect(page.getByTestId('p2p-swap-0-instructions-invalid')).toHaveCount(0);
+    // The discarded read's late failure never surfaced a notice.
+    await expect(page.getByTestId('p2p-notice')).toHaveCount(0);
+
+    // 4. A manual Retry that joins an in-flight silent read shares one request;
+    //    when that read fails, the explicit tap still reports exactly one error.
+    await setVisibility('hidden');
+    await expect(page.getByTestId('p2p-swap-0-instructions-invalid')).toBeVisible();
+    const joinedRead = nextRead();
+    await setVisibility('visible');
+    await joinedRead;
+    await expect.poll(() => calls, { timeout: 1000 }).toBe(4);
+    await page.getByTestId('p2p-swap-0-instructions-retry').click();
+    // Deduped onto the silent read: no second request while it is in flight.
+    await expect.poll(() => calls, { timeout: 300 }).toBe(4);
+    release[3]();
+    await expect(page.getByTestId('p2p-notice')).toContainText('engine unavailable');
+    await expect(panel).not.toContainText('wxid_new');
+    expect(calls).toBe(4);
+  });
+
+  test('revalidates a stale instruction copy after unlocking a suspended wallet', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    await page.route('**/swaps/mine', (route) => {
+      const did = route.request().postDataJSON().did as string;
+      route.fulfill({ json: { swaps: [{
+        swapId: 'swap-0-pending', seq: 2, status: 'PAYMENT_PENDING', eventType: 'instructions',
+        wantRail: 'wechat', wantCurrency: 'CNY', giveToken: 'BIG', giveAmount: '100',
+        wantAmount: '700', sellerDid: 'did:pq:seller', buyerDid: did, at: 1,
+        remark: 'a1b2c3d4e5f6', payWindowSec: 900,
+      }] } });
+    });
+    const nowSec = () => Math.floor(Date.now() / 1000);
+    let calls = 0;
+    await page.route('**/payment-instructions', (route) => {
+      calls++;
+      route.fulfill({ json: {
+        method: 'wechat', rail: 'wechat', accountName: 'Zhang San', account: 'wxid_fixture',
+        amount: '700', currency: 'CNY', remark: 'a1b2c3d4e5f6',
+        payBy: nowSec() + 900, serverNow: nowSec(), serverNowMs: Date.now(),
+      } });
+    });
+
+    const password = 'P2pUnlockPassword123';
+    await createWallet(page, password);
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+    const fetchButton = page.getByTestId('p2p-swap-0-instructions');
+    await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/payment-instructions')),
+      fetchButton.click(),
+    ]);
+    const panel = page.getByTestId('p2p-swap-0-instructions-panel');
+    await expect(panel).toContainText('wxid_fixture');
+    expect(calls).toBe(1);
+
+    // An encrypted wallet locks on background, so the card is gone on resume:
+    // the revalidation must happen when it remounts after the unlock — and the
+    // suspension itself must not start a background read.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await expect(page.getByTestId('p2p-need-unlock')).toBeVisible({ timeout: 10000 });
+    expect(calls).toBe(1);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const revalidation = page.waitForRequest((r) => r.url().includes('/payment-instructions'));
+    await page.getByTestId('wallet-password-input').fill(password);
+    await page.getByTestId('unlock-wallet-button').click();
+    await revalidation;
+    await expect(panel).toContainText('wxid_fixture', { timeout: 10000 });
+    expect(calls).toBe(2);
+  });
+
+  test('a superseded swap poll still advances a dispute', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    const swap = (seq: number, extra: Record<string, unknown> = {}) => ({
+      swapId: 'swap-0-pending', seq, status: 'PAYMENT_PENDING', eventType: 'instructions',
+      wantRail: 'wechat', wantCurrency: 'CNY', giveToken: 'BIG', giveAmount: '100',
+      wantAmount: '700', sellerDid: 'did:pq:seller', at: 1,
+      remark: 'a1b2c3d4e5f6', payWindowSec: 900, ...extra,
+    });
+    let mode: 'normal' | 'race' = 'normal';
+    let raceCalls = 0;
+    let releaseHeld: (() => void) | null = null;
+    await page.route('**/swaps/mine', async (route) => {
+      const did = route.request().postDataJSON().did as string;
+      if (mode === 'normal')
+        return route.fulfill({ json: { swaps: [{ ...swap(3), buyerDid: did }] } });
+      raceCalls++;
+      if (!releaseHeld) {
+        await new Promise<void>((resolve) => { releaseHeld = resolve; });
+        return route.fulfill({ json: { swaps: [{ ...swap(4, { dispute: 'OPEN' }), buyerDid: did }] } });
+      }
+      return route.fulfill({ status: 500, json: { error: 'engine unavailable' } });
+    });
+    const nowSec = () => Math.floor(Date.now() / 1000);
+    await page.route('**/payment-instructions', (route) => route.fulfill({ json: {
+      method: 'wechat', rail: 'wechat', accountName: 'Zhang San', account: 'wxid_fixture',
+      amount: '700', currency: 'CNY', remark: 'a1b2c3d4e5f6',
+      payBy: nowSec() + 900, serverNow: nowSec(), serverNowMs: Date.now(),
+    } }));
+
+    await importPlainOldWallet(page);
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+    const panel = page.getByTestId('p2p-swap-0-instructions-panel');
+    await page.getByTestId('p2p-swap-0-instructions').click();
+    await expect(panel).toContainText('wxid_fixture');
+
+    // The next poll reports a dispute but is held; a later poll fails and
+    // supersedes it. The dispute must still land — a late start of a newer
+    // request must not discard a successful older one.
+    mode = 'race';
+    await page.getByTestId('p2p-refresh').click();
+    await expect.poll(() => raceCalls).toBe(1);
+    const failing = page.waitForResponse(
+      (r) => r.url().includes('/swaps/mine') && r.status() === 500,
+    );
+    await page.getByTestId('p2p-refresh').click();
+    await failing;
+    expect(raceCalls).toBe(2);
+    releaseHeld!();
+    await expect(page.getByTestId('p2p-swap-0-instructions-paused')).toBeVisible({ timeout: 10000 });
+    await expect(panel).not.toContainText('wxid_fixture');
   });
 
   test('navigates from the sidebar and mounts the P2P screen', async ({ page }) => {

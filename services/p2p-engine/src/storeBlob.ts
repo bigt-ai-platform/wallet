@@ -13,7 +13,8 @@
  */
 import type { BlobStore } from "./blob.js";
 import { MemSettlementStore, type SettlementStore } from "./store.js";
-import type { EscrowSigning, PaymentProfile, PaymentProof, PaymentVerification, P2pOrder, P2pSwapEvent, StoredPairing } from "./types.js";
+import type { EscrowSigning, PaymentInstructions, PaymentProfile, PaymentProof, PaymentVerification, P2pOrder, P2pSwapEvent, StoredPairing, SwapCursor } from "./types.js";
+import { isPaymentInstructions } from "./types.js";
 
 const PROFILES = "profiles";
 const PROOFS = "proofs";
@@ -24,6 +25,8 @@ const ORDER_FUNDS = "order_funds";
 const ORDER_FUNDS_KEY = "by-order";
 const SWAP_META = "swap_meta";
 const SWAP_META_KEY = "by-swap";
+/** One blob per swap: the frozen payment destination (PII, store-only). */
+const INSTRUCTIONS = "instructions";
 /** One blob per order: the projection is rebuilt from L1-SOCIAL, which cannot
  *  carry an engine-intake order (the web has no P2P_SOCIAL_URL), so without
  *  this every open ad vanishes on an engine restart. */
@@ -42,6 +45,8 @@ export class BlobSettlementStore implements SettlementStore {
   /** orderId → the latest persisted order (engine-intake orders survive a rebuild). */
   private persistedOrders: Map<string, P2pOrder> | null = null;
   private ordersLoading: Promise<Map<string, P2pOrder>> | null = null;
+  /** swapId → in-flight instruction freeze (serializes first-write-wins). */
+  private readonly instructionLocks = new Map<string, Promise<PaymentInstructions>>();
 
   constructor(
     private readonly blobs: BlobStore,
@@ -204,6 +209,54 @@ export class BlobSettlementStore implements SettlementStore {
     const rows = await this.projection.listSwaps(limit);
     const merged = await Promise.all(rows.map((e) => this.withReceive(e)));
     return merged.filter((e): e is P2pSwapEvent => !!e);
+  }
+  async listSwapsByStatus(
+    statuses: readonly string[],
+    limit?: number,
+    before?: SwapCursor,
+  ): Promise<P2pSwapEvent[]> {
+    const rows = await this.projection.listSwapsByStatus(statuses, limit, before);
+    const merged = await Promise.all(rows.map((e) => this.withReceive(e)));
+    return merged.filter((e): e is P2pSwapEvent => !!e);
+  }
+  async getSwapInstructions(swapId: string): Promise<PaymentInstructions | null> {
+    // No catch: a storage/decrypt failure must surface, never look like "no
+    // snapshot" (the route would otherwise fall back to the current profile).
+    const saved = await this.blobs.get(INSTRUCTIONS, swapId);
+    // `null` is the only "absent" signal; any object then goes through the
+    // snapshot validator (a primitive cannot get here — the backends reject it).
+    if (saved === null) return null;
+    if (!isPaymentInstructions(saved))
+      throw new Error(`invalid payment instructions for ${swapId}`);
+    return saved;
+  }
+  async putSwapInstructions(swapId: string, instructions: PaymentInstructions): Promise<PaymentInstructions> {
+    if (!isPaymentInstructions(instructions))
+      throw new Error("refusing to store invalid payment instructions");
+    // Blob writes have no compare-and-set. The engine is a singleton in blob
+    // mode, so serializing per swap in-process is enough for first-write-wins.
+    const prior = this.instructionLocks.get(swapId);
+    const run = (async () => {
+      if (prior) await prior.catch(() => undefined);
+      const existing = await this.getSwapInstructions(swapId);
+      if (existing) return existing;
+      // The projection is also first-write-wins and is the only copy available
+      // if a previous blob write failed after it was updated. Persist the
+      // value it actually froze (which may be an older candidate) — never the
+      // caller's new candidate, which could re-point an in-flight payment.
+      const stored = await this.projection.putSwapInstructions(
+        swapId,
+        instructions,
+      );
+      await this.blobs.put(INSTRUCTIONS, swapId, stored);
+      return stored;
+    })();
+    this.instructionLocks.set(swapId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.instructionLocks.get(swapId) === run) this.instructionLocks.delete(swapId);
+    }
   }
   async listSwapsForDid(did: string, limit?: number): Promise<P2pSwapEvent[]> {
     const rows = await this.projection.listSwapsForDid(did, limit);

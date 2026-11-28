@@ -70,6 +70,20 @@ vm_jump() { echo "${REGION_SSH_JUMP[$1]:-}"; }
 ssh_jump_opts() { local j; j="$(vm_jump "$1")"; [ -n "$j" ] && printf ' -J %s' "$j"; return 0; }
 domain()  { echo "${REGION_DOMAIN[$1]}"; }
 
+# Release manifest written by deploy/tag.sh and exported by deploy/deploy.sh:
+# role -> image ID. When set, every image that reaches a host must resolve to
+# exactly that ID (the release train always sets it; a manual region run does
+# not inherit a stale manifest from a previous build).
+RELEASE_MANIFEST="${RELEASE_MANIFEST:-}"
+manifest_image_id() {
+  local role="$1"
+  [ -n "$RELEASE_MANIFEST" ] && [ -f "$RELEASE_MANIFEST" ] || return 0
+  node -e '
+const j = require(process.argv[1]);
+process.stdout.write(String(((j.images || {})[process.argv[2]] || {}).id || ""));
+' "$RELEASE_MANIFEST" "$role" 2>/dev/null || true
+}
+
 # The single shared P2P engine runs on P2P_REGION (region.conf); every other
 # region's /p2p/* proxies to its domain. Resolved once here.
 P2P_DOMAIN="${P2P_DOMAIN:-$(domain "$P2P_REGION")}"
@@ -106,22 +120,66 @@ EOF
   [ -z "$busy" ] || { echo -e "${RED}  port :$WEB_PORT is held by a foreign process/container on the VM${NC}"; exit 1; }
 }
 
+# Everything a region VM executes: the compose files it runs and the two
+# schema files they mount. Nothing else is copied — in particular the Android
+# signing material under webapp/ (release.keystore, keystore.properties) must
+# never leave the build host. An allowlist, not a deny list, so a new file
+# cannot become a deployment input by accident.
+stage_deployment_inputs() {
+  local stage="$1"
+  mkdir -p "$stage/deploy" "$stage/services/asset-issuer" "$stage/services/p2p-engine"
+  rsync -a \
+    --exclude env --exclude .image \
+    "${SCRIPT_DIR}/" "$stage/deploy/"
+  cp -f "${PROJECT_DIR}/services/asset-issuer/schema.sql" "$stage/services/asset-issuer/schema.sql"
+  cp -f "${PROJECT_DIR}/services/p2p-engine/schema.sql" "$stage/services/p2p-engine/schema.sql"
+}
+
+# Refuse to transfer anything that looks like key/secret material. This is a
+# second line of defence behind the allowlist above; a failed check aborts the
+# deploy instead of silently copying it to another host.
+verify_deployment_inputs() {
+  local stage="$1" forbidden
+  forbidden="$(find "$stage" -type f \( \
+    -name '*.keystore' -o -name '*.jks' -o -name '*.p12' -o -name '*.pfx' \
+    -o -name 'keystore.properties' -o -name '*.pem' -o -name '*.key' \
+    -o -name '.env' -o -name '.env.*' -o -name 'id_rsa*' -o -name 'id_ed25519*' \
+  \) -print)"
+  if [ -n "$forbidden" ]; then
+    echo -e "${RED}refusing to sync secret/key material:${NC}" >&2
+    printf '%s\n' "$forbidden" >&2
+    return 1
+  fi
+  # The two compose stacks mount these; a missing one would start a broken
+  # stack on the VM after the old tree was deleted.
+  [ -f "$stage/services/asset-issuer/schema.sql" ] || {
+    echo -e "${RED}missing services/asset-issuer/schema.sql in deployment inputs${NC}" >&2
+    return 1
+  }
+  [ -f "$stage/services/p2p-engine/schema.sql" ] || {
+    echo -e "${RED}missing services/p2p-engine/schema.sql in deployment inputs${NC}" >&2
+    return 1
+  }
+}
+
 sync_repo() {
-  local r="$1"
-  echo -e "${GREEN}--- Syncing repo → $(vm_ip "$r"):$REMOTE_REPO ---${NC}"
+  local r="$1" stage
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/wallet-deploy.XXXXXX")"
+  echo -e "${GREEN}--- Staging deployment inputs (allowlist) ---${NC}"
+  if ! stage_deployment_inputs "$stage" || ! verify_deployment_inputs "$stage"; then
+    rm -rf "$stage"
+    echo -e "${RED}could not stage deployment inputs${NC}" >&2
+    return 1
+  fi
+  echo -e "${GREEN}--- Syncing deployment inputs → $(vm_ip "$r"):$REMOTE_REPO ---${NC}"
   ssh_run "$r" "mkdir -p $REMOTE_REPO"
   rsync -az --delete --no-owner --no-group \
     -e "ssh ${SSH_OPTS}$(ssh_jump_opts "$r") -i $(vm_key "$r")" \
-    --exclude node_modules --exclude '**/node_modules' --exclude .git \
-    --exclude web-build --exclude 'e2e/web-build' --exclude 'e2e/demo-output' \
-    --exclude 'expo-app/.expo' --exclude deploy/.image --exclude '*.log' \
-    --exclude test-results --exclude playwright-report --exclude logs \
-    --exclude '.env' --exclude 'deploy/env' \
-    --exclude out --exclude 'expo-app/dist' --exclude 'expo-app/android' \
-    --exclude 'expo-app/ios' --exclude 'webapp/android' --exclude 'webapp/dist' \
-    --exclude '*.apk' --exclude '*.aab' --exclude '.gradle' \
-    --exclude docs --exclude e2e \
-    "${PROJECT_DIR}/" "$(vm_user "$r")@$(vm_ip "$r"):$REMOTE_REPO/"
+    --exclude deploy/env --exclude .image \
+    "$stage/" "$(vm_user "$r")@$(vm_ip "$r")":$REMOTE_REPO/
+  local sync_status=$?
+  rm -rf "$stage"
+  [ "$sync_status" = 0 ] || return "$sync_status"
   # legacy rename /srv/bapp (or /home/<user>/bapp) → the resolved REMOTE_REPO:
   # drop the old default dir only after the new one has the tree, and never
   # when REMOTE_REPO was overridden to stay where it is
@@ -138,9 +196,20 @@ EOF
 
 ensure_image() {
   local r="$1"
+  local expected; expected="$(manifest_image_id web)"
   echo -e "${GREEN}--- Image for $(vm_ip "$r") ---${NC}"
   if [ -n "$APP_IMAGE" ]; then
-    ssh_run "$r" "docker pull $APP_IMAGE"
+    ssh_run "$r" "IMAGE_REF=$APP_IMAGE EXPECTED_ID=$expected bash -s" <<'EOF'
+set -e
+docker pull "$IMAGE_REF" >/dev/null
+if [ -n "$EXPECTED_ID" ]; then
+  actual="$(docker inspect --format '{{.Id}}' "$IMAGE_REF" 2>/dev/null || true)"
+  [ "$actual" = "$EXPECTED_ID" ] || {
+    echo "refusing: $IMAGE_REF is '${actual:-<missing>}', manifest expects $EXPECTED_ID" >&2
+    exit 1
+  }
+fi
+EOF
   else
     local tar="${SCRIPT_DIR}/.image/wallet-web.latest.tar"
     if [ ! -f "$tar" ]; then
@@ -149,7 +218,17 @@ ensure_image() {
     fi
     ssh_run "$r" "mkdir -p $REMOTE_REPO/.image"
     scp ${SSH_OPTS}$(ssh_jump_opts "$r") -i "$(vm_key "$r")" "$tar" "$(vm_user "$r")@$(vm_ip "$r"):$REMOTE_REPO/.image/wallet-web.latest.tar"
-    ssh_run "$r" "docker load -i $REMOTE_REPO/.image/wallet-web.latest.tar"
+    ssh_run "$r" "IMAGE_REF=wallet-web:latest EXPECTED_ID=$expected TAR=$REMOTE_REPO/.image/wallet-web.latest.tar bash -s" <<'EOF'
+set -e
+docker load -i "$TAR" >/dev/null
+if [ -n "$EXPECTED_ID" ]; then
+  actual="$(docker inspect --format '{{.Id}}' "$IMAGE_REF" 2>/dev/null || true)"
+  [ "$actual" = "$EXPECTED_ID" ] || {
+    echo "refusing: $IMAGE_REF is '${actual:-<missing>}', manifest expects $EXPECTED_ID" >&2
+    exit 1
+  }
+fi
+EOF
   fi
 }
 
@@ -219,20 +298,29 @@ p2p_up() {
   fi
 
   echo -e "${GREEN}--- P2P engine up on $(vm_ip "$r") (:$P2P_PORT) ---${NC}"
-  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r P2P_PORT=$P2P_PORT P2P_IMAGE=$P2P_IMAGE P2P_COMPOSE=${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml} bash -s" <<'EOF'
+  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r P2P_PORT=$P2P_PORT P2P_IMAGE=$P2P_IMAGE P2P_IMAGE_ID=$(manifest_image_id p2p) P2P_COMPOSE=${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml} bash -s" <<'EOF'
 set -e
 cd "$REMOTE_REPO"
 COMPOSE="docker compose --env-file deploy/env/.env.p2p.$REGION -f ${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml}"
-# image: registry pull, else the docker-save tar tag.sh built — never build on the VM
-if [ -n "$P2P_IMAGE" ] && docker pull "$P2P_IMAGE" >/dev/null 2>&1; then
-  echo "image: $P2P_IMAGE (registry pull)"
+# image: registry pull, else the docker-save tar tag.sh built — never build on the VM.
+# A failed pull of an explicitly requested tag must NOT fall through to a stale
+# tar and relabel it as that version.
+if [ -n "$P2P_IMAGE" ]; then
+  docker pull "$P2P_IMAGE" >/dev/null
+  IMAGE_REF="$P2P_IMAGE"
 elif [ -f .image/wallet-p2p-engine.latest.tar ]; then
   docker load -i .image/wallet-p2p-engine.latest.tar >/dev/null
-  [ -n "$P2P_IMAGE" ] && docker tag wallet-p2p-engine:latest "$P2P_IMAGE"
-  echo "image: wallet-p2p-engine:latest (tar)"
+  IMAGE_REF="wallet-p2p-engine:latest"
 else
   echo "p2p engine image unavailable: pull of '$P2P_IMAGE' failed and no .image/wallet-p2p-engine.latest.tar" >&2
   exit 1
+fi
+if [ -n "$P2P_IMAGE_ID" ]; then
+  actual="$(docker inspect --format '{{.Id}}' "$IMAGE_REF" 2>/dev/null || true)"
+  [ "$actual" = "$P2P_IMAGE_ID" ] || {
+    echo "refusing: $IMAGE_REF is '${actual:-<missing>}', manifest expects $P2P_IMAGE_ID" >&2
+    exit 1
+  }
 fi
 $COMPOSE up -d --no-build
 for i in $(seq 1 30); do
@@ -283,20 +371,29 @@ issuer_up() {
   fi
 
   echo -e "${GREEN}--- Asset issuer up on $(vm_ip "$r") (:$ASSET_ISSUER_PORT) ---${NC}"
-  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r ASSET_ISSUER_PORT=$ASSET_ISSUER_PORT ASSET_ISSUER_IMAGE=$ASSET_ISSUER_IMAGE ASSET_ISSUER_COMPOSE=${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml} bash -s" <<'EOF'
+  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r ASSET_ISSUER_PORT=$ASSET_ISSUER_PORT ASSET_ISSUER_IMAGE=$ASSET_ISSUER_IMAGE ASSET_ISSUER_IMAGE_ID=$(manifest_image_id issuer) ASSET_ISSUER_COMPOSE=${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml} bash -s" <<'EOF'
 set -e
 cd "$REMOTE_REPO"
 COMPOSE="docker compose --env-file deploy/env/.env.issuer.$REGION -f ${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml}"
-# image: registry pull, else the docker-save tar tag.sh built — never build on the VM
-if [ -n "$ASSET_ISSUER_IMAGE" ] && docker pull "$ASSET_ISSUER_IMAGE" >/dev/null 2>&1; then
-  echo "image: $ASSET_ISSUER_IMAGE (registry pull)"
+# image: registry pull, else the docker-save tar tag.sh built — never build on the VM.
+# A failed pull of an explicitly requested tag must NOT fall through to a stale
+# tar and relabel it as that version (the ledger's image must be the reviewed one).
+if [ -n "$ASSET_ISSUER_IMAGE" ]; then
+  docker pull "$ASSET_ISSUER_IMAGE" >/dev/null
+  IMAGE_REF="$ASSET_ISSUER_IMAGE"
 elif [ -f .image/wallet-asset-issuer.latest.tar ]; then
   docker load -i .image/wallet-asset-issuer.latest.tar >/dev/null
-  [ -n "$ASSET_ISSUER_IMAGE" ] && docker tag wallet-asset-issuer:latest "$ASSET_ISSUER_IMAGE"
-  echo "image: wallet-asset-issuer:latest (tar)"
+  IMAGE_REF="wallet-asset-issuer:latest"
 else
   echo "asset issuer image unavailable: pull of '$ASSET_ISSUER_IMAGE' failed and no .image/wallet-asset-issuer.latest.tar" >&2
   exit 1
+fi
+if [ -n "$ASSET_ISSUER_IMAGE_ID" ]; then
+  actual="$(docker inspect --format '{{.Id}}' "$IMAGE_REF" 2>/dev/null || true)"
+  [ "$actual" = "$ASSET_ISSUER_IMAGE_ID" ] || {
+    echo "refusing: $IMAGE_REF is '${actual:-<missing>}', manifest expects $ASSET_ISSUER_IMAGE_ID" >&2
+    exit 1
+  }
 fi
 # The Postgres init dir only runs on a FRESH volume, so an existing ledger would
 # miss new tables/columns (deposit_addresses, redeem_*). schema.sql is
@@ -319,15 +416,39 @@ if ! $COMPOSE exec -T db psql -v ON_ERROR_STOP=1 -U asset_issuer -d asset_issuer
 fi
 echo "schema: applied"
 $COMPOSE up -d --no-build
+issuer_ok=0
 for i in $(seq 1 30); do
   if curl -sf -o /dev/null "http://127.0.0.1:$ASSET_ISSUER_PORT/health" 2>/dev/null; then
     echo "asset issuer ok"
-    exit 0
+    issuer_ok=1
+    break
   fi
   sleep 2
 done
-echo "asset issuer NOT responding on :$ASSET_ISSUER_PORT" >&2
-$COMPOSE logs --tail=40 --no-color 2>/dev/null | tail -40
+if [ "$issuer_ok" != 1 ]; then
+  echo "asset issuer NOT responding on :$ASSET_ISSUER_PORT" >&2
+  $COMPOSE logs --tail=40 --no-color 2>/dev/null | tail -40
+  exit 1
+fi
+# Settlement runs in the worker, not the HTTP process: an answering /health does
+# not prove deposits/mints/releases are moving. Wait for the worker's own
+# healthcheck (fresh heartbeat AND ok=true) before declaring the stack green.
+worker="wallet-asset-issuer-$REGION-worker"
+for i in $(seq 1 60); do
+  status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$worker" 2>/dev/null || true)"
+  if [ "$status" = "healthy" ]; then
+    echo "asset issuer worker ok"
+    exit 0
+  fi
+  if [ "$status" = "unhealthy" ] || [ "$status" = "exited" ] || [ "$status" = "dead" ]; then
+    echo "asset issuer worker is $status" >&2
+    docker logs --tail=60 "$worker" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 5
+done
+echo "asset issuer worker did not become healthy" >&2
+docker logs --tail=60 "$worker" 2>/dev/null || true
 exit 1
 EOF
   # route /issuer/* to the issuer (idempotent vhost rewrite + reload)
@@ -693,7 +814,7 @@ if [ -f "deploy/env/.env.issuer.$REGION" ]; then
   docker compose --env-file "deploy/env/.env.issuer.$REGION" -f ${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml} down 2>/dev/null || true
 fi
 docker rm -f "wallet-p2p-$REGION-engine" "wallet-p2p-$REGION-db" >/dev/null 2>&1 || true
-docker rm -f "wallet-asset-issuer-$REGION" "wallet-asset-issuer-$REGION-db" >/dev/null 2>&1 || true
+docker rm -f "wallet-asset-issuer-$REGION" "wallet-asset-issuer-$REGION-db" "wallet-asset-issuer-$REGION-worker" >/dev/null 2>&1 || true
 docker rm -f "bapp-$REGION-web" >/dev/null 2>&1 || true
 echo "issuer DB volume kept (ledger is not rebuildable)"
 EOF
