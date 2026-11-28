@@ -1,9 +1,10 @@
 import * as React from 'react';
-import { View, Text, TextInput, TouchableOpacity } from 'react-native';
+import { View, Text, TouchableOpacity } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useRouter } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import { useWallet } from '@/state/wallet';
+import PasswordInput from '@/components/PasswordInput';
 import { WalletIcon } from '@/components/Icons';
 import { showAlert } from '@/utils/alert';
 import { MONO_FONT } from '@/constants/fonts';
@@ -89,17 +90,17 @@ export default function WalletUnlock({ subtitle, fullScreen = true, testID }: Wa
             </TouchableOpacity>
           )}
           {deviceUnlock && <Text style={s.orLabel}>{t('wallet.orPassword')}</Text>}
-          <TextInput
-            style={s.unlockInput}
+          <PasswordInput
+            containerStyle={s.unlockInput}
+            inputStyle={s.unlockInputText}
             value={unlockPwd}
             onChangeText={setUnlockPwd}
             placeholder={t('wallet.passwordPlaceholder')}
             placeholderTextColor={s.placeholder.color}
-            secureTextEntry
-            autoCapitalize="none"
             returnKeyType="go"
             onSubmitEditing={handleUnlock}
             testID="wallet-password-input"
+            toggleTestID="wallet-password-toggle"
           />
           <TouchableOpacity
             style={[s.primaryBtn, unlocking && s.btnDisabled]}
@@ -136,7 +137,8 @@ const s = StyleSheet.create((theme) => ({
   lockedTitle: { fontSize: 20, fontWeight: '700', color: theme.colors.text.primary, marginBottom: 8, marginTop: 12 },
   lockedSub: { fontSize: 14, color: theme.colors.text.secondary, textAlign: 'center', marginBottom: 24, lineHeight: 20 },
   walletLabel: { fontSize: 13, color: theme.colors.text.secondary, marginBottom: 12, fontFamily: MONO_FONT },
-  unlockInput: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.groupped.surface, color: theme.colors.text.primary, padding: 12, fontSize: 15, width: '100%', maxWidth: 280, marginBottom: 12 },
+  unlockInput: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.groupped.surface, padding: 12, width: '100%', maxWidth: 280, marginBottom: 12 },
+  unlockInputText: { color: theme.colors.text.primary, fontSize: 15 },
   placeholder: { color: theme.colors.text.secondary },
   orLabel: { fontSize: 12, color: theme.colors.text.secondary, marginTop: 16, marginBottom: 8 },
   primaryBtn: { backgroundColor: theme.colors.primary, borderRadius: 10, paddingVertical: 15, paddingHorizontal: 32, alignItems: 'center', marginTop: 8, width: '100%', maxWidth: 280 },

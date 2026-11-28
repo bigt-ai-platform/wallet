@@ -16,6 +16,8 @@ import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 
 import { useWallet } from "@/state/wallet";
+import PasswordInput from "@/components/PasswordInput";
+import { passwordStrength, validatePasswordChange } from "@/lib/passwordPolicy";
 import { allKeys as allWalletKeys, needsEthereumKey, needsPostQuantumKey, withKey } from "@/lib/walletKeys";
 import { addressFromPrivateKey } from "@/lib/eth/address";
 import { saveWalletFileToDevice } from "@/services/walletFile";
@@ -87,6 +89,14 @@ export default function KeysScreen() {
   const [unlockPassword, setUnlockPassword] = useState("");
   const [isUnlocking, setIsUnlocking] = useState(false);
 
+  // State for changing the encryption password of the unlocked wallet
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [changePwdError, setChangePwdError] = useState("");
+  const [isChangingPwd, setIsChangingPwd] = useState(false);
+
   // State for import private key flow
   const [importStep, setImportStep] = useState<ImportKeyStep>("idle");
   const [importKind, setImportKind] = useState<"PQ" | "EC">("PQ");
@@ -105,6 +115,8 @@ export default function KeysScreen() {
   // The saved wallet has no password (plain JSON) — the done state must not
   // claim it was encrypted.
   const [savedPlain, setSavedPlain] = useState(false);
+
+  const newPwdStrength = passwordStrength(newPassword);
 
   // Create a new wallet
   const handleCreateWallet = useCallback(async () => {
@@ -277,6 +289,12 @@ export default function KeysScreen() {
     setOldWalletPassword("");
     setUnlockPassword("");
     setIsUnlocking(false);
+    setChangePwdOpen(false);
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmNewPassword("");
+    setChangePwdError("");
+    setIsChangingPwd(false);
     setSavedPlain(false);
   }, []);
 
@@ -302,6 +320,59 @@ export default function KeysScreen() {
       setIsUnlocking(false);
     }
   }, [unlockPassword, unlockWallet, t]);
+
+  /**
+   * Re-encrypt the unlocked wallet with a new password.
+   *
+   * The current password is verified by decrypting the stored file through the
+   * normal unlock path (so a wrong current password cannot overwrite it), then
+   * the decrypted wallet is re-encrypted and stored with the new password. The
+   * remembered device unlock is refreshed by storeEncryptedWallet.
+   */
+  const handleChangePassword = useCallback(async () => {
+    setChangePwdError("");
+    const invalid = validatePasswordChange(currentPassword, newPassword, confirmNewPassword);
+    if (invalid) {
+      setChangePwdError(t(invalid));
+      return;
+    }
+    if (!getUnlockedWallet()) {
+      setChangePwdError(t("wallet.unlockFirst"));
+      return;
+    }
+
+    setIsChangingPwd(true);
+    let unlocked: WalletFile;
+    try {
+      unlocked = await unlockWallet(currentPassword);
+    } catch {
+      setChangePwdError(t("keys.errWrongCurrentPassword"));
+      setIsChangingPwd(false);
+      return;
+    }
+
+    try {
+      const encryptedContent = await saveKeyToFile(unlocked, newPassword);
+      await storeEncryptedWallet(encryptedContent, unlocked.wallet.address, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setChangePwdOpen(false);
+      Alert.alert(t("keys.passwordChanged"), t("keys.passwordChangedDesc"));
+    } catch (error) {
+      setChangePwdError(t("keys.errSave", { message: (error as Error).message }));
+    } finally {
+      setIsChangingPwd(false);
+    }
+  }, [
+    confirmNewPassword,
+    currentPassword,
+    getUnlockedWallet,
+    newPassword,
+    storeEncryptedWallet,
+    t,
+    unlockWallet,
+  ]);
 
   // Start load from file flow
   const handleLoadFromFile = useCallback(async () => {
@@ -679,14 +750,13 @@ export default function KeysScreen() {
             <>
               <View style={styles.inputGroup}>
                 <Text style={styles.inputLabel}>{t("keys.password")}</Text>
-                <TextInput
-                  style={styles.input}
+                <PasswordInput
+                  containerStyle={styles.input}
+                  inputStyle={styles.passwordText}
                   value={unlockPassword}
                   onChangeText={setUnlockPassword}
-                  secureTextEntry
-                  autoCapitalize="none"
-                  autoCorrect={false}
                   placeholder={t("wallet.passwordPlaceholder")}
+                  testID="keys-unlock-password"
                 />
               </View>
 
@@ -759,6 +829,98 @@ export default function KeysScreen() {
                     {addingKey === 'bigt-ai' ? t('keys.adding') : t('keys.addPqKey')}
                   </Text>
                 </TouchableOpacity>
+              ) : null}
+              {getPassword() ? (
+                changePwdOpen ? (
+                  <View style={styles.changePwdBox} testID="keys-change-password-form">
+                    <Text style={styles.inputLabel}>{t('keys.currentPassword')}</Text>
+                    <PasswordInput
+                      containerStyle={styles.input}
+                      inputStyle={styles.passwordText}
+                      value={currentPassword}
+                      onChangeText={setCurrentPassword}
+                      placeholder={t('wallet.passwordPlaceholder')}
+                      testID="keys-current-password"
+                    />
+                    <Text style={[styles.inputLabel, styles.changePwdSpaced]}>{t('keys.newPassword')}</Text>
+                    <PasswordInput
+                      containerStyle={styles.input}
+                      inputStyle={styles.passwordText}
+                      value={newPassword}
+                      onChangeText={setNewPassword}
+                      placeholder={t('keys.enterPassword')}
+                      testID="keys-new-password-change"
+                    />
+                    {newPassword ? (
+                      <Text
+                        style={[
+                          styles.passwordStrength,
+                          newPwdStrength === 'weak' ? styles.passwordStrengthWeak : null,
+                          newPwdStrength === 'strong' ? styles.passwordStrengthStrong : null,
+                        ]}
+                        testID="keys-new-password-strength"
+                      >
+                        {t(
+                          newPwdStrength === 'strong'
+                            ? 'keys.passwordStrengthStrong'
+                            : newPwdStrength === 'ok'
+                              ? 'keys.passwordStrengthOk'
+                              : 'keys.passwordStrengthWeak',
+                        )}
+                      </Text>
+                    ) : null}
+                    <Text style={[styles.inputLabel, styles.changePwdSpaced]}>{t('keys.confirmPassword')}</Text>
+                    <PasswordInput
+                      containerStyle={styles.input}
+                      inputStyle={styles.passwordText}
+                      value={confirmNewPassword}
+                      onChangeText={setConfirmNewPassword}
+                      placeholder={t('keys.confirmPassword2')}
+                      testID="keys-confirm-new-password"
+                    />
+                    <Text style={styles.passwordHint}>{t('keys.passwordHint')}</Text>
+                    {changePwdError ? (
+                      <Text style={styles.error} testID="keys-change-password-error">{changePwdError}</Text>
+                    ) : null}
+                    <View style={styles.buttonRow}>
+                      <TouchableOpacity
+                        style={[styles.button, styles.buttonPrimary, styles.buttonFlex]}
+                        onPress={() => void handleChangePassword()}
+                        disabled={isChangingPwd}
+                        testID="keys-change-password-save"
+                      >
+                        <Text style={[styles.buttonText, styles.buttonTextPrimary]}>
+                          {isChangingPwd ? t('keys.saving') : t('keys.changePassword')}
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.button, styles.buttonFlex]}
+                        onPress={() => {
+                          setChangePwdOpen(false);
+                          setCurrentPassword('');
+                          setNewPassword('');
+                          setConfirmNewPassword('');
+                          setChangePwdError('');
+                        }}
+                        disabled={isChangingPwd}
+                        testID="keys-change-password-cancel"
+                      >
+                        <Text style={[styles.buttonText, styles.buttonTextPrimary]}>{t('keys.cancel')}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : (
+                  <TouchableOpacity
+                    style={[styles.button]}
+                    onPress={() => {
+                      setChangePwdOpen(true);
+                      setChangePwdError('');
+                    }}
+                    testID="keys-change-password"
+                  >
+                    <Text style={[styles.buttonText, styles.buttonTextPrimary]}>{t('keys.changePassword')}</Text>
+                  </TouchableOpacity>
+                )
               ) : null}
               <TouchableOpacity style={[styles.button, styles.buttonPrimary]} onPress={lockWallet}>
                 <Text style={[styles.buttonText, styles.buttonTextPrimary]}>{t('keys.lock')}</Text>
@@ -867,29 +1029,31 @@ export default function KeysScreen() {
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.password")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={password}
           onChangeText={setPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.enterPassword")}
+          testID="keys-new-password"
         />
       </View>
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.confirmPassword")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={confirmPassword}
           onChangeText={setConfirmPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.confirmPassword2")}
+          testID="keys-confirm-password"
         />
       </View>
+
+      {password ? (
+        <Text style={styles.passwordHint}>{t("keys.passwordHint")}</Text>
+      ) : null}
 
       {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
 
@@ -1003,27 +1167,25 @@ export default function KeysScreen() {
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.password")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={password}
           onChangeText={setPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.enterPassword")}
+          testID="keys-import-password"
         />
       </View>
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.confirmPassword")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={confirmPassword}
           onChangeText={setConfirmPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.confirmPassword2")}
+          testID="keys-import-confirm-password"
         />
       </View>
 
@@ -1063,14 +1225,13 @@ export default function KeysScreen() {
       {!isPlain && (
         <View style={styles.inputGroup}>
           <Text style={styles.inputLabel}>{t("keys.password")}</Text>
-          <TextInput
-            style={styles.input}
+          <PasswordInput
+            containerStyle={styles.input}
+            inputStyle={styles.passwordText}
             value={loadFilePassword}
             onChangeText={setLoadFilePassword}
-            secureTextEntry
-            autoCapitalize="none"
-            autoCorrect={false}
             placeholder={t("wallet.passwordPlaceholder")}
+            testID="keys-load-file-password"
           />
         </View>
       )}
@@ -1109,14 +1270,13 @@ export default function KeysScreen() {
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.oldWalletPassword")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={oldWalletPassword}
           onChangeText={setOldWalletPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.oldPwPh")}
+          testID="keys-old-wallet-password"
         />
       </View>
 
@@ -1164,29 +1324,31 @@ export default function KeysScreen() {
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.password")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={password}
           onChangeText={setPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.enterPassword")}
+          testID="keys-old-new-password"
         />
       </View>
 
       <View style={styles.inputGroup}>
         <Text style={styles.inputLabel}>{t("keys.confirmPassword")}</Text>
-        <TextInput
-          style={styles.input}
+        <PasswordInput
+          containerStyle={styles.input}
+          inputStyle={styles.passwordText}
           value={confirmPassword}
           onChangeText={setConfirmPassword}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
           placeholder={t("keys.confirmPassword2")}
+          testID="keys-old-confirm-password"
         />
       </View>
+
+      {password ? (
+        <Text style={styles.passwordHint}>{t("keys.passwordHint")}</Text>
+      ) : null}
 
       {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
 
@@ -1369,6 +1531,40 @@ const styles = StyleSheet.create((theme) => ({
     borderRadius: theme.borderRadius.md,
     padding: theme.margins.md,
     fontSize: 14,
+  },
+  passwordText: {
+    color: theme.colors.text.primary,
+    fontSize: 14,
+  },
+  passwordHint: {
+    fontSize: 12,
+    color: theme.colors.text.secondary,
+    marginTop: 6,
+    marginBottom: theme.margins.sm,
+    lineHeight: 17,
+  },
+  passwordStrength: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 6,
+    color: theme.colors.text.secondary,
+  },
+  passwordStrengthWeak: {
+    color: theme.colors.error,
+  },
+  passwordStrengthStrong: {
+    color: theme.colors.positive,
+  },
+  changePwdBox: {
+    marginTop: theme.margins.md,
+    padding: theme.margins.md,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: theme.borderRadius.md,
+    backgroundColor: theme.colors.groupped.surface,
+  },
+  changePwdSpaced: {
+    marginTop: theme.margins.md,
   },
   inputMultiline: {
     minHeight: 80,

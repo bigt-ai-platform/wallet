@@ -1,8 +1,9 @@
 import * as React from 'react';
-import { ActivityIndicator, Modal, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Modal, Text, TouchableOpacity, View } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useTranslation } from 'react-i18next';
 import { useWallet } from '@/state/wallet';
+import PasswordInput from '@/components/PasswordInput';
 import { confirmWithDeviceUnlock, isDeviceUnlockSupported } from '@/services/deviceAuth';
 import { confirmWithPlatformAuthenticator } from '@/services/webAuthn';
 import { E2E_AUTOCONFIRM } from '@/constants/app';
@@ -204,8 +205,9 @@ export function TransactionConfirmProvider({ children }: { children: React.React
               </View>
             ) : (
               <>
-                <TextInput
-                  style={s.input}
+                <PasswordInput
+                  containerStyle={s.input}
+                  inputStyle={s.inputText}
                   value={pwd}
                   onChangeText={(v) => {
                     setPwd(v);
@@ -213,10 +215,10 @@ export function TransactionConfirmProvider({ children }: { children: React.React
                   }}
                   placeholder={t('wallet.passwordPlaceholder')}
                   placeholderTextColor={theme.colors.text.secondary}
-                  secureTextEntry
                   autoFocus
                   onSubmitEditing={submit}
                   testID="confirm-password"
+                  toggleTestID="confirm-password-toggle"
                 />
                 {wrong ? <Text style={s.error}>{t('wallet.wrongPassword')}</Text> : null}
                 <View style={s.row}>
@@ -257,10 +259,12 @@ const s = StyleSheet.create((theme) => ({
     borderColor: theme.colors.border,
     borderRadius: 8,
     backgroundColor: theme.colors.groupped.background,
-    color: theme.colors.text.primary,
     padding: 12,
-    fontSize: 15,
     marginTop: 14,
+  },
+  inputText: {
+    color: theme.colors.text.primary,
+    fontSize: 15,
   },
   error: { color: theme.colors.error, fontSize: 12, marginTop: 8 },
   row: { flexDirection: 'row', gap: 10, marginTop: 16 },

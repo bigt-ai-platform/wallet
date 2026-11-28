@@ -32,6 +32,8 @@ export const HomeIcon = makeIcon('M3 10.5L12 3l9 7.5M5 9.7V21h14V9.7M10 21v-6h4v
 export const BellIcon = makeIcon('M18 8a6 6 0 10-12 0c0 7-3 8-3 8h18s-3-1-3-8M10 21h4');
 export const SwapIcon = makeIcon('M7 4v12m0 0l-3-3m3 3l3-3M17 20V8m0 0l3 3m-3-3l-3 3');
 export const BlocksIcon = makeIcon('M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5');
+export const EyeIcon = makeIcon('M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M15 12a3 3 0 11-6 0 3 3 0 016 0z');
+export const EyeOffIcon = makeIcon('M17.94 17.94A10.07 10.07 0 0112 20C5 20 1 12 1 12a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24M1 1l22 22');
 
 export const CopyIcon: React.FC<IconProps> = ({ size = 22, color = 'currentColor', ...props }) => (
   <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
