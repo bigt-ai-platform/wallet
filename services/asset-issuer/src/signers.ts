@@ -267,4 +267,22 @@ export class CommandTreasury implements Treasury {
     }));
     return { txHash: requireString(response.txHash, 'txHash') };
   }
+
+  async mintWrapped(
+    assetId: string,
+    destination: string,
+    externalRaw: string,
+    context?: { operationId: string },
+  ): Promise<{ txHash: string }> {
+    const response = parseJsonOutput(await this.runner(this.command, {
+      op: 'treasury-mint',
+      assetId,
+      destination,
+      externalRaw,
+      // The HSM/MPC adapter must dedupe on operationId: a retried wrap returns
+      // the original mint transaction instead of minting supply twice.
+      ...(context ? { operationId: context.operationId } : {}),
+    }));
+    return { txHash: requireString(response.txHash, 'txHash') };
+  }
 }

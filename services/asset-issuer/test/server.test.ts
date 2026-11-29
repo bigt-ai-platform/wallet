@@ -613,10 +613,10 @@ describe('deposit page endpoints', () => {
     };
     expect(body.items).toHaveLength(2);
     expect(body.items[0]).toEqual({
-      hash: '0xBBB', amount: '2', status: 'failed',
+      hash: '0xBBB', amount: '2', status: 'failed', kind: 'deposit',
     });
     expect(body.items[1]).toEqual({
-      hash: '0xAAA', amount: '100', status: 'credited', creditedAt: '2026-01-01T00:05:00.000Z',
+      hash: '0xAAA', amount: '100', status: 'credited', kind: 'deposit', creditedAt: '2026-01-01T00:05:00.000Z',
     });
   });
 

@@ -1,8 +1,8 @@
 import * as React from 'react';
 import {
-  ActivityIndicator, Linking, ScrollView, Text, TextInput, TouchableOpacity, View,
+  ActivityIndicator, AppState, Linking, ScrollView, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import { StyleSheet } from 'react-native-unistyles';
 import * as Clipboard from 'expo-clipboard';
@@ -15,15 +15,21 @@ import {
 } from '@/services/redeemIntent';
 import { useTransactionConfirm } from '@/components/TransactionConfirm';
 import WalletUnlock from '@/components/WalletUnlock';
+import QrScannerModal from '@/components/QrScannerModal';
 import { httpService } from '@/services/http';
 import { payOnLayer1 } from '@/services/transaction';
 import { notifySystemMessage } from '@/services/systemMessages';
 import {
-  accountFromPrivateKey, FeeExceedsApprovalError, getErc20Balance, getIncomingNativeTransfers,
-  prepareTokenTransfer, sendTokenTransfer, type PreparedTransfer,
+  accountFromPrivateKey, FeeExceedsApprovalError, getBlockNumber, getErc20Balance,
+  getIncomingNativeTransfers, getNativeBalance, InsufficientNativeBalanceError,
+  InsufficientTokenBalanceError, prepareTokenTransfer, sendTokenTransfer,
+  TransferWouldFailError, type PreparedTransfer,
 } from '@/services/eth';
+import { listWithdrawals, recordWithdrawal } from '@/services/withdrawLocal';
+import { pendingOnChain, resolveDepositPayment, withdrawalChainId } from '@/lib/withdrawLocal';
 import {
   getBridgeDeposits, getBridgeSettings, getDepositAddress, getIssuerAssets,
+  IssuerHttpError, IssuerResponseError,
   type BridgeDeposit, type DepositAddress,
 } from '@/services/ethBridge';
 import { checkRedeemReadiness } from '@/lib/redeemReadiness';
@@ -33,8 +39,9 @@ import {
 } from '@/services/redeemFunding';
 import type { WalletAccountItem } from '@/types/api';
 import { getEthChain } from '@/services/ethRpc';
-import { formatUnits, parseUnits, shortAddress } from '@/lib/eth/units';
-import { isAddress, requireAddress, toChecksumAddress } from '@/lib/eth/address';
+import { formatUnits, parseUnits, shortAddress, toUnitString } from '@/lib/eth/units';
+import { isAddress, requireAddress, sameAddress, toChecksumAddress } from '@/lib/eth/address';
+import { planWithdrawScan } from '@/lib/eth/scan';
 import { DEPOSIT_ASSETS, findDepositAsset, type DepositNetwork } from '@/lib/depositAssets';
 import { MONO_FONT } from '@/constants/fonts';
 
@@ -48,6 +55,12 @@ import { MONO_FONT } from '@/constants/fonts';
  */
 
 type Step = 'coin' | 'network' | 'address';
+
+/** Deposit-history row plus direct-ETH confirmation progress (client-only). */
+type HistoryRow = BridgeDeposit & {
+  confirmations?: number;
+  requiredConfirmations?: number;
+};
 
 /** Navigation helper: the generated typed-route union lags behind new screens. */
 type RouteTarget = Parameters<ReturnType<typeof useRouter>['push']>[0];
@@ -98,10 +111,18 @@ export default function DepositScreen() {
   const [targetKey, setTargetKey] = React.useState('');
   const targetRequest = React.useRef(0);
   const [targetError, setTargetError] = React.useState('');
+  // A transient issuer failure can only be retried; "Open Settings" is for a
+  // missing/incorrect bridge configuration.
+  const [targetErrorKind, setTargetErrorKind] = React.useState<'config' | 'transient'>('config');
   const [loading, setLoading] = React.useState(false);
 
-  const [sourceBalance, setSourceBalance] = React.useState<bigint>(0n);
-  const [history, setHistory] = React.useState<BridgeDeposit[]>([]);
+  // null = the balance could not be read; never render it as zero.
+  const [sourceBalance, setSourceBalance] = React.useState<bigint | null>(null);
+  const [nativeBalance, setNativeBalance] = React.useState<bigint | null>(null);
+  const [history, setHistory] = React.useState<HistoryRow[]>([]);
+  const [historyIncomplete, setHistoryIncomplete] = React.useState(false);
+  const [historyError, setHistoryError] = React.useState('');
+  const [headBlock, setHeadBlock] = React.useState<number | null>(null);
 
   const [amount, setAmount] = React.useState('');
   const [sending, setSending] = React.useState(false);
@@ -113,6 +134,7 @@ export default function DepositScreen() {
   const [prepared, setPrepared] = React.useState<PreparedTransfer | null>(null);
   const [preparing, setPreparing] = React.useState(false);
   const [feeTick, setFeeTick] = React.useState(0);
+  const [wouldFail, setWouldFail] = React.useState('');
 
   const [redeemAmount, setRedeemAmount] = React.useState('');
   const [redeemDestination, setRedeemDestination] = React.useState('');
@@ -122,6 +144,7 @@ export default function DepositScreen() {
   const [pendingFundings, setPendingFundings] = React.useState<PendingRedemptionFunding[]>([]);
   const [redemptionAddress, setRedemptionAddress] = React.useState('');
   const [redeeming, setRedeeming] = React.useState(false);
+  const [redeemQrOpen, setRedeemQrOpen] = React.useState(false);
   const redeemInFlight = React.useRef(false);
   const [redeemError, setRedeemError] = React.useState('');
   const [redeemNotice, setRedeemNotice] = React.useState('');
@@ -132,7 +155,12 @@ export default function DepositScreen() {
   const networks = asset?.networks ?? [];
   // The wallet signs/reads on one configured EVM chain; a network on another
   // chain would show a contract that does not exist there.
-  const ethChainId = getEthChain().id;
+  const chain = getEthChain();
+  const ethChainId = chain.id;
+  // One in-flight EVM send per account: a pending withdrawal of this chain and
+  // this signing account blocks a new deposit payment until it resolves or is
+  // replaced. Another wallet's row must not block this one.
+  const pendingRows = pendingOnChain(listWithdrawals(), chain.chainId, account);
   // The address/QR is valid only for this exact beneficiary, asset and network.
   // A bridge deposit is attributed to the **L1** account (the issuer keys its
   // per-user address by that id); native ETH is paid to our own EVM account.
@@ -151,6 +179,7 @@ export default function DepositScreen() {
     setTarget(null);
     setTargetKey('');
     setTargetError('');
+    setTargetErrorKind('config');
     setLoading(false);
   }, []);
 
@@ -173,6 +202,7 @@ export default function DepositScreen() {
     setTarget(null);
     setTargetKey('');
     setTargetError('');
+    setTargetErrorKind('config');
     // Direct assets (native ETH) are paid to our own address; no issuer.
     if (network.direct) {
       if (!account || !isAddress(account)) {
@@ -195,18 +225,29 @@ export default function DepositScreen() {
         setTarget(null);
         setTargetKey('');
         setTargetError(t('deposit.notConfigured'));
+        setTargetErrorKind('config');
         return;
       }
       const next = await getDepositAddress(publicInfo.address, coin.toLowerCase());
       if (generation !== targetRequest.current) return;
       setTarget(next);
       setTargetKey(next ? requestKey : '');
-      if (!next) setTargetError(t('deposit.notConfigured'));
+      if (!next) {
+        setTargetError(t('deposit.notConfigured'));
+        setTargetErrorKind('config');
+      }
     } catch (e) {
       if (generation !== targetRequest.current) return;
       setTarget(null);
       setTargetKey('');
       setTargetError((e as Error).message || t('deposit.notConfigured'));
+      // A 5xx, network or timeout failure is transient (the issuer may be
+      // restarting), so only Retry can help. A wrong path (404), a missing or
+      // revoked bearer token (401/403) or a malformed returned address cannot
+      // be fixed by retrying — those need Settings.
+      const permanent = e instanceof IssuerResponseError
+        || (e instanceof IssuerHttpError && [401, 403, 404].includes(e.status));
+      setTargetErrorKind(permanent ? 'config' : 'transient');
     } finally {
       if (generation === targetRequest.current) setLoading(false);
     }
@@ -214,33 +255,140 @@ export default function DepositScreen() {
 
   // Switching asset/network must never leave the previous destination visible
   // (or copyable) while the new lookup is in flight.
+  const historyRequest = React.useRef(0);
   React.useEffect(() => {
     clearTarget();
+    historyRequest.current += 1;
     setHistory([]);
+    setHistoryIncomplete(false);
+    setHistoryError('');
+    setHeadBlock(null);
+    setSourceBalance(null);
+    setNativeBalance(null);
     setPrepared(null);
     setAmount('');
   }, [account, coin, network?.id, clearTarget]);
 
-  const loadBalancesAndHistory = React.useCallback(async () => {
+  // Locally-sent deposit payments (the same hash is the pending row that blocks
+  // a second send). The issuer list wins when it knows the hash; these keep the
+  // row visible while the API is unreachable and let a failed transfer show as
+  // failed instead of "pending" forever.
+  const localDepositRows = React.useCallback((): {
+    rows: HistoryRow[];
+    superseded: Set<string>;
+  } => {
+    if (!network || network.direct) return { rows: [], superseded: new Set() };
+    const all = listWithdrawals();
+    // A speed-up adds a row at the same nonce and links the original through
+    // `replacedBy`; the original's own status therefore only says that this
+    // hash did not mine. Follow the replacement chain — even while the
+    // replacement is still pending — and show the transaction that actually
+    // went out once instead of claiming the deposit failed.
+    const byTerminal = new Map<string, HistoryRow>();
+    const superseded = new Set<string>();
+    for (const row of all) {
+      if (row.kind !== 'deposit') continue;
+      if (row.symbol !== coin || withdrawalChainId(row) !== chain.chainId) continue;
+      // Another wallet's payment on the same device is not this wallet's
+      // deposit history. Legacy rows without `from` predate the field and were
+      // signed by this device, so they stay.
+      if (account && row.from && !sameAddress(row.from, account)) continue;
+      const { record, outcome } = resolveDepositPayment(row, all);
+      // A cancel moves no tokens: it is not a deposit row at all (the original
+      // is superseded so a previous load cannot keep showing it).
+      if (record.kind === 'cancel') {
+        if (record.hash !== row.hash) superseded.add(row.hash);
+        continue;
+      }
+      const hash = record.hash;
+      if (hash !== row.hash) superseded.add(row.hash);
+      byTerminal.set(hash, {
+        hash,
+        amount: row.amount,
+        // "Sent" still awaits the issuer's credit, so the card shows pending.
+        status: outcome === 'not-sent' ? 'failed' as const : 'pending' as const,
+      });
+    }
+    return { rows: [...byTerminal.values()], superseded };
+  }, [account, network, coin, chain.chainId]);
+
+  const loadHistory = React.useCallback(async () => {
     if (!account || !network) return;
+    const generation = ++historyRequest.current;
     if (network.direct) {
       try {
-        const rows = await getIncomingNativeTransfers(account, getEthChain());
-        setHistory(rows.map((r) => ({
-          hash: r.hash,
-          amount: formatUnits(r.amount, r.decimals, locale),
-          status: 'credited' as const,
-        })));
-      } catch {
-        setHistory([]);
+        const [rows, head] = await Promise.all([
+          getIncomingNativeTransfers(account, chain),
+          getBlockNumber(chain),
+        ]);
+        if (generation !== historyRequest.current) return;
+        setHeadBlock(head);
+        setHistory(rows.map((r) => {
+          const confirmations = Math.max(0, head - r.blockNumber + 1);
+          return {
+            hash: r.hash,
+            amount: formatUnits(r.amount, r.decimals, locale),
+            status: confirmations >= network.confirmations ? 'credited' as const : 'pending' as const,
+            confirmations,
+            requiredConfirmations: network.confirmations,
+          };
+        }));
+        setHistoryIncomplete(false);
+        setHistoryError('');
+      } catch (e) {
+        if (generation !== historyRequest.current) return;
+        // Keep the last good rows; report why they may be stale.
+        setHistoryIncomplete(true);
+        setHistoryError((e as Error).message || t('eth.notConfigured'));
       }
       return;
     }
+
+    const { rows: local, superseded } = localDepositRows();
+    let remote: BridgeDeposit[] = [];
     try {
-      setSourceBalance(await getErc20Balance(network.tokenAddress, account, getEthChain()));
-    } catch {
-      setSourceBalance(0n);
+      if (publicInfo?.address) {
+        remote = await getBridgeDeposits(publicInfo.address, coin.toLowerCase());
+      }
+      if (generation !== historyRequest.current) return;
+      setHistoryIncomplete(false);
+      setHistoryError('');
+    } catch (e) {
+      if (generation !== historyRequest.current) return;
+      setHistoryIncomplete(true);
+      setHistoryError((e as Error).message || t('deposit.notConfigured'));
     }
+    if (generation !== historyRequest.current) return;
+    setHistory((prev) => {
+      // Previous rows are kept so a shrinking/empty issuer response cannot make
+      // a just-sent local deposit disappear; remote wins by hash, then local.
+      const byHash = new Map<string, HistoryRow>();
+      for (const row of prev) {
+        // The original of a speed-up is superseded by the row that mined; a
+        // session that had it on screen must not keep both.
+        if (!superseded.has(row.hash)) byHash.set(row.hash, row);
+      }
+      for (const row of local) byHash.set(row.hash, row);
+      for (const row of remote) byHash.set(row.hash, { ...row });
+      return [...byHash.values()];
+    });
+  }, [account, network, publicInfo?.address, coin, chain, locale, localDepositRows, t]);
+
+  const loadBalancesAndHistory = React.useCallback(async () => {
+    if (!account || !network) return;
+    if (network.direct) {
+      setSourceBalance(null);
+      setNativeBalance(null);
+      await loadHistory();
+      return;
+    }
+    const [token, native] = await Promise.allSettled([
+      getErc20Balance(network.tokenAddress, account, getEthChain()),
+      getNativeBalance(account, getEthChain()),
+    ]);
+    // Unknown, not zero: the amount is never compared against a fake 0.
+    setSourceBalance(token.status === 'fulfilled' ? token.value : null);
+    setNativeBalance(native.status === 'fulfilled' ? native.value : null);
     // L1 credit destination on the order chain. The redemption send spends
     // every key (`payOnLayer1` uses signingKeys), so the balance shown here must
     // merge all keys too — a dual-key wallet whose USDT sits on the EC key must
@@ -253,27 +401,36 @@ export default function DepositScreen() {
         setL1Balances([]);
       }
     }
-    if (publicInfo?.address) {
-      try {
-        const remote = await getBridgeDeposits(publicInfo.address, coin.toLowerCase());
-        // Keep locally-sent deposits the issuer has not reported yet.
-        setHistory((prev) => {
-          const localOnly = prev.filter((p) => !remote.some((r) => r.hash === p.hash));
-          return [...remote, ...localOnly];
-        });
-      } catch {
-        /* keep the local history when the API is unreachable */
-      }
+    await loadHistory();
+  }, [account, network, wallet, l1Chain, loadHistory]);
+
+  // Load the destination + balances/history when the address step becomes
+  // active, and again whenever the screen regains focus (returning from
+  // Settings, the confirm sheet or another screen). Keeping this in one focus
+  // effect avoids the duplicate issuer request a separate `step` effect made on
+  // the first render.
+  useFocusEffect(React.useCallback(() => {
+    if (step === 'address') {
+      void loadAddress();
+      void loadBalancesAndHistory();
     }
-  }, [account, network, wallet, l1Chain, publicInfo?.address, coin, locale, t]);
+  }, [step, loadAddress, loadBalancesAndHistory]));
 
+  // A pending bridge/direct deposit updates without a manual reload: poll while
+  // one exists and re-check on foreground.
   React.useEffect(() => {
-    if (step === 'address') void loadAddress();
-  }, [step, loadAddress]);
-
-  React.useEffect(() => {
-    if (step === 'address') void loadBalancesAndHistory();
-  }, [step, loadBalancesAndHistory]);
+    if (step !== 'address' || !network) return undefined;
+    const pending = history.some((row) => row.status === 'pending');
+    if (!pending) return undefined;
+    const timer = setInterval(() => { void loadHistory(); }, 15_000);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void loadHistory();
+    });
+    return () => {
+      clearInterval(timer);
+      subscription.remove();
+    };
+  }, [step, network, history, loadHistory]);
 
   // Estimate the ERC-20 transfer fee for the pay-from-wallet card. Re-runs when
   // the amount, destination or preset changes, and after a rejected fee.
@@ -281,6 +438,7 @@ export default function DepositScreen() {
     let cancelled = false;
     setPrepared(null);
     setPreparing(false);
+    setWouldFail('');
     if (!network || network.direct || !activeTarget || !privateKey || !amount) return undefined;
     if (!network.tokenAddress || !isAddress(activeTarget.address)) return undefined;
     let raw: bigint;
@@ -302,8 +460,10 @@ export default function DepositScreen() {
           preset: 'standard',
         });
         if (!cancelled) setPrepared(next);
-      } catch {
-        if (!cancelled) setPrepared(null);
+      } catch (e) {
+        if (cancelled) return;
+        setPrepared(null);
+        if (e instanceof TransferWouldFailError) setWouldFail(e.reason);
       } finally {
         if (!cancelled) setPreparing(false);
       }
@@ -390,6 +550,31 @@ export default function DepositScreen() {
     }
   }, [redeemAmount, l1Usdt, publicInfo?.address]);
 
+  const maxRedeem = () => {
+    if (!l1Usdt?.raw) return;
+    try {
+      setRedeemAmount(toUnitString(BigInt(l1Usdt.raw), l1Usdt.decimals));
+      setRedeemFundingTx('');
+      setRedeemError('');
+    } catch {
+      setRedeemError(t('deposit.redeemErrAmount'));
+    }
+  };
+
+  /** QR / EIP-681 destination scan; a token-transfer URI is not a destination. */
+  const applyRedeemScan = (content: string) => {
+    setRedeemQrOpen(false);
+    setRedeemError('');
+    const plan = planWithdrawScan(content, { decimals: 18 }, chain.chainId);
+    if (plan.kind === 'error' || plan.kind === 'token') {
+      setRedeemError(plan.kind === 'error' && plan.reason === 'wrong-chain'
+        ? t('withdraw.scanWrongChain', { chain: chain.name })
+        : t('deposit.redeemErrDestination'));
+      return;
+    }
+    setRedeemDestination(plan.to);
+  };
+
   const copy = async (value: string) => {
     await Clipboard.setStringAsync(value);
     setNotice(t('eth.copied'));
@@ -422,8 +607,30 @@ export default function DepositScreen() {
       setError(t('eth.errAmount'));
       return;
     }
-    if (min > 0 && Number(amount) < min) {
-      setError(t('deposit.errMin', { amount: bridge.minUsdt }));
+    if (min > 0) {
+      let minRaw: bigint;
+      try {
+        minRaw = parseUnits(bridge.minUsdt, network.decimals);
+      } catch {
+        minRaw = 0n;
+      }
+      // Compare the validated bigint, not Number(amount): `10.0000001` must be
+      // rejected against a 10 USDT minimum at 6 decimals (Number rounds it).
+      if (minRaw > 0n && raw < minRaw) {
+        setError(t('deposit.errMin', { amount: bridge.minUsdt }));
+        return;
+      }
+    }
+    if (wouldFail) {
+      setError(t('withdraw.errWouldFail', { reason: wouldFail }));
+      return;
+    }
+    if (pendingRows.length > 0) {
+      setError(t('deposit.pendingBlocked'));
+      return;
+    }
+    if (sourceBalance === null) {
+      setError(t('eth.balanceUnavailable'));
       return;
     }
     if (raw > sourceBalance) {
@@ -438,6 +645,12 @@ export default function DepositScreen() {
     // is no ceiling to bind, so refuse instead of sending with an open fee.
     if (!prepared) {
       setError(t('eth.feeUnknown'));
+      return;
+    }
+    // Token transfers pay the fee in the native coin; check it before the
+    // approval sheet instead of letting the send fail with an English error.
+    if (nativeBalance !== null && prepared.maxFeeWei > nativeBalance) {
+      setError(t('withdraw.errGas', { symbol: chain.nativeSymbol }));
       return;
     }
     // Claim the action before the approval sheet so a second tap cannot start a
@@ -474,6 +687,30 @@ export default function DepositScreen() {
         // Bind the send to the fee the user just approved.
         maxFeeWei: prepared.maxFeeWei,
       });
+      // The deposit payment is an outgoing EVM transfer: record it in the same
+      // chain-scoped pending list so a second send is blocked (and Speed up /
+      // Cancel stay available) until it resolves.
+      recordWithdrawal({
+        hash: sent.hash,
+        symbol: coin,
+        amount: formatUnits(raw, network.decimals, locale),
+        to: activeTarget.address,
+        network: chain.name,
+        at: Date.now(),
+        status: 'pending',
+        chainId: chain.chainId,
+        from: sent.from,
+        nonce: sent.nonce.toString(),
+        gasLimit: sent.gasLimit.toString(),
+        maxFeePerGas: sent.maxFeePerGas.toString(),
+        maxPriorityFeePerGas: sent.maxPriorityFeePerGas.toString(),
+        txTo: network.tokenAddress,
+        value: '0',
+        data: prepared.data,
+        // This is a deposit payment, not a withdrawal: the history label and the
+        // final notification must not describe it as a withdrawal.
+        kind: 'deposit',
+      });
       const row: BridgeDeposit = {
         hash: sent.hash,
         amount: formatUnits(raw, network.decimals, locale),
@@ -494,6 +731,19 @@ export default function DepositScreen() {
         // so the next review shows the higher fee the user must approve.
         setError(t('withdraw.errFeeChanged'));
         setFeeTick((n) => n + 1);
+        return;
+      }
+      if (e instanceof TransferWouldFailError) {
+        setWouldFail(e.reason);
+        setError(t('withdraw.errWouldFail', { reason: e.reason }));
+        return;
+      }
+      if (e instanceof InsufficientNativeBalanceError) {
+        setError(t('withdraw.errGas', { symbol: chain.nativeSymbol }));
+        return;
+      }
+      if (e instanceof InsufficientTokenBalanceError) {
+        setError(t('eth.errInsufficient'));
         return;
       }
       setError((e as Error).message || t('eth.errSend'));
@@ -589,6 +839,20 @@ export default function DepositScreen() {
       destination = requireAddress(redeemDestination.trim());
     } catch {
       setRedeemError(t('deposit.redeemErrDestination'));
+      return;
+    }
+    if (account && sameAddress(destination, account)) {
+      setRedeemError(t('deposit.redeemErrSelf'));
+      return;
+    }
+    if (
+      [payAddress, redemptionAddress].some(
+        (value) => !!value && isAddress(value) && sameAddress(destination, value)
+      )
+    ) {
+      // Paying the issuer's own redemption/custody address would not deliver
+      // anything to the user; reject it before any L1 transfer is signed.
+      setRedeemError(t('deposit.redeemErrIssuer'));
       return;
     }
 
@@ -871,11 +1135,28 @@ export default function DepositScreen() {
           <>
             {loading ? <ActivityIndicator style={{ padding: 24 }} /> : null}
             {targetError ? (
-              <View style={s.card}>
+              <View style={s.card} testID="deposit-address-error">
                 <Text style={s.warn}>{targetError}</Text>
-                <TouchableOpacity style={s.btn} onPress={() => router.push('/settings')} testID="deposit-open-settings">
-                  <Text style={s.btnText}>{t('deposit.openSettings')}</Text>
-                </TouchableOpacity>
+                <View style={s.buttonRow}>
+                  <TouchableOpacity
+                    style={s.btnSmall}
+                    onPress={() => void loadAddress()}
+                    accessibilityRole="button"
+                    testID="deposit-address-retry"
+                  >
+                    <Text style={s.btnSmallText}>{t('withdraw.retry')}</Text>
+                  </TouchableOpacity>
+                  {targetErrorKind === 'config' ? (
+                    <TouchableOpacity
+                      style={s.btnSmall}
+                      onPress={() => router.push('/settings')}
+                      accessibilityRole="button"
+                      testID="deposit-open-settings"
+                    >
+                      <Text style={s.btnSmallText}>{t('deposit.openSettings')}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
               </View>
             ) : null}
 
@@ -921,7 +1202,21 @@ export default function DepositScreen() {
             {activeTarget && !network.direct ? (
               <View style={s.card} testID="deposit-pay-card">
                 <Text style={s.cardTitle}>{t('deposit.payFromWallet')}</Text>
-                <Text style={s.meta}>{t('eth.available', { amount: formatUnits(sourceBalance, network.decimals, locale), symbol: coin })}</Text>
+                <View style={s.balanceRow}>
+                  <Text style={s.meta} testID="deposit-available">
+                    {sourceBalance === null
+                      ? `— ${t('eth.balanceUnavailable')}`
+                      : t('eth.available', {
+                        amount: formatUnits(sourceBalance, network.decimals, locale),
+                        symbol: coin,
+                      })}
+                  </Text>
+                  {sourceBalance === null ? (
+                    <TouchableOpacity onPress={() => void loadBalancesAndHistory()} accessibilityRole="button" testID="deposit-balance-retry">
+                      <Text style={s.link}>{t('withdraw.retry')}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
                 <TextInput
                   style={s.input}
                   value={amount}
@@ -930,6 +1225,18 @@ export default function DepositScreen() {
                   keyboardType="decimal-pad"
                   testID="deposit-amount"
                 />
+                {nativeBalance === null ? (
+                  <Text style={s.warn} testID="deposit-native-unavailable">
+                    {t('deposit.gasUnknown', { symbol: chain.nativeSymbol })}
+                  </Text>
+                ) : (
+                  <Text style={s.meta} testID="deposit-native-available">
+                    {t('deposit.gasAvailable', {
+                      amount: formatUnits(nativeBalance, 18, locale),
+                      symbol: chain.nativeSymbol,
+                    })}
+                  </Text>
+                )}
                 <Text style={s.meta} testID="deposit-fee">
                   {preparing
                     ? t('eth.estimating')
@@ -940,10 +1247,33 @@ export default function DepositScreen() {
                       })
                       : t('eth.feeUnknown')}
                 </Text>
+                {prepared && !prepared.gasEstimated ? (
+                  <Text style={s.warn} testID="deposit-fee-unconfirmed">
+                    {t('eth.feeUnconfirmed')}
+                  </Text>
+                ) : null}
+                {wouldFail ? (
+                  <Text style={s.error} testID="deposit-would-fail">
+                    {t('withdraw.errWouldFail', { reason: wouldFail })}
+                  </Text>
+                ) : null}
+                {pendingRows.length > 0 ? (
+                  <View testID="deposit-pending-block">
+                    <Text style={s.warn}>{t('deposit.pendingBlocked')}</Text>
+                    <TouchableOpacity
+                      style={s.btnSmall}
+                      onPress={() => router.push('/withdraw' as RouteTarget)}
+                      accessibilityRole="button"
+                      testID="deposit-pending-open-withdraw"
+                    >
+                      <Text style={s.btnSmallText}>{t('deposit.openWithdraw')}</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
                 <TouchableOpacity
-                  style={[s.btn, (sending || !prepared) && s.btnDisabled]}
+                  style={[s.btn, (sending || !prepared || !!wouldFail || pendingRows.length > 0) && s.btnDisabled]}
                   onPress={() => void submitFromWallet()}
-                  disabled={sending || !prepared}
+                  disabled={sending || !prepared || !!wouldFail || pendingRows.length > 0}
                   accessibilityRole="button"
                   testID="deposit-submit"
                 >
@@ -963,6 +1293,12 @@ export default function DepositScreen() {
                     {t('deposit.redeemFundingHint', { address: redemptionAddress })}
                   </Text>
                 ) : null}
+                <Text style={s.meta} testID="redeem-fee">
+                  {t('deposit.redeemFeeLine')}
+                </Text>
+                <Text style={s.meta} testID="redeem-expiry">
+                  {t('deposit.redeemExpiry', { minutes: 10 })}
+                </Text>
                 {fundingMemoPreview ? (
                   <Text style={s.meta} testID="redeem-memo-hint">
                     {t('deposit.redeemMemoHint', { memo: fundingMemoPreview })}
@@ -995,23 +1331,44 @@ export default function DepositScreen() {
                     ))}
                   </View>
                 ) : null}
-                <TextInput
-                  style={s.input}
-                  value={redeemAmount}
-                  onChangeText={(v) => { setRedeemAmount(v); setRedeemFundingTx(''); setRedeemError(''); }}
-                  placeholder={t('deposit.redeemAmountPh')}
-                  keyboardType="decimal-pad"
-                  testID="redeem-amount"
-                />
-                <TextInput
-                  style={s.input}
-                  value={redeemDestination}
-                  onChangeText={(v) => { setRedeemDestination(v); setRedeemError(''); }}
-                  placeholder={t('deposit.redeemDestinationPh')}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  testID="redeem-destination"
-                />
+                <View style={s.balanceRow}>
+                  <TextInput
+                    style={[s.input, s.inputFlex]}
+                    value={redeemAmount}
+                    onChangeText={(v) => { setRedeemAmount(v); setRedeemFundingTx(''); setRedeemError(''); }}
+                    placeholder={t('deposit.redeemAmountPh')}
+                    keyboardType="decimal-pad"
+                    testID="redeem-amount"
+                  />
+                  <TouchableOpacity
+                    style={s.btnSmall}
+                    onPress={maxRedeem}
+                    disabled={!l1Usdt?.raw}
+                    accessibilityRole="button"
+                    testID="redeem-max"
+                  >
+                    <Text style={s.btnSmallText}>{t('withdraw.max')}</Text>
+                  </TouchableOpacity>
+                </View>
+                <View style={s.balanceRow}>
+                  <TextInput
+                    style={[s.input, s.inputFlex]}
+                    value={redeemDestination}
+                    onChangeText={(v) => { setRedeemDestination(v); setRedeemError(''); }}
+                    placeholder={t('deposit.redeemDestinationPh')}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    testID="redeem-destination"
+                  />
+                  <TouchableOpacity
+                    style={s.btnSmall}
+                    onPress={() => setRedeemQrOpen(true)}
+                    accessibilityRole="button"
+                    testID="redeem-scan"
+                  >
+                    <Text style={s.btnSmallText}>{t('withdraw.scan')}</Text>
+                  </TouchableOpacity>
+                </View>
                 <TextInput
                   style={s.input}
                   value={redeemFundingTx}
@@ -1039,6 +1396,23 @@ export default function DepositScreen() {
 
             <View style={s.card} testID="deposit-history">
               <Text style={s.cardTitle}>{t('deposit.history')}</Text>
+              {historyError ? (
+                <View testID="deposit-history-error">
+                  <Text style={s.warn}>{t('eth.depositsFailed', { reason: historyError })}</Text>
+                  <TouchableOpacity
+                    style={s.btnSmall}
+                    onPress={() => void loadHistory()}
+                    accessibilityRole="button"
+                    testID="deposit-history-retry"
+                  >
+                    <Text style={s.btnSmallText}>{t('withdraw.retry')}</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : historyIncomplete ? (
+                <Text style={s.warn} testID="deposit-history-incomplete">
+                  {t('eth.depositsIncomplete')}
+                </Text>
+              ) : null}
               {history.length === 0 ? (
                 <Text style={s.meta}>{t('eth.emptyDeposits')}</Text>
               ) : (
@@ -1053,7 +1427,12 @@ export default function DepositScreen() {
                     <View style={s.historyTop}>
                       <Text style={s.rowTitle}>+{d.amount} {coin}</Text>
                       <Text style={[s.status, d.status === 'credited' ? s.statusOk : d.status === 'failed' ? s.statusBad : null]}>
-                        {t(`deposit.state_${d.status}`)}
+                        {d.status === 'pending' && d.requiredConfirmations !== undefined
+                          ? t('deposit.state_confirming', {
+                            have: Math.min(d.confirmations ?? 0, d.requiredConfirmations),
+                            need: d.requiredConfirmations,
+                          })
+                          : t(`deposit.state_${d.status}`)}
                       </Text>
                     </View>
                     <Text style={s.meta}>{network.name}</Text>
@@ -1065,6 +1444,13 @@ export default function DepositScreen() {
           </>
         ) : null}
       </ScrollView>
+      {redeemQrOpen ? (
+        <QrScannerModal
+          visible
+          onClose={() => setRedeemQrOpen(false)}
+          onScanned={applyRedeemScan}
+        />
+      ) : null}
     </View>
   );
 }
@@ -1124,6 +1510,8 @@ const s = StyleSheet.create((theme) => ({
   btnSmallText: { fontSize: 12, fontWeight: '600', color: theme.colors.text.primary },
   address: { fontFamily: MONO_FONT, fontSize: 12, color: theme.colors.text.primary, marginTop: 6 },
   input: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.groupped.background, color: theme.colors.text.primary, padding: 10, fontSize: 13, marginTop: 8 },
+  inputFlex: { flex: 1 },
+  buttonRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' },
   qrBox: { alignItems: 'center', backgroundColor: '#FFFFFF', borderRadius: 10, padding: 12, marginVertical: 8 },
   memoBox: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 10, marginTop: 10 },
   label: { fontSize: 12, fontWeight: '600', color: theme.colors.text.secondary },
@@ -1137,6 +1525,7 @@ const s = StyleSheet.create((theme) => ({
   infoRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingVertical: 4 },
   infoLabel: { fontSize: 12, color: theme.colors.text.secondary },
   infoValue: { fontSize: 12, fontWeight: '600', color: theme.colors.text.primary, flexShrink: 1, textAlign: 'right' },
+  balanceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   tabs: { flexDirection: 'row', borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, overflow: 'hidden', marginBottom: 6 },
   tab: { flex: 1, alignItems: 'center', paddingVertical: 10 },
   tabOn: { backgroundColor: theme.colors.primary },

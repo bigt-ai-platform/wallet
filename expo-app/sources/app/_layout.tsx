@@ -19,6 +19,7 @@ import BottomNav from '@/components/BottomNav';
 import SystemMessageHost from '@/components/SystemMessageHost';
 import ChainEventWatcher from '@/components/ChainEventWatcher';
 import IncomingPaymentWatcher from '@/components/IncomingPaymentWatcher';
+import EthActivityWatcher from '@/components/EthActivityWatcher';
 import P2pEventWatcher from '@/components/P2pEventWatcher';
 import PredictionEventWatcher from '@/components/PredictionEventWatcher';
 import ExternalAssetWatcher from '@/components/ExternalAssetWatcher';
@@ -85,6 +86,7 @@ function AppShell() {
                         <Stack.Screen name="dashboard" options={{ headerShown: false }} />
                         <Stack.Screen name="trade" options={{ headerShown: false }} />
                         <Stack.Screen name="ethereum" options={{ headerShown: false }} />
+                        <Stack.Screen name="big-bridge" options={{ headerShown: false }} />
                         <Stack.Screen name="external-asset" options={{ headerShown: false }} />
                         <Stack.Screen name="deposit" options={{ headerShown: false }} />
                         <Stack.Screen name="withdraw" options={{ headerShown: false }} />
@@ -207,6 +209,7 @@ export default function RootLayout() {
                                 <SystemMessageHost />
                                 <ChainEventWatcher />
                                 <IncomingPaymentWatcher />
+                                <EthActivityWatcher />
                                 <P2pEventWatcher />
                                 <PredictionEventWatcher />
                                 <ExternalAssetWatcher />

@@ -145,6 +145,29 @@ commands, it must dedupe on `operationId` and return the original transaction on
 a retry. Keep `ALLOW_LIVE_TREASURY` off until the approval policy exists above
 the signer.
 
+### `treasury-mint`
+
+Wrap (L1 BIG -> BIG.eth): mint the bridge ERC-20 to the destination the holder
+signed. The service has already verified a confirmed L1 BIG output at the
+custody address and its memo.
+
+```json
+{ "op": "treasury-mint", "assetId": "big", "destination": "0x…", "externalRaw": "1000000", "operationId": "op_…" }
+```
+
+Response:
+
+```json
+{ "txHash": "0x…" }
+```
+
+`destination` is the signed EVM recipient; mint **exactly** `externalRaw` (6
+decimals for BIG) and nothing else. The HSM address must hold `MINTER_ROLE` on
+the deployed `BigtAiToken`, and the command must dedupe on `operationId` so a
+retry after a lost response returns the original transaction instead of minting
+twice. `payout_ref` is persisted before settlement, so a later pass only
+re-verifies the receipt.
+
 ## Wrapper shape
 
 A command is a small executable that reads stdin and calls the vendor CLI:
@@ -165,7 +188,8 @@ stderr at 8 KB, and kills the child after `SIGNER_TIMEOUT_MS`.
 - non-empty command output and valid JSON;
 - `sweep-sign`: `rawTransaction` starts with `0x02`, `signer` matches the
   allocation;
-- `l1-mint-issue` / `l1-mint-pay` / `treasury-release`: non-empty `txHash`;
+- `l1-mint-issue` / `l1-mint-pay` / `treasury-release` / `treasury-mint`:
+  non-empty `txHash`;
 - non-zero exit, timeout, or an over-size response fails the operation.
 
 ## Still required on the signer side

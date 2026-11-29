@@ -12,7 +12,7 @@
 /** Minimal decimal representation: amounts are strings of smallest units. */
 export type Amount = string;
 
-export type OperationStatus = 'pending' | 'processing' | 'completed' | 'failed';
+export type OperationStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'refunded';
 
 /**
  * Settlement state of an external (Ethereum) payout. A recorded transaction
@@ -26,7 +26,9 @@ export type OperationKind =
   | 'mint' // reissuance submitted to the L1
   | 'withdrawal' // L1 token received by the issuer
   | 'redeem' // external value released
-  | 'transfer'; // distributor-mediated transfer between holders
+  | 'transfer' // distributor-mediated transfer between holders
+  | 'wrap' // BIG paid on L1, ERC-20 BIG minted to the verified EVM destination
+  | 'unwrap'; // ERC-20 BIG received in custody, BIG paid on L1
 
 /** Canonical Ethereum transaction hash: `0x` + exactly 32 bytes of hex. */
 export const EVM_TX_HASH = /^0x[0-9a-fA-F]{64}$/;
@@ -41,7 +43,9 @@ export function isEvmTransactionHash(value: string | undefined): boolean {
  * on L1 and use a different format.
  */
 export function isExternalPayoutKind(kind: OperationKind): boolean {
-  return kind === 'withdrawal' || kind === 'redeem' || kind === 'transfer';
+  // `unwrap` pays on L1 (a chain transaction hash), not Ethereum; its reference
+  // is an alphanumeric L1 hash and must not be forced into the 0x… shape.
+  return kind === 'withdrawal' || kind === 'redeem' || kind === 'transfer' || kind === 'wrap';
 }
 
 /** The natural key of an on-chain observation. */
@@ -111,13 +115,17 @@ export interface Operation {
  * Allowed transitions. `completed` is terminal — a completed mint is never
  * "rolled back" by editing state; the only undo is a burn/release operation.
  * `failed` can be requeued explicitly (`attempts` is preserved), never
- * implicitly.
+ * implicitly. `refunded` is terminal too: it records that the external leg was
+ * returned off-chain (an out-of-range unwrap) and must never be paid later.
+ * Only an unclaimed row may be refunded; a worker holding it (`processing`) or
+ * any signer attempt needs reconciliation first.
  */
 const TRANSITIONS: Record<OperationStatus, OperationStatus[]> = {
-  pending: ['processing', 'failed'],
+  pending: ['processing', 'failed', 'refunded'],
   processing: ['completed', 'failed'],
   completed: [],
-  failed: ['pending'],
+  failed: ['pending', 'refunded'],
+  refunded: [],
 };
 
 export function canTransition(from: OperationStatus, to: OperationStatus): boolean {

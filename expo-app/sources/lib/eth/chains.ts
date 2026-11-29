@@ -14,7 +14,11 @@ export interface EthToken {
   address: string;
   symbol: string;
   name?: string;
-  /** Display decimals; verified against `decimals()` on first use. */
+  /**
+   * Display decimals. Built-in entries are curated; a user-added token gets
+   * this from the contract's own `decimals()` (`getErc20Meta`) before it is
+   * stored, so amounts are never scaled by a guessed value.
+   */
   decimals: number;
 }
 
@@ -45,8 +49,19 @@ export const ETH_PROXY_PATH = '/eth';
 export const ETH_INDEX_PROXY_PATH = '/ethindex';
 export const ETH_INDEX_PROXY_URL = 'https://wallet.bigt.ai/ethindex';
 
-export function defaultEthIndexUrl(): string {
+/**
+ * Sepolia has no proxy route (the platform proxy serves Ethereum mainnet), so
+ * its native-deposit index is the public Blockscout instance. The chain check in
+ * `getIncomingNativeTransfers` still refuses an index that serves another chain.
+ * Override with `EXPO_PUBLIC_ETH_SEPOLIA_INDEX_URL` (e.g. a self-hosted index).
+ */
+export const ETH_SEPOLIA_INDEX_URL = 'https://eth-sepolia.blockscout.com/api/v2';
+
+export function defaultEthIndexUrl(chain?: Pick<EthChain, 'id'>): string {
   if (process.env.EXPO_PUBLIC_ETH_INDEX_URL) return process.env.EXPO_PUBLIC_ETH_INDEX_URL;
+  if (chain?.id === 'sepolia') {
+    return process.env.EXPO_PUBLIC_ETH_SEPOLIA_INDEX_URL || ETH_SEPOLIA_INDEX_URL;
+  }
   return IS_WEB_BROWSER ? ETH_INDEX_PROXY_PATH : ETH_INDEX_PROXY_URL;
 }
 
@@ -92,6 +107,11 @@ export const ETH_CHAINS: EthChain[] = [ETH_MAINNET, ETH_SEPOLIA];
 
 export function findEthChain(id: string): EthChain {
   return ETH_CHAINS.find((c) => c.id === id) ?? ETH_MAINNET;
+}
+
+/** Explorer/decimals context for a history row's recorded chain id. */
+export function findEthChainById(chainId: number): EthChain {
+  return ETH_CHAINS.find((c) => c.chainId === chainId) ?? ETH_MAINNET;
 }
 
 /** Explorer URL of a transaction or address. */

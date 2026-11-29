@@ -1,8 +1,8 @@
 import * as React from 'react';
 import {
-  ActivityIndicator, ScrollView, Text, TextInput, TouchableOpacity, View,
+  ActivityIndicator, Linking, RefreshControl, ScrollView, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import { StyleSheet } from 'react-native-unistyles';
 import * as Clipboard from 'expo-clipboard';
@@ -10,13 +10,14 @@ import { useWallet } from '@/state/wallet';
 import { ethereumKey } from '@/lib/walletKeys';
 import WalletUnlock from '@/components/WalletUnlock';
 import {
-  accountFromPrivateKey, assetsOf, getErc20Meta, getIncomingDeposits, loadBalances,
-  type DepositRow, type EthAsset, type EthAssetBalance,
+  accountFromPrivateKey, assetsOf, getBlockNumber, getErc20Meta, getIncomingDeposits,
+  loadBalances, type DepositRow, type EthAsset, type EthAssetBalance,
 } from '@/services/eth';
 import {
   ETH_RPC_NOT_CONFIGURED, addEthToken, getEthChain, isEthRpcConfigured, removeEthToken,
 } from '@/services/ethRpc';
 import { ethExplorerTx } from '@/lib/eth/chains';
+import { depositNetworkIdForChain } from '@/lib/depositAssets';
 import { formatUnits, shortAddress } from '@/lib/eth/units';
 import { isAddress, requireAddress } from '@/lib/eth/address';
 import { MONO_FONT } from '@/constants/fonts';
@@ -49,7 +50,12 @@ export default function EthereumScreen() {
   const [chain, setChain] = React.useState(() => getEthChain());
   const [balances, setBalances] = React.useState<EthAssetBalance[]>([]);
   const [deposits, setDeposits] = React.useState<DepositRow[]>([]);
+  const [depositsIncomplete, setDepositsIncomplete] = React.useState(false);
+  const [depositsError, setDepositsError] = React.useState('');
+  const [blockNumber, setBlockNumber] = React.useState<number | null>(null);
   const [depositsLoading, setDepositsLoading] = React.useState(false);
+  const [focusTick, setFocusTick] = React.useState(0);
+  const [scanTick, setScanTick] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState('');
   const [notice, setNotice] = React.useState('');
@@ -58,8 +64,8 @@ export default function EthereumScreen() {
   const [adding, setAdding] = React.useState(false);
 
   const assets = assetsOf(chain);
-  const balanceOf = (asset: EthAsset): bigint =>
-    balances.find((b) => b.asset.key === asset.key)?.raw ?? 0n;
+  const balanceOf = (asset: EthAsset): bigint | null =>
+    balances.find((b) => b.asset.key === asset.key)?.raw ?? null;
 
   const refresh = React.useCallback(async () => {
     if (!account) return;
@@ -87,28 +93,88 @@ export default function EthereumScreen() {
   React.useEffect(() => {
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account, chain.id, isUnlocked]);
+  }, [account, chain.id, isUnlocked, focusTick]);
+
+  // Every focus (returning from Withdraw/Deposit/Settings) re-reads the chain
+  // selection; the effects above then reload balances and deposits. The first
+  // focus is the mount itself, already covered by those effects.
+  const firstFocus = React.useRef(true);
+  useFocusEffect(React.useCallback(() => {
+    if (firstFocus.current) {
+      firstFocus.current = false;
+      return;
+    }
+    setChain(getEthChain());
+    setFocusTick((n) => n + 1);
+  }, []));
+
+  const refreshAll = () => {
+    setChain(getEthChain());
+    setFocusTick((n) => n + 1);
+  };
 
   // Incoming deposits: native transfers via the address index + ERC-20 logs.
-  React.useEffect(() => {
-    let cancelled = false;
+  const scanGeneration = React.useRef(0);
+  // Which chain/account the current `deposits` belong to. A failed rescan
+  // keeps the rows of the source that failed, but never rows from another
+  // chain or another wallet.
+  const depositsIdentity = React.useRef<string | null>(null);
+  const scanDeposits = React.useCallback(async () => {
     if (!account || !isEthRpcConfigured()) return;
+    const generation = ++scanGeneration.current;
     setDepositsLoading(true);
-    getIncomingDeposits(account, chain)
-      .then((rows) => {
-        if (!cancelled) setDeposits(rows);
-      })
-      .catch(() => {
-        if (!cancelled) setDeposits([]);
-      })
-      .finally(() => {
-        if (!cancelled) setDepositsLoading(false);
+    const identity = `${chain.chainId}:${account.toLowerCase()}`;
+    const previousIdentity = depositsIdentity.current;
+    depositsIdentity.current = identity;
+    try {
+      const scan = await getIncomingDeposits(account, chain);
+      if (generation !== scanGeneration.current) return;
+      // Keep the last good rows for a source that failed: an index outage must
+      // not erase the rows the user was looking at, while a source that came
+      // back replaces its old list (no stale rows survive a recovery).
+      const keep = previousIdentity === identity;
+      setDeposits((prev) => {
+        const kept = keep
+          ? prev.filter((row) =>
+            (row.kind === 'native' && !!scan.errors.native)
+            || (row.kind === 'token' && !!scan.errors.tokens))
+          : [];
+        const merged = [...scan.rows, ...kept];
+        const seen = new Set<string>();
+        const deduped = merged.filter((row) => {
+          const key = `${row.kind}:${row.hash}:${row.logIndex ?? ''}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        deduped.sort(
+          (a, b) => b.blockNumber - a.blockNumber || (b.logIndex ?? -1) - (a.logIndex ?? -1)
+        );
+        return deduped;
       });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account, chain.id]);
+      setDepositsIncomplete(scan.incomplete);
+      // The index (native) failure is the actionable one: a wrong/unreachable
+      // index URL is a configuration problem the user can fix, and the token
+      // scan failing as well is reported for completeness.
+      setDepositsError(scan.errors.native || scan.errors.tokens || '');
+    } catch (e) {
+      if (generation !== scanGeneration.current) return;
+      setDepositsIncomplete(true);
+      setDepositsError((e as Error).message || t('eth.notConfigured'));
+    } finally {
+      if (generation === scanGeneration.current) setDepositsLoading(false);
+    }
+    try {
+      const n = await getBlockNumber(chain);
+      if (generation === scanGeneration.current) setBlockNumber(n);
+    } catch {
+      if (generation === scanGeneration.current) setBlockNumber(null);
+    }
+  }, [account, chain, t]);
+
+  React.useEffect(() => {
+    void scanDeposits();
+  }, [scanDeposits, scanTick, focusTick]);
 
   const copy = async (value: string) => {
     await Clipboard.setStringAsync(value);
@@ -116,8 +182,10 @@ export default function EthereumScreen() {
   };
 
   const openDeposit = (asset: EthAsset) => {
+    const networkId = depositNetworkIdForChain(asset.symbol, chain.id);
+    if (!networkId) return;
     router.push(
-      `/deposit?coin=${encodeURIComponent(asset.symbol)}&network=ethereum` as RouteTarget
+      `/deposit?coin=${encodeURIComponent(asset.symbol)}&network=${networkId}` as RouteTarget
     );
   };
 
@@ -167,7 +235,16 @@ export default function EthereumScreen() {
     <View style={s.container} testID="eth-screen">
       <Header onBack={() => router.back()} title={t('eth.title')} />
 
-      <ScrollView contentContainerStyle={s.content}>
+      <ScrollView
+        contentContainerStyle={s.content}
+        refreshControl={(
+          <RefreshControl
+            refreshing={loading && balances.length > 0}
+            onRefresh={refreshAll}
+            testID="eth-pull-refresh"
+          />
+        )}
+      >
         {!hasEthKey ? (
           <View style={s.card} testID="eth-ec-gate">
             <Text style={s.cardTitle}>{t('eth.ecRequiredTitle')}</Text>
@@ -181,7 +258,7 @@ export default function EthereumScreen() {
             <View style={s.card}>
               <View style={s.rowBetween}>
                 <Text style={s.cardTitle}>{t('eth.account')}</Text>
-                <TouchableOpacity onPress={() => router.push('/settings')} accessibilityRole="button">
+                <TouchableOpacity onPress={() => router.push('/settings')} accessibilityRole="button" testID="eth-network-link">
                   <Text style={s.link}>{chain.name} · {t('eth.networkSettings')}</Text>
                 </TouchableOpacity>
               </View>
@@ -208,9 +285,16 @@ export default function EthereumScreen() {
                   <View key={asset.key} style={s.assetRow} testID={`eth-asset-${asset.symbol}`}>
                     <View style={{ flex: 1 }}>
                       <Text style={s.assetSymbol}>{asset.symbol}</Text>
-                      <Text style={s.assetBalance}>
-                        {formatUnits(balanceOf(asset), asset.decimals, locale)}
+                      <Text style={s.assetBalance} testID={`eth-balance-${asset.symbol}`}>
+                        {balanceOf(asset) === null
+                          ? '—'
+                          : formatUnits(balanceOf(asset)!, asset.decimals, locale)}
                       </Text>
+                      {balanceOf(asset) === null ? (
+                        <Text style={s.meta} testID={`eth-balance-unavailable-${asset.symbol}`}>
+                          {t('eth.balanceUnavailable')}
+                        </Text>
+                      ) : null}
                     </View>
                     <TouchableOpacity
                       style={s.btnSmall}
@@ -265,22 +349,59 @@ export default function EthereumScreen() {
             <View style={s.card} testID="eth-deposits">
               <Text style={s.cardTitle}>{t('eth.deposits')}</Text>
               <Text style={s.meta}>{t('eth.depositNote')}</Text>
+              <Text style={s.meta}>{t('eth.trustedOnly')}</Text>
+              {depositsError ? (
+                <View testID="eth-deposits-error">
+                  <Text style={s.warn}>
+                    {t('eth.depositsFailed', { reason: depositsError })}
+                  </Text>
+                  <TouchableOpacity
+                    style={s.btnSmall}
+                    onPress={() => setScanTick((n) => n + 1)}
+                    accessibilityRole="button"
+                    testID="eth-deposits-retry"
+                  >
+                    <Text style={s.btnSmallText}>{t('withdraw.retry')}</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : depositsIncomplete ? (
+                <Text style={s.warn} testID="eth-deposits-incomplete">
+                  {t('eth.depositsIncomplete')}
+                </Text>
+              ) : null}
               {depositsLoading && deposits.length === 0 ? (
                 <Text style={s.meta}>{t('eth.scanning')}</Text>
               ) : deposits.length === 0 ? (
                 <Text style={s.meta}>{t('eth.emptyDeposits')}</Text>
               ) : (
-                deposits.map((d, i) => (
-                  <View key={`${d.hash}:${d.kind}:${i}`} style={s.activityRow} testID="eth-deposit-row">
-                    <Text style={s.assetBalance}>
-                      +{formatUnits(d.amount, d.decimals, locale)} {d.symbol}
-                    </Text>
-                    <Text style={s.meta}>{t('eth.depositFrom', { address: shortAddress(d.from || '…') })}</Text>
-                    <Text style={s.hash} selectable onPress={() => void copy(ethExplorerTx(chain, d.hash))}>
-                      {t('eth.depositBlock', { block: d.blockNumber })} · {shortHash(d.hash)}
-                    </Text>
-                  </View>
-                ))
+                deposits.map((d, i) => {
+                  const confirmations = blockNumber === null
+                    ? null
+                    : Math.max(0, blockNumber - d.blockNumber + 1);
+                  return (
+                    <View key={`${d.hash}:${d.kind}:${i}`} style={s.activityRow} testID="eth-deposit-row">
+                      <Text style={s.assetBalance}>
+                        +{formatUnits(d.amount, d.decimals, locale)} {d.symbol}
+                      </Text>
+                      <Text style={s.meta}>{t('eth.depositFrom', { address: shortAddress(d.from || '…') })}</Text>
+                      {confirmations !== null ? (
+                        <Text style={s.meta} testID="eth-deposit-confirmations">
+                          {confirmations <= 0
+                            ? t('eth.pendingConfirmation')
+                            : t('eth.confirmations', { count: confirmations })}
+                        </Text>
+                      ) : null}
+                      <Text
+                        style={s.hash}
+                        selectable
+                        onPress={() => void Linking.openURL(ethExplorerTx(chain, d.hash))}
+                        testID="eth-deposit-tx"
+                      >
+                        {t('eth.depositBlock', { block: d.blockNumber })} · {shortHash(d.hash)}
+                      </Text>
+                    </View>
+                  );
+                })
               )}
             </View>
           </>
@@ -319,6 +440,7 @@ const s = StyleSheet.create((theme) => ({
   address: { fontFamily: MONO_FONT, fontSize: 12, color: theme.colors.text.primary, marginTop: 4 },
   meta: { fontSize: 12, color: theme.colors.text.secondary, marginTop: 4 },
   error: { fontSize: 13, color: '#E5484D', marginBottom: 8 },
+  warn: { fontSize: 12, color: '#B45309', marginTop: 8 },
   notice: { fontSize: 13, color: '#1F9D55', marginBottom: 8 },
   link: { fontSize: 12, fontWeight: '600', color: theme.colors.text.link },
   btn: { marginTop: 10, backgroundColor: theme.colors.primary, borderRadius: 8, paddingVertical: 10, paddingHorizontal: 14, alignItems: 'center' },

@@ -80,6 +80,9 @@ describe('command signers', () => {
     expect(await new CommandTreasury('/treasury', runner).release(
       'usdt', 'l1-1', OMNIBUS, '2000000',
     )).toEqual({ txHash: '0xhash' });
+    expect(await new CommandTreasury('/treasury', runner).mintWrapped(
+      'big', OMNIBUS, '1000000', { operationId: 'opw' },
+    )).toEqual({ txHash: '0xhash' });
 
     expect(calls).toEqual([
       {
@@ -98,6 +101,13 @@ describe('command signers', () => {
         account: 'l1-1',
         destination: OMNIBUS,
         externalRaw: '2000000',
+      },
+      {
+        op: 'treasury-mint',
+        assetId: 'big',
+        destination: OMNIBUS,
+        externalRaw: '1000000',
+        operationId: 'opw',
       },
     ]);
   });

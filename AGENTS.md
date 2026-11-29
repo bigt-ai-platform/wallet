@@ -1343,3 +1343,291 @@ settings; without it the release only skips the issuer step).
   three unit suites, `pg-smoke.ts` on PostgreSQL 16, the Playwright P2P/Ethereum
   specs, `e2eremote.sh`/`e2etest.sh`, `yarn audit`, the image/manifest build and
   the per-region smoke test.
+
+## Notes as of 2026-11-29
+
+- **Deposit/withdraw and Ethereum safety pass.** A failing `eth_estimateGas`
+  is now split by cause: a revert/insufficient message raises
+  `TransferWouldFailError` and the UI refuses to sign (Submit off, reason
+  shown), while a transport error keeps the gas floor but marks the preview
+  `gasEstimated: false`. `lib/eth/errors.ts` owns the classification (code 3
+  or well-known revert text), so an unknown provider error can never silently
+  become "would fail". Deposit scans trust only built-in/user-added token
+  contracts (`lib/eth/deposits.ts`); a spam contract that calls itself USDT is
+  dropped. `EthAssetBalance.raw` is `bigint | null`, so a failed read is
+  "Balance unavailable" (Max disabled, no false "insufficient"), and a failed
+  `eth_getLogs` chunk sets `incomplete` instead of vanishing.
+- **Review and tracking.** `/withdraw` repeats the full EIP-55 address (the
+  confirm sheet also gets it as text for the WebAuthn path), warns for a
+  never-used recipient (`isFirstTimeRecipient`), and names TRON/Bitcoin inputs
+  (`detectAddressFamily`). Records carry `chainId`/`from`/nonce/fees/target/data;
+  legacy rows count as mainnet, and only the selected chain's pending rows are
+  re-queried. `EthActivityWatcher` polls pending withdrawals (one success/
+  failure notice, deduped) and new deposits (seed once, ≤5 notices/tick), so
+  leaving `/withdraw` does not lose the notice. A pending row blocks a second
+  send and offers Speed up / Cancel (`sendReplacement`: same nonce, fees
+  ≥ 12.5% higher; cancel is 0 ETH to self). `/withdraw` scans EIP-681 URIs via
+  `lib/eth/scan.ts` (wrong chain or token rejected). Deposit rows open the
+  explorer and show confirmations.
+- **Review fixes (deposit/withdraw pass).**
+  - The address-index chain check now compares **block hashes**:
+    `GET {base}/blocks/{number}` (the configured base already ends in
+    `/api/v2`) against our RPC's `eth_getBlockByNumber('latest')`. The old
+    `${base}/api/v2/config` became `/api/v2/api/v2/config` (404) on every real
+    Blockscout, so the safeguard never ran. A lagging/unknown index is allowed;
+    a hash mismatch is refused.
+  - Pending state is scoped by **signing account** (`WithdrawalRecord.from`)
+    and resolved by **nonce**, not receipt alone: once the account's mined
+    nonce passes a row's nonce, a sibling receipt marks the others `replaced`;
+    no sibling receipt marks them `dropped`. Speed up/Cancel no longer flips
+    the original to `replaced` on broadcast, so a mined original still records
+    its success and notice. Legacy rows without `from`/nonce are
+    non-replaceable but get a **Dismiss** action, so they cannot block sends.
+  - The withdrawal watcher state is keyed
+    `notifications/eth/<account>/<chainId>`, and deposit notices are seeded only
+    from a **complete** scan (`planDepositNotices(..., {complete})`), so a
+    failed first tick can no longer replay the 50k-block window as new.
+  - `/withdraw` reconciles from storage every 5 s and on foreground, so a row
+    finalized by the watcher unsticks Submit without a remount.
+- **Second review (deposit/withdraw pass).**
+  - The address-index chain check no longer compares our **head** with the
+    index (`GET {base}/blocks/{our-head}`). That was always 404 on a shorter
+    index (so a mainnet RPC + Sepolia index was never caught) and normally 404
+    on a correct lagging index too, while a tip reorg could falsely refuse it.
+    It now reads the index's own tip (`GET {base}/blocks`), probes a block ~12
+    confirmations below the **lower** of the two heads, and compares that
+    block's hash on both sides. A lagging index is accepted, a reorg at the tip
+    cannot cause a false alarm, and a much shorter Sepolia index behind a
+    mainnet RPC is refused.
+  - Withdrawal history links use `findEthChainById(withdrawalChainId(row))`, so
+    a row sent on Sepolia opens Sepolia's explorer even when mainnet is the
+    selected network.
+  - A confirmed `kind: 'cancel'` transaction announces **Transaction
+    cancelled** (`eth.cancelledTitle/Body`) instead of the old "Sent 0 USDT";
+    `withdrawalStateKey` shows the replaced original as **Cancelled** rather
+    than the generic "Replaced".
+  - Tests: `services/__tests__/eth.test.ts` covers the shorter-index refusal,
+    lagging/ahead acceptance and the unknown path; `lib/eth/__tests__/
+    activity.test.ts` covers the cancel notice kind; `lib/__tests__/
+    withdrawLocal.test.ts` covers the cancelled history label; `lib/eth/
+    __tests__/chains.test.ts` covers the per-chain explorer link.
+- **Verification (2026-11-29, second review).** `npx tsc --noEmit` clean;
+  `npx vitest run sources/lib sources/services sources/components` = 528 passed
+  / 3 skipped (the skipped three are the opt-in real-EVM integration test);
+  Playwright `ethereum.spec.ts` = 20/20 passed against a fresh web build with
+  `e2e/eth-rpc-mock.mjs`. `./e2e/eth-integration.sh` = 3/3 passed against a
+  local anvil (`ETH_RPC=http://127.0.0.1:18545`). This environment had no Node
+  or Docker daemon; Node 20.19.0 and Foundry were installed under
+  `/tmp/opencode`, and the Docker path of `eth-integration.sh` was **not** run
+  (the reusable-node path was). Playwright previously needed a
+  navigation-helper fix (pushed screens expose the bottom-bar "Menu", not
+  "Open navigation menu").
+- **Third review of the deposit/withdraw pass (review findings fixed).**
+  - A deposit payment that was sped up is resolved through `replacedBy`
+    (`resolveDepositPayment`): the deposit history shows the transaction that
+    mined as sent (pending issuer credit), never the replaced original as
+    **Failed**, and one row per payment (the superseded hash is dropped from
+    the merged list). A Speed up also keeps `kind: 'deposit'`, so its notice is
+    the deposit confirmation instead of a withdrawal "sent";
+    `eth.state_dismissed` is now translated in all 12 locales.
+  - History **Clear** is only offered when a settled row of the current account
+    + chain exists, and **Dismiss** is only offered for this signing account's
+    own pending row (both the render and the action check it).
+  - The address index is now **per network**: Sepolia defaults to the public
+    Blockscout index (`ETH_SEPOLIA_INDEX_URL`, `EXPO_PUBLIC_ETH_SEPOLIA_INDEX_URL`
+    overrides) because the platform `/ethindex` proxy serves mainnet; switching
+    networks drops an asset the new chain does not have (Sepolia no longer keeps
+    a mainnet USDT row ending in "Balance unavailable"). The e2e mock serves a
+    per-chain block hash so the index/chain check is actually exercised.
+  - Deposit notices use **per-source watermarks** (`watermark` for the token
+    scan, `nativeWatermark` for the lagging address index), so a >300-row
+    history cannot replay after trimming while a native deposit the index
+    reports late is still announced.
+  - New user-facing strings (`withdraw.depositPayment`, `deposit.state_confirming`,
+    `deposit.gasAvailable`, `deposit.gasUnknown`, `eth.depositsFailed`,
+    `eth.depositPaymentConfirmed*`, `eth.state_dismissed`) are translated in all
+    locales; `docs/ethereum.md` documents the per-network index and the
+    per-source watcher baseline.
+  - Verification: `npx tsc --noEmit` clean; `npx vitest run sources/lib
+    sources/services sources/components` = 548 passed / 3 skipped;
+    Playwright `ethereum.spec.ts` = 33/33 against a fresh web build (Node
+    20.19.0 installed under `/tmp/opencode`). The opt-in real-EVM
+    `eth-integration.sh` was not run (no anvil/docker here).
+
+## Notes as of 2026-11-29 (BIG on Ethereum, bidirectional)
+
+- **BIG.eth is a federated ERC-20 bridge, not the L0 vault peg.** `contracts/`
+  is a standalone Foundry project (`BigtAiToken` on OpenZeppelin v5.0.2
+  `ERC20` + `AccessControl`, vendored under `contracts/lib`; 6 decimals,
+  immutable cap, `MINTER_ROLE`-only mint, no proxy/owner drain). Deploy with a
+  Safe admin and an HSM/MPC minter. `forge test` = 8/8.
+- **Issuer bridge mode.** `ASSETS_JSON` gains an optional `bridge` block on an
+  EVM asset with `l1TokenId: "bc"`, decimals 6/6, a required `chainId` and
+  `redemptionAddress === l1CustodyAddress`. `wrap` verifies a confirmed L1 BIG
+  output + memo, credits the reserve atomically in `putRedeemRequest`, mints via
+  the new `treasury-mint` command and settles as `wrap` (supply increases, no
+  L1 holder credit). `unwrap` watches the ERC-20 into a per-user address (kind
+  `unwrap`, **no** reserve credit), pays native BIG on L1, verifies the payout
+  output and settles as `unwrap` (supply and reserve fall, no holder debit). A
+  `Transfer` from the zero address is ignored by the deposit scanner so a mint
+  to a deposit address can never create a second payout. `BRIDGE_LIVE=1` is the
+  operator switch; `/assets` publishes `wrapReady`/`unwrapReady` separately, so
+  a missing L1 payout signer no longer advertises an unwrap address.
+- **Status/health.** `/bridge/status?assetId=big` reports reserve/supply,
+  on-chain `totalSupply`, ERC-20 custody, in-flight wraps, L1 custody and the
+  invariant. Because BIG.eth has no burn, the identity is
+  `totalSupply === ledger supply + ERC-20 custody` (an unwrap leaves the token
+  in the per-user deposit address); `/health` fails only outside the finality
+  window when that identity or the L1 custody cover fails. The contract cap is
+  cumulative minted supply, so wrap admission checks
+  `totalSupply + pendingWrap + amount <= maxSupplyRaw` (the ledger supply alone
+  let a re-wrap pass and revert on chain).
+- **Wallet.** `/big-bridge` (NETWORK, next to Ethereum) has L1 → Ethereum and
+  Ethereum → L1 tabs. Every contract/address/limit/chain id comes from the
+  issuer's `/assets` (`lib/bigBridge.ts` checksum-validates the base58 custody
+  address, rejects a half-valid row and blocks both directions on a chain-id
+  mismatch); wrap reuses the signed-intent + `payOnLayer1` flow, unwrap reuses
+  `prepare/sendTokenTransfer` with a fee ceiling. History queries both the
+  primary and EC accounts (a wrap is stored under the primary, an unwrap under
+  the EC account), polls every 15 s and raises a system notice when a mint or
+  payout completes. `system.bigBridge*` notices and the `bigBridge.*` screen
+  block are translated in all 12 locales.
+- **Verification (2026-11-29, final review pass):** issuer `tsc --noEmit`
+  clean and `vitest run` **281 passing / 0 failed** (23 files); app
+  `tsc --noEmit` clean and `vitest run sources/lib sources/services`
+  **573 passing / 3 skipped**; `contracts: forge test` **8/8**;
+  Playwright `e2e/playwright/tests/big-bridge.spec.ts` **11/11** against a
+  fresh `EXPO_PUBLIC_E2E_AUTOCONFIRM=1` web export + issuer/RPC routes
+  (render, wrap happy path, pause/rotation re-check, unwrap send, history,
+  probe failure, minimum, pause, wrong network, malformed custody), and the
+  full `e2e/playwright/tests/ethereum.spec.ts` **38/38** on the same build.
+  Serve the export with a **threaded** static server: a single-threaded
+  `python -m http.server` makes several Ethereum specs time out/flap, and its
+  POST 501 is not the 404/405 the "missing proxy" spec expects.
+  `pg-smoke.ts` was **not** run here (no PostgreSQL/docker daemon), nor a
+  Sepolia/mainnet deployment (no funds/keys); the new
+  `sumPaidBridgeUnwraps` SQL has not been exercised against Postgres.
+  The end-to-end wrap **send** still needs a funded L1 harness; the specs
+  cover the wrap path only up to the issuer-published target.
+- **Unwrap pays a base58 EC account, and wrap does not credit an L1 balance.**
+  A PQ address envelope does not expose the pubkey hash the node indexes, so
+  `/deposit-address?assetId=big` refuses a PQ account (400) and the screen
+  derives the EC key's base58 address (`l1AccountFromEcKey`). `settleOperation`
+  gained `wrap`/`unwrap` effects: wrap raises supply/reserve but not a holder
+  balance (the user was paid on Ethereum); unwrap retires supply/reserve with no
+  pending debit. `getIssuerAssets` now accepts the issuer's **base58** L1
+  `redemptionAddress` as well as an EVM one (it used to drop every real
+  redemption row).
+- **Bridge review fixes (2026-11-29, second pass).** A failed on-chain probe is
+  now *unknown*, never agreement: `/bridge/status` sets `invariant.ok=false` and
+  `/health` adds a `bridgeBreaches` entry, and the wallet shows the probe reason
+  instead of "Ledger and on-chain checks agree". Every in-flight unwrap used to
+  look insolvent (`totalSupply < supply + custody` while the ERC-20 sat in
+  custody awaiting its L1 payout), so `sumPendingBridgeUnwraps` now widens the
+  allowed window downward and `/bridge/status` publishes `pendingUnwrapRaw`.
+  Wrap admission counts **admitted-but-unminted** wraps
+  (`sumAdmittedBridgeMints`) and re-checks the cumulative contract cap inside
+  `putRedeemRequest` under a per-asset `pg_advisory_xact_lock`, so two accepted
+  wraps cannot both fit a cap that only allows one. The `bigBridge.*` screen
+  block is translated in all 12 locales, and Playwright `big-bridge.spec.ts`
+  now drives the wrap happy path against a same-origin L1 stub (one funded BIG
+  UTXO): it asserts the exact custody address, 1:1 amount, memo
+  `wallet-redeem:v1:big:<amount>:<account>` and the `/redeem-intents` payload,
+  plus the probe-failure notice. `pg-smoke.ts` grew admission/pending-unwrap
+  cases; it was not run here (no PostgreSQL daemon), and `big-bridge.spec.ts`
+  needs a fresh `EXPO_PUBLIC_E2E_AUTOCONFIRM=1` web export — a stale `dist/`
+  fails the pause/network/custody cases.
+- **Bridge review fixes (third pass).** (1) The supply invariant's deficit
+  direction is now `onChainTotalSupply >= supplyRaw`, not
+  `>= supply + custody - pendingUnwrap`: `erc20CustodyRaw` is read at `latest`
+  and includes a transfer the scanner has not recorded yet, which is extra
+  backing. (2) `custodyCovers` subtracts `sumPaidBridgeUnwraps` (a usable
+  `payout_ref`, unsettled), because a broadcast payout spends the custody UTXO
+  before the ledger reserve falls. (3) `main.ts` resolves the L1 signer through
+  `src/signerMode.ts`, shared with `cli.ts`, so an explicit
+  `L1_SIGNER=refusing` (or local without `L1_URL`) can no longer be advertised
+  as `unwrapReady`. (4) Wrap re-reads `/assets` before `payOnLayer1` **and**
+  after the approval sheet, refusing a pause/rotation/limit change
+  (`checkWrapReadiness`, `lib/bigBridge.ts`); two Playwright cases cover it.
+  (5) The screen used camelCase (`errUnlock`) while i18n defines
+  `err_unlock`/`err_l1`/`err_no_l1`; fixed, and the i18n test now reads every
+  locale's `bigBridge` block (the generic parser skipped the minified one) and
+  checks each `t('bigBridge.…')`. (6) `/assets` withholds
+  `bridge.l1CustodyAddress` while paused/unready; the client accepts a paused
+  row without one but not an open row. (7) Funded wraps now defer on an
+  L1/EVM read failure (`verifyRedemption`, `externalSupply`, payout receipt)
+  and unwrap payout reads defer instead of failing a broadcast row. (8) The
+  token uses vendored OpenZeppelin v5.0.2; `/metrics` publishes the bridge
+  series (`invariant_ok`, paused, pending/paid, on-chain supply, custody,
+  failed wrap/unwrap), with `NaN` for unknown on-chain values.
+- **Bridge review fixes (2026-11-29, fourth pass).** (1) The wrap confirm sheet
+  and the pending-funding list printed the raw smallest-unit amount with a
+  "BIG" label (a 1,000,000× overstatement). Both now use
+  `bridgeDisplayAmount` (`lib/bigBridge.ts` → `formatUnits`, 6 dp); a unit test
+  pins `1_000_000n → "1"` and the Playwright failed-wrap case asserts the
+  pending row shows `· 1`, not `· 1000000`. (2) `cli sweep` selected every
+  per-user EVM asset, so adding the documented BIG row (bridge assets have no
+  `custodyAddress`) threw for the whole run, and an omnibus would have moved
+  unwrap backing. `runSweep` now skips `asset.bridge` and refuses an explicit
+  bridge `SWEEP_ASSET_ID`; `config.ts` requires `depositAddressMode: "per-user"`
+  and rejects `custodyAddress` on a bridge. (3) `/bridge/status`, `/health` and
+  `/metrics` each rebuilt the probe on every request (the wallet polls every
+  15 s). `buildServer` now caches one probe per asset per
+  `BRIDGE_PROBE_TTL_MS` (default 15 s) with single-flight and re-reads once per
+  window when a cached value would report a breach (so a just-settled wrap
+  cannot keep `/health` red). The probe is two `eth_call`s (`totalSupply`,
+  `cap`) plus one address-indexed L1 custody read; ERC-20 custody
+  (`erc20Custody`) is a cheap ledger `SUM` of recorded unwraps, not a
+  per-address `balanceOf` fan-out. Tests: `bridge.test.ts`
+  probe-cache/forced-refresh and `sweep.evm.test.ts` bridge-skip cases.
+- **Bridge review fixes (2026-11-29, fifth pass).** (1) The wallet gates both
+  send paths on a live `/bridge/status`: `invariant.ok`/`probeError` plus, for
+  a wrap, a known `wrapHeadroomRaw` (`effectiveCap - onChain - pending -
+  admitted`). A failed probe or a full cumulative mint cap disables the action
+  and is re-checked immediately before and after the confirm sheet, so the L1
+  BIG / ERC-20 transfer is not sent only to be rejected at admission
+  (`bridgeStatusGate`, `big-bridge.tsx`; Playwright unverifiable + cap cases).
+  (2) `/health` now includes `capConsistent` in its `bridgeBreaches`, so a
+  configured cap above the deployed `cap()` cannot stay green. (3)
+  `sumPendingBridgeMints`/`sumPendingBridgeUnwraps` count only
+  `pending`/`processing`, so a failed wrap whose mint nevertheless landed
+  surfaces as `supplyWithinFlight:false` instead of masking an over-mint.
+  (4) An out-of-range unwrap whose ERC-20 was returned off-chain can be marked
+  terminal `refunded` with `cli.js refund <id>` (no payout ref/attempt); the
+  row is never claimable and is excluded from both pending and custody sums,
+  so a later limit change cannot pay a second leg. Schema/domain/metrics gained
+  the status, and the wallet shows it. Verification in the container:
+  issuer 297/297, app 575 passed / 3 skipped (2 unrelated `walletFile` browser
+  tests fail with `URL is not a constructor`), `forge test` 8/8, Playwright
+  `big-bridge.spec.ts` 14/14 and `ethereum.spec.ts` 38/38. `pg-smoke.ts` and a
+  Sepolia/mainnet deployment remain unrun (no PostgreSQL/docker daemon, no
+  keys/funds); live evidence is still the launch gate.
+
+- **Bridge review fixes (2026-11-29, sixth pass).** The wallet's wrap preflight
+  and the authoritative admission disagreed for one row: a `failed` wrap that
+  carries a usable `payout_ref` (a reverted/mismatched mint, retried later) was
+  counted by neither `sumPendingBridgeMints` (only `pending`/`processing`) nor
+  `sumAdmittedBridgeMints` (excludes a recorded payout), while the
+  in-transaction admission counted every non-`completed` wrap. `/bridge/status`
+  therefore advertised headroom that `POST /redeem-intents` then refused with
+  `409` — after `doWrap` had already sent the irreversible L1 BIG into custody.
+  A new `sumCapReservingBridgeMints` is now the single definition used by
+  `wrapHeadroomRaw`, the route pre-check and `putRedeemRequest` (memory + pg):
+  every unsettled wrap except `completed`/`refunded`, so a failed-with-payout
+  row keeps its capacity for the retry (if it did land it is also in `onChain`;
+  counting it twice only refuses a wrap, never strands one).
+  `sumPendingBridgeMints` is unchanged and still drives `supplyWithinFlight`, and
+  `/bridge/status` publishes `capReservingWrapRaw` beside `pendingWrapRaw`/
+  `admittedWrapRaw`. Tests: `bridge.test.ts` "publishes the same wrap headroom
+  that admission enforces after a failed mint", `store.test.ts` "keeps cap
+  capacity reserved for a failed wrap that may be re-minted", plus
+  `pg-smoke.ts` checks for the new sum and the refused follow-up admission.
+  Verification (2026-11-29): issuer `tsc --noEmit` clean and `vitest run`
+  **299/299**; app `tsc --noEmit` clean and `vitest run sources/lib
+  sources/services sources/components` **577 passed / 3 skipped**; `forge test`
+  **8/8**; `pg-smoke.ts` **RESULT=OK** against a local PostgreSQL 16.2 (no
+  docker daemon; a zonky embedded-postgres tarball was run from `/tmp`);
+  Playwright `big-bridge.spec.ts` **14/14** and `ethereum.spec.ts` **38/38**
+  against a fresh `EXPO_PUBLIC_E2E_AUTOCONFIRM=1` export. No Sepolia/mainnet
+  deployment was performed here (no keys/funds), so live evidence is still the
+  launch gate.

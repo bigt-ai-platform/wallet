@@ -28,6 +28,9 @@ import {
 /** keccak256("Transfer(address,address,uint256)") */
 export const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 
+/** The mint/burn sender in an ERC-20 `Transfer` log. */
+export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
 /** One allocated per-user deposit address and the L1 account it credits. */
 export interface DepositAddressEntry {
   address: string;
@@ -120,6 +123,44 @@ export class EvmChainClient implements ChainClient {
       throw new Error('RPC did not return a finalized block; refusing to treat latest as final');
     }
     return Number.parseInt(block.number, 16);
+  }
+
+  /** ERC-20 `totalSupply()` at the latest block, for bridge reconciliation. */
+  async totalSupply(asset: AssetConfig): Promise<bigint> {
+    if (!asset.contract) throw new Error(`asset ${asset.assetId} has no contract`);
+    const result = await this.rpc<string>('eth_call', [
+      { to: asset.contract, data: '0x18160ddd' },
+      'latest',
+    ]);
+    return result && result !== '0x' ? BigInt(result) : 0n;
+  }
+
+  /**
+   * Immutable ERC-20 `cap()` at the latest block. A bridge admission must use
+   * `min(config.maxSupplyRaw, cap())`: a config cap above the deployed contract
+   * cap admits a wrap whose mint reverts after the user's L1 BIG is in custody.
+   */
+  async cap(asset: AssetConfig): Promise<bigint> {
+    if (!asset.contract) throw new Error(`asset ${asset.assetId} has no contract`);
+    const result = await this.rpc<string>('eth_call', [
+      { to: asset.contract, data: '0x355274ea' },
+      'latest',
+    ]);
+    return result && result !== '0x' ? BigInt(result) : 0n;
+  }
+
+  /**
+   * ERC-20 `balanceOf(address)` at the latest block. Not used by the bridge
+   * probe: ERC-20 custody is the ledger's recorded unwrap total.
+   */
+  async balanceOf(asset: AssetConfig, address: string): Promise<bigint> {
+    if (!asset.contract) throw new Error(`asset ${asset.assetId} has no contract`);
+    const data = `0x70a08231${padAddress(address).slice(2)}`;
+    const result = await this.rpc<string>('eth_call', [
+      { to: asset.contract, data },
+      'latest',
+    ]);
+    return result && result !== '0x' ? BigInt(result) : 0n;
   }
 
   async deposits(
@@ -355,6 +396,10 @@ export class EvmChainClient implements ChainClient {
     const from = unpadAddress(log.topics[1]!);
     const to = unpadAddress(log.topics[2]!);
     if (!from || !to) return false;
+    // A bridge wrap mints the ERC-20 to an address that may itself be a
+    // per-user deposit address. A mint is not an unwrap deposit: counting it
+    // would pay the same value out on L1 a second time.
+    if (asset.bridge && from === ZERO_ADDRESS) return false;
     if (BigInt(log.data).toString() !== operation.amountRaw) return false;
 
     const byAddress = new Map<string, string>();
@@ -401,8 +446,12 @@ export class EvmChainClient implements ChainClient {
       if (candidate.address?.toLowerCase() !== asset.contract!.toLowerCase()) return false;
       if (candidate.topics?.[0]?.toLowerCase() !== TRANSFER_TOPIC) return false;
       if (!candidate.topics || candidate.topics.length < 3) return false;
+      const from = unpadAddress(candidate.topics[1]!);
       const to = unpadAddress(candidate.topics[2]!);
       if (!to || to.toLowerCase() !== destination) return false;
+      // A wrap is a mint: a transfer from another holder to the same address
+      // must not satisfy it.
+      if (operation.kind === 'wrap' && from !== ZERO_ADDRESS) return false;
       try {
         return BigInt(candidate.data) === expected;
       } catch {
@@ -422,6 +471,10 @@ export class EvmChainClient implements ChainClient {
     const from = unpadAddress(log.topics[1]!);
     const to = unpadAddress(log.topics[2]!);
     if (!from || !to) return undefined;
+    // A bridge wrap mints the ERC-20 to an address that may itself be a
+    // per-user deposit address. A mint is not an unwrap deposit: counting it
+    // would pay the same value out on L1 a second time.
+    if (asset.bridge && from === ZERO_ADDRESS) return undefined;
     const value = BigInt(log.data);
     if (value <= 0n) return undefined;
     // The destination address is the attribution key when it was allocated to

@@ -48,10 +48,19 @@ function outputRow(over: Record<string, unknown> = {}) {
     tokenId: 'aa11',
     memo: redemptionMemo('usdt', '500', 'w1'),
     confirmed: true,
+    spent: false,
+    spendPending: false,
     value: { value: '500', tokenHex: 'aa11' },
     ...over,
   };
 }
+
+type HistoryBody = {
+  fromaddress: string;
+  toaddress: string;
+  starttime: null;
+  endtime: null;
+};
 
 function source(rows: unknown[], bodies: unknown[] = []) {
   return new NodeOutputsSource({
@@ -80,12 +89,25 @@ describe('read-only redemption address', () => {
       .toThrow(/no redemption address/);
   });
 
-  it('reads confirmed outputs for the redemption address without a key', async () => {
-    const bodies: Array<{ url: string; body: string[] }> = [];
+  it('reads a user address for an unwrap payout verification', async () => {
+    const bodies: Array<{ url: string; body: HistoryBody }> = [];
+    const userHash = '11223344556677889900aabbccddeeff00112233';
+    const user = addressFromHashHex(userHash);
+    const rows = await source([outputRow({ address: user })], bodies).outputsFor?.(user, 'aa11');
+    expect(rows).toHaveLength(1);
+    // Address-indexed history, not the pubkey-hash `/getOutputs` view.
+    expect(bodies[0].body).toEqual({
+      fromaddress: '', toaddress: user, starttime: null, endtime: null,
+    });
+  });
+
+  it('reads the address-indexed history for the redemption address without a key', async () => {
+    const bodies: Array<{ url: string; body: HistoryBody }> = [];
     const rows = await source([outputRow()], bodies).tokenOutputs('aa11');
-    expect(bodies[0].url).toBe('http://l1.test/getOutputs');
-    // The node is asked by pubkey hash, never by a private key or address.
-    expect(bodies[0].body).toEqual([HASH]);
+    expect(bodies[0].url).toBe('http://l1.test/getOutputsHistory');
+    expect(bodies[0].body).toEqual({
+      fromaddress: '', toaddress: ADDRESS, starttime: null, endtime: null,
+    });
     expect(rows).toEqual([{
       blockHash: '',
       txHash: TX,
@@ -95,12 +117,29 @@ describe('read-only redemption address', () => {
       address: ADDRESS,
       memo: redemptionMemo('usdt', '500', 'w1'),
       confirmed: true,
+      spent: false,
+      spendPending: false,
     }]);
   });
 
-  it('drops other tokens and unconfirmed outputs', async () => {
+  it('normalizes the node history field spellings before parsing', async () => {
+    const { tokenId: _tokenId, hashHex: _hashHex, ...rest } = outputRow();
+    const rows = await source([{ ...rest, tokenid: 'aa11', txhash: TX }]).tokenOutputs('aa11');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ tokenId: 'aa11', txHash: TX, address: ADDRESS });
+  });
+
+  it('keeps a spent historical output so a proof survives a custody payout', async () => {
+    const rows = await source([outputRow({ spent: true })])
+      .tokenOutputs('aa11');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ confirmed: true, spent: true, spendPending: false });
+  });
+
+  it('drops other tokens/addresses and keeps an unconfirmed row', async () => {
     const rows = await source([
       outputRow({ tokenId: 'bb22', value: { value: '9', tokenHex: 'bb22' } }),
+      outputRow({ address: 'someone-else' }),
       outputRow({ confirmed: false }),
     ]).tokenOutputs('aa11');
     expect(rows).toHaveLength(1);

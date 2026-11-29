@@ -114,3 +114,30 @@ export function requireAddress(value: string): string {
 export function sameAddress(a: string, b: string): boolean {
   return isAddress(a) && isAddress(b) && stripHexPrefix(a).toLowerCase() === stripHexPrefix(b).toLowerCase();
 }
+
+const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
+
+/**
+ * Which chain family an address belongs to, by its textual format only.
+ *
+ * The wallet sends EVM transfers, so a TRON (`T…`) or Bitcoin (`bc1…`,
+ * `1…`, `3…`) address is not merely invalid — it is a valid address for a
+ * network this screen cannot send to. Naming the network is the safety rule in
+ * `docs/assets-deposit-withdraw.md` §8; the generic "invalid address" text
+ * makes users retry with a wrong-network address.
+ */
+export type AddressFamily = 'ethereum' | 'tron' | 'bitcoin' | 'unknown';
+
+export function detectAddressFamily(value: string): AddressFamily {
+  const text = value.trim();
+  if (isAddress(text)) return 'ethereum';
+  // TRON: base58check, 34 characters, always starts with T.
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(text)) return 'tron';
+  // Bitcoin bech32/bech32m (mainnet bc1, testnet tb1, regtest bcrt1).
+  if (/^(bcrt1|tb1|bc1)[02-9ac-hj-np-z]{11,71}$/i.test(text)) return 'bitcoin';
+  // Bitcoin legacy P2PKH/P2SH (1…, 3…) and testnet (m…, n…, 2…).
+  if (/^[13mn2][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(text) && BASE58.test(text)) {
+    return 'bitcoin';
+  }
+  return 'unknown';
+}

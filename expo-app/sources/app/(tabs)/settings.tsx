@@ -21,6 +21,7 @@ import { isDeviceUnlockSupported } from '@/services/deviceAuth';
 import {
   getEthSettings,
   selectableEthChains,
+  setEthIndexUrl,
   setEthNetwork,
   setEthRpcUrl,
 } from '@/services/ethRpc';
@@ -86,6 +87,7 @@ export default function SettingsScreen() {
   const [activeChainId, setActiveChainId] = React.useState(() => httpService.getActiveL1ChainId());
   const [ethNetwork, setEthNetworkState] = React.useState(() => getEthSettings().network);
   const [ethRpc, setEthRpcState] = React.useState(() => getEthSettings().rpcUrl);
+  const [ethIndex, setEthIndexState] = React.useState(() => getEthSettings().indexUrl);
   const bridgeSettings = React.useMemo(() => getBridgeSettings(), []);
   const [bridgeApi, setBridgeApi] = React.useState(bridgeSettings.apiUrl);
   const [bridgeMin, setBridgeMin] = React.useState(bridgeSettings.minUsdt);
@@ -151,6 +153,7 @@ export default function SettingsScreen() {
   const saveEthSettings = () => {
     setEthNetwork(ethNetwork);
     setEthRpcUrl(ethRpc);
+    setEthIndexUrl(ethIndex);
     setBridgeSettings({
       apiUrl: bridgeApi,
       minUsdt: bridgeMin,
@@ -292,6 +295,11 @@ export default function SettingsScreen() {
         <TextInput style={s.input} value={ethRpc} onChangeText={setEthRpcState}
           placeholder={t('settings.ethRpcPh')} placeholderTextColor={s.placeholder.color}
           autoCapitalize="none" autoCorrect={false} keyboardType="url" testID="eth-rpc-input" />
+        <Text style={s.cardLabel}>{t('settings.ethIndex')}</Text>
+        <Text style={s.settingDesc}>{t('settings.ethIndexDesc')}</Text>
+        <TextInput style={s.input} value={ethIndex} onChangeText={setEthIndexState}
+          placeholder={t('settings.ethIndexPh')} placeholderTextColor={s.placeholder.color}
+          autoCapitalize="none" autoCorrect={false} keyboardType="url" testID="eth-index-input" />
         <TouchableOpacity style={s.saveBtn} onPress={saveEthSettings} testID="eth-rpc-save">
           <Text style={s.saveBtnText}>{t('settings.save')}</Text>
         </TouchableOpacity>

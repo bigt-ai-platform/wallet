@@ -62,6 +62,29 @@ jobs:
           yarn workspace asset-issuer test
           yarn workspace p2p-engine test
 
+  # The BIG.eth token lives in a standalone Foundry project, so the workspace
+  # build does not compile or test it. Keep the contract gate in CI.
+  contracts:
+    name: Contracts (Foundry)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      - name: Check contract formatting
+        working-directory: ./contracts
+        run: forge fmt --check
+
+      - name: Run contract tests
+        working-directory: ./contracts
+        run: forge test
+
   # Job 2: Unit Tests
   unit-tests:
     name: Unit Tests

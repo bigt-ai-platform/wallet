@@ -5,6 +5,8 @@
  *   node dist/cli.js loop      the same, every INTERVAL_MS (default 60 s)
  *   node dist/cli.js attest    publish reserve attestations only
  *   node dist/cli.js health    print the solvency check and exit non-zero on breach
+ *   node dist/cli.js refund ID mark an unclaimed unwrap whose ERC-20 was returned
+ *                              off-chain as `refunded` (never paid later)
  *
  * Env:
  *   DATABASE_URL | POSTGRES_URL   required outside Test (never the memory store)
@@ -36,6 +38,7 @@ import { EvmChainClient } from './chain.evm.js';
 import { assetsFromEnv, type AssetConfig } from './config.js';
 import { reconcile, type Operation } from './domain.js';
 import { runOnce, type DepositVerifier, type L1Minter, type PayoutVerifier, type Treasury } from './executor.js';
+import { resolveL1Signer } from './signerMode.js';
 import { runSweep } from './sweep.evm.js';
 import {
   CommandL1Minter,
@@ -48,20 +51,23 @@ import {
 import { publishAttestations } from './attestation.js';
 import {
   BigtAiL1Minter,
+  BigtAiL1PayoutVerifier,
   BigtAiRedemptionVerifier,
   RefusingTreasury,
   composeChainClient,
+  liquidCustodyRaw,
   type RedemptionMatch,
   type WalletLike,
 } from './l1.js';
 import { createBigtAiWallet } from './l1.bigt-ai.js';
 import { NodeOutputsSource, type OutputsSource } from './l1.read.js';
 import { buildServer } from './server.js';
+import type { BridgeProbe } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
 import { scanDeposits, scanRedemptions, ScanBudgetExceededError, type ChainClient } from './watcher.js';
 
-export type Command = 'once' | 'loop' | 'attest' | 'health' | 'serve' | 'sweep';
+export type Command = 'once' | 'loop' | 'attest' | 'health' | 'serve' | 'sweep' | 'refund';
 
 export interface SweepConfig {
   live: boolean;
@@ -96,6 +102,10 @@ export interface CliOptions {
   l1MintCommand?: string;
   treasuryCommand?: string;
   treasuryLive: boolean;
+  /** Operator switch for BIG <-> ERC-20 bridge work (BRIDGE_LIVE=1). */
+  bridgeLive: boolean;
+  /** `refund <operationId>`: terminal off-chain refund of an unclaimed row. */
+  refundOperationId?: string;
   signerTimeoutMs: number;
   /** Operator credential for `/mint-requests`; absent = mint API disabled. */
   mintToken?: string;
@@ -106,7 +116,7 @@ export interface CliOptions {
   sweep: SweepConfig;
 }
 
-const COMMANDS: Command[] = ['once', 'loop', 'attest', 'health', 'serve', 'sweep'];
+const COMMANDS: Command[] = ['once', 'loop', 'attest', 'health', 'serve', 'sweep', 'refund'];
 
 function bigintEnv(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint {
   const raw = (env[name] ?? fallback).trim();
@@ -134,15 +144,9 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     throw new Error('DATABASE_URL (or POSTGRES_URL) is required outside Test');
   }
 
-  const l1MintCommand = env.L1_MINT_COMMAND?.trim() || undefined;
-  const rawSigner = env.L1_SIGNER?.trim()
-    || (l1MintCommand ? 'command' : env.L1_ISSUER_KEY ? 'local' : 'refusing');
-  if (rawSigner !== 'local' && rawSigner !== 'command' && rawSigner !== 'refusing') {
-    throw new Error(`L1_SIGNER must be local, command or refusing, got '${rawSigner}'`);
-  }
-  if (rawSigner === 'command' && !l1MintCommand) {
-    throw new Error('L1_SIGNER=command requires L1_MINT_COMMAND');
-  }
+  const signer = resolveL1Signer(env);
+  const l1MintCommand = signer.mintCommand;
+  const rawSigner = signer.mode;
   const signerTimeoutMs = Number(env.SIGNER_TIMEOUT_MS ?? 30_000);
   if (!Number.isFinite(signerTimeoutMs) || signerTimeoutMs <= 0) {
     throw new Error('SIGNER_TIMEOUT_MS must be a positive number');
@@ -182,6 +186,10 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       ? { treasuryCommand: env.TREASURY_RELEASE_COMMAND.trim() }
       : {}),
     treasuryLive: env.ALLOW_LIVE_TREASURY === '1',
+    bridgeLive: env.BRIDGE_LIVE === '1',
+    ...(command === 'refund'
+      ? { refundOperationId: (argv[1] ?? env.REFUND_OPERATION_ID ?? '').trim() }
+      : {}),
     signerTimeoutMs,
     ...(env.MINT_API_TOKEN?.trim() ? { mintToken: env.MINT_API_TOKEN.trim() } : {}),
     ...(env.HEARTBEAT_FILE?.trim() ? { heartbeatFile: env.HEARTBEAT_FILE.trim() } : {}),
@@ -224,6 +232,18 @@ export interface Pipeline {
    * different matching output in the same transaction would otherwise pass.
    */
   verifyRedemptionExact?: (operation: Operation, asset: AssetConfig) => Promise<boolean>;
+  /** Confirms an `unwrap` L1 payout to the user's account. */
+  verifyL1Payout?: (operation: Operation, asset: AssetConfig) => Promise<boolean>;
+  /** Master operator switch for bridge work (BRIDGE_LIVE + any adapter). */
+  bridgeEnabled: boolean;
+  /** True when a wrap (L1 BIG -> ERC-20) can be minted. */
+  wrapEnabled: boolean;
+  /** True when L1 payouts for unwrap are possible (L1 signer configured). */
+  unwrapEnabled: boolean;
+  /** Read-only on-chain/ledger probes for `/bridge/status` and `/health`. */
+  bridgeProbe?: BridgeProbe;
+  /** Probe cache window shared by `/bridge/status`, `/health` and `/metrics`. */
+  bridgeProbeTtlMs?: number;
   /** Mint/deposit work may be executed (signing configured and enabled). */
   mintingEnabled: boolean;
   /** Treasury release is wired (withdrawal/redeem may be executed). */
@@ -279,11 +299,22 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
   const redemptionAddresses = options.assets
     .filter((asset) => asset.enabled && asset.redemptionAddress)
     .map((asset) => asset.redemptionAddress as string);
-  const outputs: OutputsSource | undefined = verificationWallet
-    ?? (options.l1Url && redemptionAddresses.length > 0
-      ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
-      : undefined);
+  // Prefer the keyless history source even when a local signing wallet exists:
+  // `WalletLike.tokenOutputs` lists spendable candidates only, and the custody
+  // account spends wrap funding when it pays an unwrap.
+  const outputs: OutputsSource | undefined = options.l1Url && redemptionAddresses.length > 0
+    ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
+    : verificationWallet;
   const verifier = outputs ? new BigtAiRedemptionVerifier(outputs, options.assets) : undefined;
+  // An address-indexed **history** read is needed to verify an unwrap payout to
+  // a user's own L1 account (spent outputs still prove the payment). The node's
+  // public `/getOutputsHistory` is keyless, so this works with an HSM minter.
+  const nodeOutputs = options.l1Url && redemptionAddresses.length > 0
+    ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
+    : undefined;
+  const l1PayoutVerifier = nodeOutputs
+    ? new BigtAiL1PayoutVerifier(nodeOutputs, options.assets)
+    : undefined;
   // A command-mode signer is configured independently of the live switch, so
   // the switch must be checked here: without it an unattended worker would sign
   // against a real policy while `ALLOW_LIVE_L1=0` says "report only". The local
@@ -294,6 +325,35 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     : options.l1Signer === 'local' ? !!walletLike : false;
   const mintingEnabled = options.live && canSign;
   const releaseEnabled = options.treasuryLive && !!options.treasuryCommand;
+  // The two directions have different signers, so they are ready separately:
+  // wrap needs the treasury mint adapter and the L1 funding verifier; unwrap
+  // needs the L1 payout signer and the address-indexed payout verifier. A
+  // single flag made `/assets` advertise unwrap while the worker could never pay.
+  const wrapEnabled = options.bridgeLive && releaseEnabled && !!deposits
+    && !!verifier && !!nodeOutputs;
+  const unwrapEnabled = options.bridgeLive && mintingEnabled && !!deposits && !!l1PayoutVerifier;
+  const bridgeEnabled = wrapEnabled || unwrapEnabled;
+  const bridgeProbeTtlMs = Math.max(0, Number(process.env.BRIDGE_PROBE_TTL_MS ?? '') || 15_000);
+  const bridgeProbe: BridgeProbe | undefined = deposits && nodeOutputs
+    ? {
+      totalSupply: (asset) => deposits.totalSupply(asset),
+      supplyCap: (asset) => deposits.cap(asset),
+      custodyBalance: async (asset) => {
+        if (!asset.bridge) throw new Error(`asset ${asset.assetId} is not a bridge asset`);
+        const outputsFor = nodeOutputs.outputsFor;
+        if (!outputsFor) throw new Error('address-indexed outputs source is not available');
+        const rows = await outputsFor.call(nodeOutputs, asset.bridge.l1CustodyAddress, asset.l1TokenId ?? 'bc');
+        // History includes spent/spend-pending rows: they prove a past funding
+        // payment but cannot be paid out again.
+        return liquidCustodyRaw(rows, asset.bridge.l1CustodyAddress);
+      },
+      // Unwraps leave the ERC-20 in the per-user deposit addresses (no burn),
+      // so on-chain totalSupply no longer equals the ledger supply. Count only
+      // recorded unwrap deposits: a wrap mint to one of these addresses is
+      // supply, and a `balanceOf` scan would hide a minter over-mint.
+      erc20Custody: (asset) => store.sumBridgeUnwraps(asset.assetId),
+    }
+    : undefined;
 
   return {
     store,
@@ -313,6 +373,12 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     ...(deposits ? { verifyPayout: (op, asset) => deposits.verifyPayout(op, asset) } : {}),
     ...(verifier ? { verifyRedemption: (op, asset) => verifier.check(op, asset) } : {}),
     ...(verifier ? { verifyRedemptionExact: (op, asset) => verifier.verify(op, asset) } : {}),
+    ...(l1PayoutVerifier ? { verifyL1Payout: (op, asset) => l1PayoutVerifier.verify(op, asset) } : {}),
+    bridgeEnabled,
+    wrapEnabled,
+    unwrapEnabled,
+    ...(bridgeProbe ? { bridgeProbe } : {}),
+    bridgeProbeTtlMs,
     mintingEnabled,
     releaseEnabled,
     staleClaimMs: options.staleClaimMs,
@@ -540,12 +606,24 @@ export async function runPass(pipeline: Pipeline): Promise<PassSummary> {
     now: () => new Date().toISOString(),
     mintingEnabled: pipeline.mintingEnabled,
     releaseEnabled: pipeline.releaseEnabled,
+    bridgeEnabled: pipeline.bridgeEnabled,
+    wrapEnabled: pipeline.wrapEnabled,
+    unwrapEnabled: pipeline.unwrapEnabled,
+    ...(pipeline.bridgeProbe
+      ? {
+        externalSupply: (asset: AssetConfig) => pipeline.bridgeProbe!.totalSupply(asset),
+        ...(pipeline.bridgeProbe.supplyCap
+          ? { contractCap: (asset: AssetConfig) => pipeline.bridgeProbe!.supplyCap!(asset) }
+          : {}),
+      }
+      : {}),
     // The scanner just failed or could not read the finalized head: its RPC is
-    // also what re-verifies a deposit, so leave unverified deposits queued
+    // also what re-verifies a deposit or unwrap, so leave unverified rows queued
     // rather than failing them for the outage.
     deferDeposits: !!summary.scanError || !!summary.scanHeadTimeout,
     ...(pipeline.verifyDeposit ? { verifyDeposit: pipeline.verifyDeposit } : {}),
     ...(pipeline.verifyPayout ? { verifyPayout: pipeline.verifyPayout } : {}),
+    ...(pipeline.verifyL1Payout ? { verifyL1Payout: pipeline.verifyL1Payout } : {}),
     // Releases require the exact outpoint verifier. The status-only intake
     // check is not a settlement check; if the exact verifier is absent the
     // executor fails closed instead of falling back to it.
@@ -580,6 +658,24 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const options = parseCli(argv);
   const pipeline = buildPipeline(options);
   try {
+    if (options.command === 'refund') {
+      const id = options.refundOperationId;
+      if (!id) throw new Error('refund requires an operation id: `cli.js refund <operationId>` or REFUND_OPERATION_ID');
+      const existing = await pipeline.store.getOperation(id);
+      if (!existing) throw new Error(`unknown operation ${id}`);
+      if (existing.kind !== 'unwrap') {
+        throw new Error(`only an unwrap can be refunded (operation ${id} is ${existing.kind})`);
+      }
+      const refunded = await pipeline.store.refundOperation(id, new Date().toISOString());
+      if (!refunded) {
+        throw new Error(
+          `operation ${id} cannot be refunded: only an unclaimed pending/failed unwrap `
+            + 'with no recorded or attempted payout is refundable',
+        );
+      }
+      console.log(JSON.stringify(refunded, null, 2));
+      return;
+    }
     if (options.command === 'health') {
       const breaches = reconcile(await pipeline.store.listReserves());
       console.log(JSON.stringify({ ok: breaches.length === 0, breaches }, null, 2));
@@ -625,6 +721,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         ...(options.mintToken ? { mintToken: options.mintToken } : {}),
         ...(pipeline.verifyRedemption ? { verifyRedemption: pipeline.verifyRedemption } : {}),
         redemptionReady: pipeline.releaseEnabled,
+        bridgeWrapReady: pipeline.wrapEnabled,
+        bridgeUnwrapReady: pipeline.unwrapEnabled,
+        ...(pipeline.bridgeProbe ? { bridgeProbe: pipeline.bridgeProbe } : {}),
+        ...(pipeline.bridgeProbeTtlMs !== undefined ? { bridgeProbeTtlMs: pipeline.bridgeProbeTtlMs } : {}),
         network: options.network,
         auth,
       }).listen({

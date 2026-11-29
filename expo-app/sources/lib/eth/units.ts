@@ -34,6 +34,21 @@ export function formatUnits(raw: bigint, decimals: number, locale = 'en'): strin
   return formatValue(raw, decimals, locale);
 }
 
+/**
+ * Smallest units → a plain decimal string (`parseUnits` accepts it back).
+ * Unlike {@link formatUnits}, this never inserts locale grouping separators, so
+ * it is safe for a Max button / form value.
+ */
+export function toUnitString(raw: bigint, decimals: number): string {
+  if (decimals <= 0) return raw.toString();
+  const negative = raw < 0n;
+  const abs = negative ? -raw : raw;
+  const base = 10n ** BigInt(decimals);
+  const frac = (abs % base).toString().padStart(decimals, '0').replace(/0+$/, '');
+  const whole = abs / base;
+  return `${negative ? '-' : ''}${frac ? `${whole}.${frac}` : `${whole}`}`;
+}
+
 /** Shorten an address for lists: 0x1234…abcd. */
 export function shortAddress(address: string): string {
   if (address.length <= 12) return address;

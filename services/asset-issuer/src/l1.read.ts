@@ -9,11 +9,16 @@
  * therefore made a keyless deployment unable to verify, which used to be
  * discoverable only *after* the user had already sent the L1 return.
  *
- * The node exposes exactly the SDK's own call (`POST /getOutputs` with a JSON
- * array of pubkey hashes), and an address is the base58check encoding of its
- * pubkey hash, so the hash is recoverable from `redemptionAddress` alone. The
- * response is parsed with the SDK's `UTXO.fromJSONObject`, the same parser the
- * key-based path used, so both paths agree field for field.
+ * The node exposes an address-indexed **history** call (`POST
+ * /getOutputsHistory` with `{ toaddress, starttime, endtime }`). That is the
+ * proof source, not `/getOutputs`: the custody account both receives wrap
+ * funding and pays unwrap payouts, so a funding output can be spent by the time
+ * the worker re-verifies it (and a user can spend an unwrap payout before the
+ * next pass). History keeps the row with its `spent`/`spendPending` flags, so a
+ * confirmed historical output still proves the transfer while the liquid
+ * custody probe can exclude it. The response is parsed with the SDK's
+ * `UTXO.fromJSONObject`, the same parser the key-based path used, so both paths
+ * agree field for field.
  */
 
 import bs58 from 'bs58';
@@ -29,7 +34,19 @@ function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export interface OutputsSource {
+  /**
+   * Confirmed/unconfirmed **historical** outputs for the configured redemption
+   * (bridge custody) addresses. Spent rows are included so a funding proof
+   * survives a custody payout; callers that need liquid balance filter on
+   * `confirmed && !spent && !spendPending`.
+   */
   tokenOutputs(tokenId: string): Promise<L1TokenOutput[]>;
+  /**
+   * Historical outputs for an arbitrary address, used to verify an `unwrap`
+   * payout to a user's L1 account. Reading is public data; no key is needed.
+   * Implementations that cannot query an arbitrary address omit it.
+   */
+  outputsFor?(address: string, tokenId: string): Promise<L1TokenOutput[]>;
 }
 
 /** Address payload: 1 version byte + 20-byte hash160, then a 4-byte checksum. */
@@ -81,38 +98,86 @@ export interface NodeOutputsOptions {
  */
 export class NodeOutputsSource implements OutputsSource {
   private readonly url: string;
-  private readonly hashes: string[];
+  private readonly addresses: string[];
   private readonly post: typeof l1Post;
   private readonly timeoutMs: number;
 
   constructor(options: NodeOutputsOptions) {
     this.url = options.url.replace(/\/+$/, '');
-    const hashes: string[] = [];
+    const addresses: string[] = [];
     for (const address of options.addresses) {
-      if (!address) continue;
-      const hash = pubKeyHashHexFromAddress(address);
-      if (!hashes.includes(hash)) hashes.push(hash);
+      const value = (address ?? '').trim();
+      if (!value) continue;
+      // Validate the base58check envelope even though the history query is by
+      // address: a mistyped/poisoned value must fail startup, never silently
+      // read another account's outputs.
+      pubKeyHashHexFromAddress(value);
+      if (!addresses.includes(value)) addresses.push(value);
     }
-    if (hashes.length === 0) throw new Error('no redemption address to watch');
-    this.hashes = hashes;
+    if (addresses.length === 0) throw new Error('no redemption address to watch');
+    this.addresses = addresses;
     this.post = options.fetchImpl ? (url, init) => options.fetchImpl!(url, { ...init, method: 'POST', body: String(init.body) }) : l1Post;
     this.timeoutMs = options.timeoutMs ?? 15_000;
   }
 
   async tokenOutputs(tokenId: string): Promise<L1TokenOutput[]> {
-    const response = await this.post(`${this.url}/getOutputs`, {
+    const out: L1TokenOutput[] = [];
+    for (const address of this.addresses) {
+      out.push(...await this.readOutputs(address, tokenId));
+    }
+    return out;
+  }
+
+  async outputsFor(address: string, tokenId: string): Promise<L1TokenOutput[]> {
+    const value = (address ?? '').trim();
+    if (!value) return [];
+    return this.readOutputs(value, tokenId);
+  }
+
+  /**
+   * Read the address's output history. The endpoint takes the receiver in
+   * `toaddress` (Java `DatabaseFullBlockStoreBase.getOutputsHistory`); the
+   * sender slot stays empty so this includes every output ever paid to the
+   * address, including ones already spent.
+   */
+  private async readOutputs(address: string, tokenId: string): Promise<L1TokenOutput[]> {
+    const response = await this.post(`${this.url}/getOutputsHistory`, {
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(this.hashes),
+      body: JSON.stringify({
+        fromaddress: '',
+        toaddress: address,
+        starttime: null,
+        endtime: null,
+      }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    if (!response.ok) throw new Error(`getOutputs HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`getOutputsHistory HTTP ${response.status}`);
     const body = (await response.json()) as { outputs?: unknown[] };
     const rows = Array.isArray(body.outputs) ? body.outputs : [];
     const out: L1TokenOutput[] = [];
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
-      const utxo = UTXO.fromJSONObject(row);
+      const record = row as Record<string, unknown>;
+      // The node's history serializer may spell a field the way the raw
+      // `getBalances`/escrow paths do (`tokenid`, `txhash`) rather than the
+      // SDK's `tokenId`/`hashHex`. Normalize before the SDK parser: otherwise
+      // `UTXO.fromJSONObject` leaves the token id empty and every proof fails.
+      const coin = record.value && typeof record.value === 'object'
+        ? record.value as Record<string, unknown>
+        : {};
+      const utxo = UTXO.fromJSONObject({
+        ...record,
+        tokenId: String(record.tokenId ?? record.tokenid ?? coin.tokenHex ?? ''),
+        hashHex: String(record.hashHex ?? record.txhash ?? ''),
+        address: String(record.address ?? record.toaddress ?? ''),
+        spent: record.spent === true,
+        spendPending: record.spendPending === true || record.spendpending === true,
+        confirmed: record.confirmed === true,
+      });
       if (utxo.getTokenId() !== tokenId) continue;
+      // Defend against a node that returns an output for another receiver
+      // (history is indexed by the sender/receiver pair, not the script).
+      if ((utxo.getAddress() ?? '') !== address) continue;
       out.push({
         // The output hash is the funding transaction's hash (the outpoint the
         // verifier stores); the block hash is not part of the comparison.
@@ -121,10 +186,12 @@ export class NodeOutputsSource implements OutputsSource {
         index: utxo.getIndex(),
         valueRaw: utxo.getValue().getValue(),
         tokenId,
-        address: utxo.getAddress() ?? '',
+        address,
         memo: utxo.getMemo() ?? '',
         // Fail closed on an output the node has not confirmed.
         confirmed: utxo.isConfirmed() === true,
+        spent: utxo.isSpent() === true,
+        spendPending: utxo.isSpendPending() === true,
       });
     }
     return out;

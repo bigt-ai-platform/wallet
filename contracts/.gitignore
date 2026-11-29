@@ -1,0 +1,6 @@
+# Foundry build outputs and local keys are never committed.
+out/
+cache/
+broadcast/
+.env
+.env.*

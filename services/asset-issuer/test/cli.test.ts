@@ -48,6 +48,13 @@ describe('cli parsing', () => {
     expect(() => parseCli(['frobnicate'], {})).toThrow(/unknown command/);
   });
 
+  it('parses a refund target from argv or the environment', () => {
+    expect(parseCli(['refund', 'op-123'], {}).refundOperationId).toBe('op-123');
+    expect(parseCli(['refund'], { REFUND_OPERATION_ID: ' op-456 ' }).refundOperationId).toBe('op-456');
+    // Other commands do not carry a refund target.
+    expect(parseCli(['once'], { REFUND_OPERATION_ID: 'op-789' }).refundOperationId).toBeUndefined();
+  });
+
   it('refuses Mainnet without a database', () => {
     expect(() => parseCli(['once'], { NETWORK: 'Mainnet' })).toThrow(/DATABASE_URL/);
   });
@@ -131,6 +138,39 @@ describe('pipeline readiness', () => {
     }));
     expect(pipeline.mintingEnabled).toBe(true);
     expect(pipeline.releaseEnabled).toBe(true);
+  });
+
+  it('derives ERC-20 custody from recorded unwraps, not address balances', async () => {
+    // A wrap mint can name a per-user address as its destination. Counting that
+    // address's `balanceOf` as custody would double-count it and hide a minter
+    // over-mint, so the probe uses the ledger's recorded unwrap total.
+    const custody = '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3';
+    const contract = `0x${'11'.repeat(20)}`;
+    const pipeline = buildPipeline(parseCli(['once'], {
+      ETH_RPC_URL: 'http://rpc.test',
+      L1_URL: 'http://l1.test',
+      ASSETS_JSON: JSON.stringify([{
+        assetId: 'big', symbol: 'BIG', depositKind: 'evm', depositAddressMode: 'per-user',
+        contract, l1TokenId: 'bc', redemptionAddress: custody,
+        externalDecimals: 6, l1Decimals: 6,
+        maxSupplyRaw: '100000000000000000', maxMintRaw: '1000000000000',
+        bridge: {
+          l1CustodyAddress: custody, chainId: 1,
+          minWrapRaw: '1000000', maxWrapRaw: '1000000000000',
+          minUnwrapRaw: '1000000', maxUnwrapRaw: '1000000000000',
+          l1FeeFloatRaw: '100000000', paused: false,
+        },
+      }]),
+    }));
+    const asset = pipeline.assets[0]!;
+    await pipeline.store.saveOperation({
+      id: 'unwrap-1', kind: 'unwrap', assetId: 'big', account: 'w1',
+      amountRaw: '400000', l1AmountRaw: '400000', status: 'pending',
+      ref: { chain: 'ethereum', txHash: `0x${'cd'.repeat(32)}`, logIndex: 0 },
+      attempts: 0, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(await pipeline.bridgeProbe!.erc20Custody!(asset)).toBe(400_000n);
+    await pipeline.close();
   });
 
   it('does not enable minting in local mode without a wallet', () => {

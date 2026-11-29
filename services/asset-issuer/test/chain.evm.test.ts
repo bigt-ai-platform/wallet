@@ -48,6 +48,28 @@ function client(logs: unknown[], bodies: unknown[] = []) {
   });
 }
 
+describe('EVM bridge probes', () => {
+  it('reads totalSupply and the immutable cap with the ERC-20 selectors', async () => {
+    const bodies: Array<{ method: string; params: Array<{ data: string }> }> = [];
+    const scan = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [asset],
+      fetchImpl: (async (_url: string, init: { body?: string }) => {
+        const body = JSON.parse(init.body ?? '{}') as { method: string; params: Array<{ data: string }> };
+        bodies.push(body);
+        const cap = body.params[0]!.data === '0x355274ea';
+        return {
+          ok: true,
+          json: async () => ({ result: `0x${(cap ? 10n ** 18n : 5n).toString(16)}` }),
+        };
+      }) as unknown as typeof fetch,
+    });
+    expect(await scan.totalSupply(asset)).toBe(5n);
+    expect(await scan.cap(asset)).toBe(10n ** 18n);
+    expect(bodies.map((body) => body.params[0]!.data)).toEqual(['0x18160ddd', '0x355274ea']);
+  });
+});
+
 describe('EVM deposit scanning with per-user addresses', () => {
   it('attributes a transfer by the allocated address, not the sender', async () => {
     const observations = await client([log(USER, EXCHANGE, 100_000_000n, '0xAAA')]).deposits(16);

@@ -50,7 +50,15 @@ export interface RedeemIntentRecord {
 /** Atomic result of reserving a redemption: the nonce, the operation and the debit. */
 export type RedeemRequestResult =
   | { ok: true; debited: boolean }
-  | { ok: false; reason: 'replay' };
+  | { ok: false; reason: 'replay' | 'exceeds-cap' };
+
+/** Cumulative mint capacity checked with the admission, inside one transaction. */
+export interface BridgeAdmission {
+  /** The contract's current `totalSupply`, read just before the request. */
+  onChainRaw: bigint;
+  /** Effective admission cap: `min(asset.maxSupplyRaw, contract.cap())`. */
+  maxSupplyRaw: bigint;
+}
 
 /** `reserved` enqueued the debit; `insufficient` left the balance untouched. */
 export type TransferReserveResult = 'reserved' | 'insufficient' | 'replay';
@@ -92,9 +100,10 @@ export interface ClaimOptions {
    */
   includeRecordedPayouts?: boolean;
   /**
-   * Skip unpaid deposits in the claim. Used while the deposit scanner is down:
-   * their receipt cannot be verified, and leaving them queued stops them from
-   * occupying every batch and starving settlement of already-paid rows.
+   * Skip unpaid chain-observed deposits (`deposit` and `unwrap`) in the claim.
+   * Used while the scanner is down: their receipt cannot be verified with the
+   * same RPC, and leaving them queued stops them from occupying every batch
+   * and starving settlement of already-paid rows.
    */
   deferDeposits?: boolean;
 }
@@ -176,7 +185,14 @@ export interface ReserveDelta {
 export type SettleEffect =
   | { kind: 'mint'; amountRaw: bigint }
   | { kind: 'release'; amountRaw: bigint }
-  | { kind: 'transfer'; amountRaw: bigint };
+  | { kind: 'transfer'; amountRaw: bigint }
+  /**
+   * Bridge directions must move supply without touching the holder's L1
+   * balance: a wrap pays the user on Ethereum, not with native BIG, and an
+   * unwrap never debited the L1 side in the first place.
+   */
+  | { kind: 'wrap'; amountRaw: bigint }
+  | { kind: 'unwrap'; amountRaw: bigint };
 
 export type ClaimUpdate = Pick<Operation, 'id' | 'attempts' | 'status' | 'error' | 'issuanceRef' | 'payoutAttemptedAt' | 'updatedAt'>;
 
@@ -186,7 +202,11 @@ export interface Store {
   findOperationByKey(key: string): Promise<Operation | undefined>;
   findOperationByClientKey(key: string): Promise<Operation | undefined>;
   listOperations(account: string, limit: number): Promise<Operation[]>;
-  /** Deposit-page history: only `deposit` operations, optionally one asset. */
+  /**
+   * Deposit-page/bridge history: `deposit`, `wrap` and `unwrap` operations,
+   * optionally one asset. A wrap is included so the bridge screen can show the
+   * L1 funding and its EVM mint; excluding it hid every wrap from the user.
+   */
   listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]>;
   /**
    * Atomically move up to `limit` pending operations to `processing` and
@@ -222,6 +242,15 @@ export interface Store {
    * are preserved: a retry must never look like a fresh claim.
    */
   requeueOperation(id: string, now: string, allowAmbiguous: boolean): Promise<Operation | undefined>;
+  /**
+   * Terminal refund of an **unclaimed** operation whose external leg was
+   * returned off-chain (the documented out-of-range unwrap path). It refuses a
+   * row that is `processing`, has any payout reference, or has a signer attempt:
+   * those need chain reconciliation first. A refunded row is never claimable and
+   * is excluded from bridge custody sums, so a later limit change cannot pay a
+   * second leg.
+   */
+  refundOperation(id: string, now: string): Promise<Operation | undefined>;
   /** Executor scan: oldest pending operations first, across all accounts. */
   listOperationsByStatus(status: OperationStatus, limit: number): Promise<Operation[]>;
   getReserve(assetId: string): Promise<ReserveEntry | undefined>;
@@ -271,8 +300,24 @@ export interface Store {
    * the amount. The debit is bookkeeping only: the L1 funding transfer is what
    * authorizes the release, so a holder who acquired the token on-market is
    * still redeemable.
+   *
+   * `options.reserveDeltaRaw` credits the reserve in the same transaction. A
+   * wrap is backed by L1 value that has already been observed, so the credit
+   * must commit with the intent — otherwise a crash could leave a stored intent
+   * whose reserve never counted it, or a credited reserve with no operation.
+   *
+   * `options.admission` makes the cumulative ERC-20 mint cap part of that same
+   * write: every admitted-but-unminted wrap is counted and the check is
+   * serialized per asset, so two requests cannot both pass a cap that only
+   * fits one. Without it the second wrap is admitted, the users' L1 BIG is in
+   * custody, and the mint reverts at execution.
    */
-  putRedeemRequest(record: RedeemIntentRecord, op: Operation, debitRaw: bigint): Promise<RedeemRequestResult>;
+  putRedeemRequest(
+    record: RedeemIntentRecord,
+    op: Operation,
+    debitRaw: bigint,
+    options?: { reserveDeltaRaw?: bigint; admission?: BridgeAdmission },
+  ): Promise<RedeemRequestResult>;
   /**
    * Move `debitRaw` from available to pending **and** enqueue the transfer in
    * one write. Debiting before enqueueing (two calls) can strand a holder's
@@ -289,6 +334,72 @@ export interface Store {
   reserveMint(operationId: string, assetId: string, amountRaw: bigint, caps: MintCaps, expectedClaim?: number): Promise<MintReserveResult>;
   /** Release a reservation after a signer failure (or an explicit cancel). */
   releaseMintReservation(operationId: string): Promise<void>;
+  /**
+   * Sum of unsettled `wrap` mints that already carry a payout reference. The
+   * ERC-20 `totalSupply` includes a mint as soon as it is mined, while the
+   * ledger `supplyRaw` moves only at settlement: the bridge invariant must
+   * allow this in-flight amount instead of reporting a permanent breach.
+   *
+   * Only `pending`/`processing` rows count: a `failed` row is not healthy
+   * in-flight work. If a failed mint actually landed, the unallowed on-chain
+   * increase must surface as an invariant breach instead of being masked.
+   */
+  sumPendingBridgeMints(assetId: string): Promise<bigint>;
+  /**
+   * Sum of unsettled `unwrap` rows. The ERC-20 has already moved into custody
+   * (so `erc20Custody` counts it) while the ledger `supplyRaw` is only retired
+   * at settlement: until then `totalSupply` is below `supply + custody` by
+   * exactly this amount, which is a normal in-flight state, not a breach.
+   * Only `pending`/`processing` rows count (see `sumPendingBridgeMints`).
+   */
+  sumPendingBridgeUnwraps(assetId: string): Promise<bigint>;
+  /**
+   * Sum of **all** recorded `unwrap` deposits (settled or not), excluding a
+   * `refunded` row whose ERC-20 was returned off-chain. The ERC-20 has no burn
+   * and stays in the per-user address after the L1 payout, so this is the
+   * unwrap-backed custody in `totalSupply === ledger supply + custody`.
+   *
+   * Deliberately not a `balanceOf` scan: a wrap mint to a per-user address is
+   * ledger supply, and counting that address's balance as custody would hide a
+   * minter over-mint permanently.
+   */
+  sumBridgeUnwraps(assetId: string): Promise<bigint>;
+  /**
+   * Sum of unsettled `unwrap` rows whose L1 payout has already been broadcast
+   * (a usable `payout_ref`). The payout spends the custody UTXO immediately, so
+   * the L1 balance falls before the ledger reserve does: the custody-cover
+   * check must exclude this amount or every normal unwrap looks insolvent.
+   */
+  sumPaidBridgeUnwraps(assetId: string): Promise<bigint>;
+  /**
+   * Sum of admitted `wrap` rows whose ERC-20 mint has **not** run yet. The
+   * contract cap is cumulative minted supply, so this is the part of the
+   * admitted work that still has to fit under it.
+   *
+   * Informational only: the authoritative cap reservation is
+   * `sumCapReservingBridgeMints`, which also counts a `failed` wrap that
+   * carries a payout reference (its mint either landed, and then counting it
+   * again is merely conservative, or reverted and must be re-minted).
+   */
+  sumAdmittedBridgeMints(assetId: string): Promise<bigint>;
+  /**
+   * Sum of **every** unsettled `wrap` whose mint may still land (any status
+   * except `completed`/`refunded`). This is the amount that must fit under the
+   * cumulative contract cap, and the one number used by `/bridge/status`
+   * headroom, the `/redeem-intents` pre-check and the in-transaction admission
+   * — so the headroom a wallet preflights can never be smaller than what
+   * admission accepts.
+   *
+   * Includes a `failed` wrap with a recorded payout: a reverted or mismatched
+   * mint is retried, so its capacity cannot be handed to a newer wrap. A
+   * `completed` wrap is already in `totalSupply` and a `refunded` row (unwraps
+   * only today) will never mint.
+   *
+   * Deliberately **not** `sumPendingBridgeMints`: the supply invariant must not
+   * treat a `failed` row as healthy in-flight work, or an unexpected on-chain
+   * mint would be masked.
+   */
+  sumCapReservingBridgeMints(assetId: string): Promise<bigint>;
   /**
    * Unsettled redeem rows stored at output index 0. The schema cannot recover a
    * historical output index; these must be audited before their release, and
@@ -349,7 +460,8 @@ export class MemoryStore implements Store {
   async listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]> {
     const wanted = assetId?.toLowerCase();
     return [...this.operations.values()]
-      .filter((op) => op.account === account && op.kind === 'deposit'
+      .filter((op) => op.account === account
+        && (op.kind === 'deposit' || op.kind === 'wrap' || op.kind === 'unwrap')
         && (!wanted || op.assetId.toLowerCase() === wanted))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, Math.max(0, limit))
@@ -364,7 +476,7 @@ export class MemoryStore implements Store {
         !allow || allow.has(op.kind) || (options.includeRecordedPayouts && hasRecordedPayout(op))
       ))
       .filter((op) => !options.deferDeposits
-        || op.kind !== 'deposit'
+        || (op.kind !== 'deposit' && op.kind !== 'unwrap')
         || hasRecordedPayout(op))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .slice(0, Math.max(0, limit))
@@ -411,6 +523,24 @@ export class MemoryStore implements Store {
     if (!op || op.status !== 'failed') return undefined;
     if (!allowAmbiguous && isAmbiguousClaim(op)) return undefined;
     const next: Operation = { ...op, status: 'pending', error: undefined, updatedAt: now };
+    this.operations.set(id, next);
+    return { ...next };
+  }
+
+  async refundOperation(id: string, now: string): Promise<Operation | undefined> {
+    const op = this.operations.get(id);
+    if (!op) return undefined;
+    // Only an unclaimed row with no signer evidence may be refunded. A
+    // `processing` row is owned by a worker; a payout reference or a signer
+    // attempt means a chain leg may already exist and must be reconciled first.
+    if (op.status !== 'pending' && op.status !== 'failed') return undefined;
+    if (op.payoutRef !== undefined || op.payoutAttemptedAt) return undefined;
+    const next: Operation = {
+      ...op,
+      status: 'refunded',
+      error: 'external leg returned off-chain; this row must never be paid',
+      updatedAt: now,
+    };
     this.operations.set(id, next);
     return { ...next };
   }
@@ -586,6 +716,7 @@ export class MemoryStore implements Store {
     record: RedeemIntentRecord,
     op: Operation,
     debitRaw: bigint,
+    options: { reserveDeltaRaw?: bigint; admission?: BridgeAdmission } = {},
   ): Promise<RedeemRequestResult> {
     const key = `${record.assetId}:${record.account}:${record.nonce}`;
     const hashTaken = [...this.redeemIntents.values()]
@@ -595,8 +726,38 @@ export class MemoryStore implements Store {
     if (this.redeemIntents.has(key) || hashTaken || refTaken || this.operations.has(op.id)) {
       return { ok: false, reason: 'replay' };
     }
+    if (options.admission) {
+      // Synchronous by design: the check and the insert below must not yield to
+      // a second request in between (that race is what the transaction-level
+      // advisory lock prevents in Postgres). Mirrors
+      // `sumCapReservingBridgeMints` exactly, including a `failed` wrap whose
+      // mint may be retried.
+      let reserved = 0n;
+      for (const existing of this.operations.values()) {
+        if (existing.assetId !== record.assetId || existing.kind !== 'wrap') continue;
+        if (existing.status === 'completed' || existing.status === 'refunded') continue;
+        reserved += BigInt(existing.l1AmountRaw);
+      }
+      const amount = BigInt(record.amountRaw);
+      if (options.admission.onChainRaw + reserved + amount > options.admission.maxSupplyRaw) {
+        return { ok: false, reason: 'exceeds-cap' };
+      }
+    }
     this.redeemIntents.set(key, { ...record });
     await this.saveOperation(op);
+    const delta = options.reserveDeltaRaw ?? 0n;
+    if (delta > 0n) {
+      const current = this.reserves.get(record.assetId) ?? {
+        assetId: record.assetId,
+        reserveRaw: 0n,
+        supplyRaw: 0n,
+        dustRaw: 0n,
+      };
+      this.reserves.set(record.assetId, {
+        ...current,
+        reserveRaw: current.reserveRaw + delta,
+      });
+    }
     const balance = this.balances.get(`${record.assetId}:${record.account}`);
     if (balance && balance.availableRaw >= debitRaw) {
       this.balances.set(`${record.assetId}:${record.account}`, {
@@ -652,6 +813,69 @@ export class MemoryStore implements Store {
     this.mintReservations.delete(operationId);
   }
 
+  async sumPendingBridgeMints(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'wrap') continue;
+      if (op.status !== 'pending' && op.status !== 'processing') continue;
+      if (!hasRecordedPayout(op)) continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
+  async sumPendingBridgeUnwraps(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'unwrap') continue;
+      if (op.status !== 'pending' && op.status !== 'processing') continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
+  async sumPaidBridgeUnwraps(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'unwrap' || op.status === 'completed') continue;
+      if (op.status === 'refunded') continue;
+      if (!hasRecordedPayout(op)) continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
+  async sumBridgeUnwraps(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'unwrap' || op.status === 'refunded') continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
+  async sumAdmittedBridgeMints(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'wrap') continue;
+      if (op.status === 'completed' || op.status === 'refunded') continue;
+      // A recorded payout is already in the contract's totalSupply.
+      if (hasRecordedPayout(op)) continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
+  async sumCapReservingBridgeMints(assetId: string): Promise<bigint> {
+    let total = 0n;
+    for (const op of this.operations.values()) {
+      if (op.assetId !== assetId || op.kind !== 'wrap') continue;
+      if (op.status === 'completed' || op.status === 'refunded') continue;
+      total += BigInt(op.l1AmountRaw);
+    }
+    return total;
+  }
+
   async countRedeemRefsAtZero(): Promise<number> {
     return [...this.operations.values()].filter((op) => (
       op.kind === 'redeem' && op.status !== 'completed' && op.ref?.logIndex === 0
@@ -681,6 +905,25 @@ export class MemoryStore implements Store {
       this.balances.set(balanceKey, { ...balance, availableRaw: balance.availableRaw + amount });
       // The reservation is consumed by the settlement (idempotent if absent).
       this.mintReservations.delete(op.id);
+    } else if (effect.kind === 'wrap') {
+      // ERC-20 supply grows, but the user was paid on Ethereum: no L1 balance.
+      const reserve = this.reserves.get(op.assetId);
+      if (!reserve) throw new Error(`no reserve credited for ${op.assetId}`);
+      if (reserve.supplyRaw + amount > reserve.reserveRaw) {
+        throw new Error('settlement would exceed the reserve');
+      }
+      this.reserves.set(op.assetId, { ...reserve, supplyRaw: reserve.supplyRaw + amount });
+      this.mintReservations.delete(op.id);
+    } else if (effect.kind === 'unwrap') {
+      // The ERC-20 was received in custody; retire supply and reserve, never a
+      // holder pending amount (the L1 side was not debited).
+      const reserve = this.reserves.get(op.assetId);
+      if (!reserve) throw new Error(`no reserve credited for ${op.assetId}`);
+      this.reserves.set(op.assetId, {
+        ...reserve,
+        supplyRaw: reserve.supplyRaw > amount ? reserve.supplyRaw - amount : 0n,
+        reserveRaw: reserve.reserveRaw > amount ? reserve.reserveRaw - amount : 0n,
+      });
     } else if (effect.kind === 'release') {
       const reserve = this.reserves.get(op.assetId);
       if (!reserve) throw new Error(`no reserve credited for ${op.assetId}`);

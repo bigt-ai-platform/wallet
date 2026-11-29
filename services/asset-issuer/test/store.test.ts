@@ -64,6 +64,117 @@ describe('redeem request reservation', () => {
     balance = await second.getHolderBalance('usdt', 'w1');
     expect(balance).toBeUndefined();
   });
+
+  it('counts admitted-but-unminted wraps against the cumulative contract cap', async () => {
+    const store = new MemoryStore();
+    const wrap = (id: string, nonce: string, txHash: string) => op({
+      id,
+      kind: 'wrap',
+      ref: { chain: 'l1-order', txHash, logIndex: 0 },
+    });
+    const admission = { onChainRaw: 0n, maxSupplyRaw: 1_500n };
+    // The first 1,000 is admitted and credited in one transaction.
+    expect(await store.putRedeemRequest(
+      record({ nonce: 'n1', intentHash: 'h1', operationId: 'w1' }),
+      wrap('w1', 'n1', '0x01'),
+      0n,
+      { reserveDeltaRaw: 1_000n, admission },
+    )).toEqual({ ok: true, debited: false });
+    expect(await store.sumAdmittedBridgeMints('usdt')).toBe(1_000n);
+
+    // The second would make 2,000 > 1,500: refused at admission, before the
+    // user's L1 BIG could be sent, and writes nothing.
+    expect(await store.putRedeemRequest(
+      record({ nonce: 'n2', intentHash: 'h2', operationId: 'w2' }),
+      wrap('w2', 'n2', '0x02'),
+      0n,
+      { reserveDeltaRaw: 1_000n, admission },
+    )).toEqual({ ok: false, reason: 'exceeds-cap' });
+    expect(await store.getOperation('w2')).toBeUndefined();
+    expect((await store.getReserve('usdt'))?.reserveRaw).toBe(1_000n);
+    expect(await store.sumAdmittedBridgeMints('usdt')).toBe(1_000n);
+
+    // Once the mint is recorded, it is in the contract's totalSupply and no
+    // longer counts as admitted capacity.
+    await store.saveOperation({ ...wrap('w1', 'n1', '0x01'), payoutRef: `0x${'ab'.repeat(32)}` });
+    expect(await store.sumAdmittedBridgeMints('usdt')).toBe(0n);
+  });
+
+  it('keeps cap capacity reserved for a failed wrap that may be re-minted', async () => {
+    const store = new MemoryStore();
+    const wrap = (id: string, nonce: string, txHash: string) => op({
+      id,
+      kind: 'wrap',
+      ref: { chain: 'l1-order', txHash, logIndex: 0 },
+    });
+    // A mint that landed but whose receipt verification failed: the row is
+    // `failed` *with* a payout reference and will be retried.
+    await store.saveOperation({
+      ...wrap('w1', 'n1', '0x01'),
+      status: 'failed',
+      payoutRef: `0x${'ab'.repeat(32)}`,
+    });
+    // It is neither healthy in-flight supply nor admitted-but-unminted work...
+    expect(await store.sumPendingBridgeMints('usdt')).toBe(0n);
+    expect(await store.sumAdmittedBridgeMints('usdt')).toBe(0n);
+    // ...but its capacity must stay reserved, or a newer wrap would take it and
+    // then strand the user's L1 payment when the retry cannot mint.
+    expect(await store.sumCapReservingBridgeMints('usdt')).toBe(1_000n);
+    expect(await store.putRedeemRequest(
+      record({ nonce: 'n2', intentHash: 'h2', operationId: 'w2' }),
+      wrap('w2', 'n2', '0x02'),
+      0n,
+      { reserveDeltaRaw: 1_000n, admission: { onChainRaw: 0n, maxSupplyRaw: 1_500n } },
+    )).toEqual({ ok: false, reason: 'exceeds-cap' });
+    expect(await store.getOperation('w2')).toBeUndefined();
+
+    // Once it is completed its amount is in `totalSupply`; a refunded row never
+    // mints. Neither reserves capacity any more.
+    await store.saveOperation({ ...wrap('w1', 'n1', '0x01'), status: 'completed' });
+    expect(await store.sumCapReservingBridgeMints('usdt')).toBe(0n);
+    await store.saveOperation({ ...wrap('w1', 'n1', '0x01'), status: 'refunded' });
+    expect(await store.sumCapReservingBridgeMints('usdt')).toBe(0n);
+  });
+
+  it('sums unwraps that are still awaiting their L1 payout', async () => {
+    const store = new MemoryStore();
+    await store.saveOperation(op({ id: 'u1', kind: 'unwrap', l1AmountRaw: '700' }));
+    await store.saveOperation(op({ id: 'u2', kind: 'unwrap', l1AmountRaw: '300' }));
+    expect(await store.sumPendingBridgeUnwraps('usdt')).toBe(1_000n);
+
+    await store.saveOperation(op({ id: 'u2', kind: 'unwrap', l1AmountRaw: '300', status: 'completed' }));
+    expect(await store.sumPendingBridgeUnwraps('usdt')).toBe(700n);
+    // Only a broadcast (recorded) payout has already spent the custody UTXO;
+    // the cover check may subtract that amount, not an unpaid row.
+    expect(await store.sumPaidBridgeUnwraps('usdt')).toBe(0n);
+    await store.saveOperation(op({ id: 'u1', kind: 'unwrap', l1AmountRaw: '700', payoutRef: 'l1paytx' }));
+    expect(await store.sumPaidBridgeUnwraps('usdt')).toBe(700n);
+    expect(await store.sumPendingBridgeUnwraps('usdt')).toBe(700n);
+  });
+
+  it('refunds an unclaimed unwrap and never allows a later payout', async () => {
+    const store = new MemoryStore();
+    await store.saveOperation(op({ id: 'u1', kind: 'unwrap', l1AmountRaw: '700' }));
+    expect(await store.sumBridgeUnwraps('usdt')).toBe(700n);
+
+    const refunded = await store.refundOperation('u1', '2026-01-02T00:00:00.000Z');
+    expect(refunded).toMatchObject({ status: 'refunded', l1AmountRaw: '700' });
+    // A refunded row is not claimable, is not in-flight, is not paid and is no
+    // longer ERC-20 custody: the external leg was returned off-chain.
+    expect(await store.claimPending(10, { kinds: ['unwrap'] })).toEqual([]);
+    expect(await store.sumPendingBridgeUnwraps('usdt')).toBe(0n);
+    expect(await store.sumPaidBridgeUnwraps('usdt')).toBe(0n);
+    expect(await store.sumBridgeUnwraps('usdt')).toBe(0n);
+    expect(await store.refundOperation('u1', '2026-01-02T00:00:01.000Z')).toBeUndefined();
+
+    // A signer reference or attempt means a chain leg may exist; refuse it.
+    await store.saveOperation(op({ id: 'u2', kind: 'unwrap', payoutRef: 'l1paytx' }));
+    expect(await store.refundOperation('u2', '2026-01-02T00:00:02.000Z')).toBeUndefined();
+    await store.saveOperation(op({
+      id: 'u3', kind: 'unwrap', payoutAttemptedAt: '2026-01-01T00:00:01.000Z',
+    }));
+    expect(await store.refundOperation('u3', '2026-01-02T00:00:03.000Z')).toBeUndefined();
+  });
 });
 
 describe('transfer reservation', () => {
@@ -215,6 +326,12 @@ describe('worker claims', () => {
     expect(hasUsablePayout({ kind: 'transfer', payoutRef: '0x' })).toBe(false);
     // Mint/deposit references live on L1 and keep the weaker rule.
     expect(hasUsablePayout({ kind: 'mint', payoutRef: '0xpaid' })).toBe(true);
+    // A wrap mint is an Ethereum payout; an unwrap payout is an L1 hash.
+    expect(hasUsablePayout({ kind: 'wrap', payoutRef: evmHash })).toBe(true);
+    expect(hasUsablePayout({ kind: 'wrap', payoutRef: 'pending' })).toBe(false);
+    expect(hasUsablePayout({ kind: 'unwrap', payoutRef: 'l1txhash' })).toBe(true);
+    expect(isMalformedExternalPayout({ kind: 'wrap', payoutRef: 'pending' })).toBe(true);
+    expect(isMalformedExternalPayout({ kind: 'unwrap', payoutRef: 'l1txhash' })).toBe(false);
     expect(isMalformedExternalPayout({ kind: 'redeem', payoutRef: 'pending' })).toBe(true);
     expect(isMalformedExternalPayout({ kind: 'mint', payoutRef: '0xpaid' })).toBe(false);
   });

@@ -111,8 +111,23 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
   const fetchImpl = options.fetchImpl ?? fetch;
   const rpc = new JsonRpc(options.rpcUrl, fetchImpl);
 
+  const named = options.assetId
+    ? options.assets.find((asset) => asset.assetId.toLowerCase() === options.assetId!.toLowerCase())
+    : undefined;
+  // A bridge asset's per-user addresses hold ERC-20 backing for unwraps, not
+  // deposits to consolidate. Sweeping it into an omnibus would break the
+  // `totalSupply === ledger supply + custody` invariant and leave the issuer
+  // unable to pay the L1 leg. Make the refusal explicit instead of tripping
+  // the generic "no custodyAddress" error (or, worse, moving backing).
+  if (named?.bridge) {
+    throw new Error(
+      `asset ${named.assetId} is a bridge asset: its per-user addresses hold unwrap custody and are never swept`,
+    );
+  }
+
   const selected = options.assets
     .filter((asset) => asset.enabled && asset.depositAddressMode === 'per-user' && !!asset.contract)
+    .filter((asset) => !asset.bridge)
     .filter((asset) => !options.assetId || asset.assetId.toLowerCase() === options.assetId.toLowerCase());
 
   if (options.assetId && selected.length === 0) {

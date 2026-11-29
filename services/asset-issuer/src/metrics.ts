@@ -9,11 +9,35 @@ import { supplyWithinReserve, type OperationStatus, type ReserveEntry } from './
 
 export type StatusCounts = Record<OperationStatus, number>;
 
-export function emptyStatusCounts(): StatusCounts {
-  return { pending: 0, processing: 0, completed: 0, failed: 0 };
+/**
+ * One bridge asset's reconciliation state. `null` means the on-chain probe was
+ * unavailable: the series is emitted as `NaN` (never as 0, which would look
+ * healthy) so an alert can distinguish "zero" from "unknown".
+ */
+export interface BridgeMetrics {
+  assetId: string;
+  paused: boolean;
+  pendingWrapRaw: bigint;
+  pendingUnwrapRaw: bigint;
+  paidUnwrapRaw: bigint;
+  onChainTotalSupply: bigint | null;
+  erc20CustodyRaw: bigint | null;
+  l1CustodyBalanceRaw: bigint | null;
+  /** 1 healthy, 0 breach, -1 unknown (probe failed). */
+  invariantOk: 1 | 0 | -1;
+  failedWraps: number;
+  failedUnwraps: number;
 }
 
-export function renderMetrics(reserves: ReserveEntry[], counts: StatusCounts): string {
+export function emptyStatusCounts(): StatusCounts {
+  return { pending: 0, processing: 0, completed: 0, failed: 0, refunded: 0 };
+}
+
+export function renderMetrics(
+  reserves: ReserveEntry[],
+  counts: StatusCounts,
+  bridges: BridgeMetrics[] = [],
+): string {
   const lines: string[] = [];
   const healthy = reserves.every(supplyWithinReserve);
 
@@ -43,6 +67,41 @@ export function renderMetrics(reserves: ReserveEntry[], counts: StatusCounts): s
   lines.push('# TYPE asset_issuer_operations gauge');
   for (const status of Object.keys(counts) as OperationStatus[]) {
     lines.push(`asset_issuer_operations{status="${status}"} ${counts[status]}`);
+  }
+
+  if (bridges.length > 0) {
+    lines.push('# HELP asset_issuer_bridge_paused 1 when the bridge operator paused both directions');
+    lines.push('# TYPE asset_issuer_bridge_paused gauge');
+    lines.push('# HELP asset_issuer_bridge_invariant_ok 1 healthy, 0 breach, -1 on-chain state unknown');
+    lines.push('# TYPE asset_issuer_bridge_invariant_ok gauge');
+    lines.push('# HELP asset_issuer_bridge_pending_wrap_raw Admitted wraps whose ERC-20 mint has not run');
+    lines.push('# TYPE asset_issuer_bridge_pending_wrap_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_pending_unwrap_raw Unsettled unwraps (ERC-20 in custody)');
+    lines.push('# TYPE asset_issuer_bridge_pending_unwrap_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_paid_unwrap_raw Broadcast L1 payouts not yet settled in the ledger');
+    lines.push('# TYPE asset_issuer_bridge_paid_unwrap_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_onchain_supply_raw ERC-20 totalSupply (NaN when the probe failed)');
+    lines.push('# TYPE asset_issuer_bridge_onchain_supply_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_erc20_custody_raw ERC-20 backing recorded unwraps (not a balanceOf scan)');
+    lines.push('# TYPE asset_issuer_bridge_erc20_custody_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_l1_custody_raw Liquid native BIG at the L1 custody address (confirmed, unspent)');
+    lines.push('# TYPE asset_issuer_bridge_l1_custody_raw gauge');
+    lines.push('# HELP asset_issuer_bridge_failed_operations Failed bridge operations awaiting reconciliation');
+    lines.push('# TYPE asset_issuer_bridge_failed_operations gauge');
+    for (const bridge of bridges) {
+      const asset = escape(bridge.assetId);
+      const value = (raw: bigint | null): string => (raw === null ? 'NaN' : raw.toString());
+      lines.push(`asset_issuer_bridge_paused{asset="${asset}"} ${bridge.paused ? 1 : 0}`);
+      lines.push(`asset_issuer_bridge_invariant_ok{asset="${asset}"} ${bridge.invariantOk}`);
+      lines.push(`asset_issuer_bridge_pending_wrap_raw{asset="${asset}"} ${bridge.pendingWrapRaw.toString()}`);
+      lines.push(`asset_issuer_bridge_pending_unwrap_raw{asset="${asset}"} ${bridge.pendingUnwrapRaw.toString()}`);
+      lines.push(`asset_issuer_bridge_paid_unwrap_raw{asset="${asset}"} ${bridge.paidUnwrapRaw.toString()}`);
+      lines.push(`asset_issuer_bridge_onchain_supply_raw{asset="${asset}"} ${value(bridge.onChainTotalSupply)}`);
+      lines.push(`asset_issuer_bridge_erc20_custody_raw{asset="${asset}"} ${value(bridge.erc20CustodyRaw)}`);
+      lines.push(`asset_issuer_bridge_l1_custody_raw{asset="${asset}"} ${value(bridge.l1CustodyBalanceRaw)}`);
+      lines.push(`asset_issuer_bridge_failed_operations{asset="${asset}",kind="wrap"} ${bridge.failedWraps}`);
+      lines.push(`asset_issuer_bridge_failed_operations{asset="${asset}",kind="unwrap"} ${bridge.failedUnwraps}`);
+    }
   }
 
   return `${lines.join('\n')}\n`;

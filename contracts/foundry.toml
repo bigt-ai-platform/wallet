@@ -1,0 +1,18 @@
+[profile.default]
+src = "src"
+libs = ["lib"]
+test = "test"
+script = "script"
+out = "out"
+cache_path = "cache"
+solc_version = "0.8.24"
+optimizer = true
+optimizer_runs = 200
+evm_version = "paris"
+
+# Vendored OpenZeppelin v5.0.2 sources (only the files the token compiles), so
+# the project stays self-contained without a submodule or network access.
+remappings = ["@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/"]
+
+[fmt]
+line_length = 110

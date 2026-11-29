@@ -109,9 +109,11 @@ export function createBigtAiWallet(options: BigtAiWalletOptions): WalletLike {
           tokenId,
           address: utxo.getAddress() ?? '',
           memo: utxo.getMemo?.() ?? '',
-          // Spend candidates are already confirmed by the node; the chain is
-          // responsible for not reporting a reorgable output here.
+          // Spend candidates are already confirmed and unspent by definition;
+          // the chain is responsible for not reporting a reorgable output here.
           confirmed: true,
+          spent: false,
+          spendPending: false,
         });
       }
       return out;

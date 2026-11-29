@@ -295,7 +295,8 @@ Total ≈ 12–16 working days for P0–P3 + release.
 
 ---
 
-**See also:** [`docs/assets-deposit-withdraw.md`](./assets-deposit-withdraw.md)
+**See also:** [`docs/assets-deposit-withdraw.md`](./assets-deposit-withdraw.md),
+[`docs/big-ethereum-bridge.md`](./big-ethereum-bridge.md) (BIG ↔ BIG.eth).
 — the Binance-style Deposit / Withdraw surface for the other assets (network
 picker, memo/tag, fees/minimums, deposit history, TRON and Bitcoin phases).
 
@@ -318,6 +319,18 @@ picker, memo/tag, fees/minimums, deposit history, TRON and Bitcoin phases).
 | e2e without a chain | `e2e/eth-rpc-mock.mjs`, `e2e/playwright/tests/ethereum.spec.ts` |
 | Gas presets (slow/standard/fast) | `getFeeData(chain, preset)` + chips in the withdraw form |
 | Deposit history | `getIncomingDeposits` merges **native ETH** (Blockscout-compatible address index behind `/ethindex`) with **ERC-20** `Transfer` logs (bounded `eth_getLogs` scan, last ~50k blocks); both feed the "Deposits" card |
+| Revert-aware estimate | `lib/eth/errors.ts` + `services/eth.ts`: a provider "execution reverted"/insufficient message raises `TransferWouldFailError`, which disables Submit; only unrecognized errors fall back to the gas floor (`gasEstimated: false`) |
+| Trusted-token deposits | `lib/eth/deposits.ts`: only built-in/user-added contracts are listed; an unknown contract's self-declared "USDT" is dropped |
+| Unknown ≠ zero balances | `EthAssetBalance.raw` is `bigint \| null`; screens show "Balance unavailable" and disable Max instead of claiming 0 |
+| Full-address review + first-time warning | `/withdraw` repeats the EIP-55 address and warns for a never-used recipient (`isFirstTimeRecipient`); `detectAddressFamily` names TRON/Bitcoin instead of "invalid" |
+| Background activity | `components/EthActivityWatcher.tsx` finalizes pending withdrawals (one notice; a confirmed cancel announces "Transaction cancelled", and a row replaced by a cancel reads **Cancelled**) and announces new deposits (seed/seen/5-per-tick), state under `notifications/eth/<account>/<chainId>`; the deposit baseline is seeded only from a **complete** scan. Baselines are stored **per source** (token scan vs. the lagging native index), so a >300-row history cannot replay its oldest rows after the seen list is trimmed, while a native deposit the index reports late — below the token head — is still announced |
+| One in-flight send, Speed up / Cancel | `WithdrawalRecord` stores chainId/from/nonce/fees/target; `sendReplacement` re-signs the same nonce with ≥ 12.5% higher fees; Cancel is a 0-value self transfer. Pending rows are scoped to the signing account and resolved by **mined nonce** (sibling receipt → `replaced`, consumed nonce → `dropped`). Dismiss flags a legacy row and keeps watching it, so a late receipt still resolves and announces it, and is only offered for this account's own row. History **Clear** is offered only when a settled row of the current account + chain exists, and removes only those rows |
+| Deposit / withdraw labels | A "pay from this wallet" transfer is `kind: 'deposit'`: Withdraw history says **Deposit payment** and the final notice is a deposit confirmation, not a withdrawal "sent". A Speed up of that payment keeps `kind: 'deposit'`, and the deposit history follows `replacedBy` **even while the replacement is still pending** (one row per payment, never two pendings or two failures), and skips a payment signed by another account on the same device |
+| Deposit confirmations | Direct ETH rows stay **Pending (n/12)** until `network.confirmations`; bridge history merges the issuer list with the local pending record and polls every 15 s while pending. A failed scan keeps the last good rows **of the failed source**, shows the real reason + Retry (`getIncomingDeposits` reports per-source errors), and the source that recovered replaces its rows |
+| Incremental token scan | `services/eth.ts` caches the last scanned head per account/chain/token set and re-reads only `head - 12` (reorg tail) on the next tick, instead of the whole 50k-block window; a restart re-baselines |
+| QR / EIP-681 prefill | `/withdraw` scans via `lib/eth/scan.ts`; another chain id or token contract is rejected. The redeem card scans an Ethereum destination the same way and refuses the wallet's own / the issuer's redemption address |
+
+Also: deposit rows open the explorer and show confirmations, and a withdrawal history row opens the explorer of its **recorded** chain (history is global); the native index read is time-boxed (15 s), and its chain check takes the index's own tip (`GET /api/v2/blocks`), probes a block ~12 confirmations below the lower of the two heads, and compares that block's hash on both sides (unknown is allowed, a mismatch is refused — this also catches a much shorter Sepolia index behind a mainnet RPC, which the old head-vs-index check could not); `eth-integration.sh` includes a real reverting-ERC-20 estimate check.
 
 Still to do: ERC-20 logo/price metadata, TRON and Bitcoin phases, and a
 mainnet read-only smoke run (the npm-run smoke exists:
@@ -327,5 +340,11 @@ Transport: `/eth` (JSON-RPC) and `/ethindex` (address index) are same-origin
 proxies on the web build, region-host URLs on native; `ETH_RPC_URL` /
 `ETH_INDEX_URL` in `deploy/region.conf` (or `deploy/env/.env.eth.<region>`)
 point them at a provider or your own node/indexer. The app also accepts a
-per-device RPC override (Settings → Ethereum) and an index override in the
-stored `eth.settings` (`indexUrl`).
+per-device RPC override and an **address index URL** in Settings → Ethereum
+(`eth.settings.indexUrl`; empty restores the platform default), plus a Sepolia
+direct-ETH deposit network row. The platform index proxies Ethereum mainnet, so
+an empty override on Sepolia resolves to the public Blockscout index
+(`ETH_SEPOLIA_INDEX_URL`, override with `EXPO_PUBLIC_ETH_SEPOLIA_INDEX_URL`);
+the chain check still refuses an index that serves another network. Deposit rows
+order same-block ERC-20 transfers by log index, and a self-transfer is not
+listed as a deposit.

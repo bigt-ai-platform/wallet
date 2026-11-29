@@ -9,10 +9,13 @@
 
 import { assertAuthAllowsNetwork, authFromEnv } from './auth.js';
 import { assetsFromEnv } from './config.js';
-import { BigtAiRedemptionVerifier } from './l1.js';
+import { EvmChainClient } from './chain.evm.js';
+import { BigtAiRedemptionVerifier, liquidCustodyRaw } from './l1.js';
 import { createBigtAiWallet } from './l1.bigt-ai.js';
 import { NodeOutputsSource, type OutputsSource } from './l1.read.js';
+import { liveL1PayoutReady } from './signerMode.js';
 import { buildServer } from './server.js';
+import type { BridgeProbe } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
 
@@ -57,17 +60,21 @@ const redemptionAddresses = assets
   .filter((asset) => asset.enabled && asset.redemptionAddress)
   .map((asset) => asset.redemptionAddress as string);
 
+// Verification always reads the address-indexed **history**, even when a local
+// signing key is present: the wallet's spend-candidate view drops spent outputs,
+// and the custody account pays unwrap payouts from the same address that
+// receives wrap funding.
 const outputsSource: OutputsSource | undefined = process.env.L1_URL
-  ? process.env.L1_ISSUER_KEY
-    ? createBigtAiWallet({
+  ? redemptionAddresses.length > 0
+    ? new NodeOutputsSource({
       url: process.env.L1_URL,
-      network,
-      issuerKeyHex: process.env.L1_ISSUER_KEY,
+      addresses: redemptionAddresses,
     })
-    : redemptionAddresses.length > 0
-      ? new NodeOutputsSource({
+    : process.env.L1_ISSUER_KEY
+      ? createBigtAiWallet({
         url: process.env.L1_URL,
-        addresses: redemptionAddresses,
+        network,
+        issuerKeyHex: process.env.L1_ISSUER_KEY,
       })
       : undefined
   : undefined;
@@ -79,6 +86,49 @@ const redemptionVerifier = outputsSource
 // Require the release path too, not just verification.
 const releaseReady = process.env.ALLOW_LIVE_TREASURY === '1'
   && !!process.env.TREASURY_RELEASE_COMMAND?.trim();
+// A wrap is offered only when the ERC-20 mint adapter and its receipt check are
+// both available. The wallet has already sent BIG by the time it posts the
+// intent, so advertising a custody address without a minter loses funds.
+const nodeOutputs = process.env.L1_URL && redemptionAddresses.length > 0
+  ? new NodeOutputsSource({ url: process.env.L1_URL, addresses: redemptionAddresses })
+  : undefined;
+const evmRead = process.env.ETH_RPC_URL
+  ? new EvmChainClient({
+    rpcUrl: process.env.ETH_RPC_URL,
+    assets,
+    timeoutMs: Number(process.env.ETH_RPC_TIMEOUT_MS ?? 15_000) || 15_000,
+  })
+  : undefined;
+// An unwrap can only be paid by the L1 signer. Advertising the per-user
+// address without it would take the user's ERC-20 into custody with no
+// settlement path. Resolve the signer exactly as the worker does: an explicit
+// `L1_SIGNER=refusing` must win over a leftover L1_ISSUER_KEY, and local mode
+// needs a real wallet URL, or `/assets` would promise a payout nobody can make.
+const l1PayoutReady = liveL1PayoutReady(process.env);
+if (process.env.ALLOW_LIVE_L1 === '1' && !l1PayoutReady) {
+  console.error('[asset-issuer] L1 signing is enabled but no usable signer resolved; unwrap stays disabled');
+}
+const bridgeLive = process.env.BRIDGE_LIVE === '1';
+const bridgeProbeTtlMs = Math.max(0, Number(process.env.BRIDGE_PROBE_TTL_MS ?? '') || 15_000);
+const wrapReady = bridgeLive && releaseReady && !!evmRead && !!redemptionVerifier && !!nodeOutputs;
+const unwrapReady = bridgeLive && l1PayoutReady && !!evmRead && !!nodeOutputs;
+const bridgeProbe: BridgeProbe | undefined = evmRead && nodeOutputs
+  ? {
+    totalSupply: (asset) => evmRead.totalSupply(asset),
+    supplyCap: (asset) => evmRead.cap(asset),
+    custodyBalance: async (asset) => {
+      if (!asset.bridge) throw new Error(`asset ${asset.assetId} is not a bridge asset`);
+      const rows = await nodeOutputs.outputsFor(asset.bridge.l1CustodyAddress, asset.l1TokenId ?? 'bc');
+      // Liquid only: history includes outputs a custody payout already spent
+      // (and broadcasts still pending), which cannot back another unwrap.
+      return liquidCustodyRaw(rows, asset.bridge.l1CustodyAddress);
+    },
+    // Unwrap-backed custody comes from the ledger's recorded unwraps, not a
+    // `balanceOf` scan: a wrap mint to a per-user address is supply, not
+    // custody, and counting it would hide an over-mint permanently.
+    erc20Custody: (asset) => store.sumBridgeUnwraps(asset.assetId),
+  }
+  : undefined;
 
 const app = buildServer({
   store,
@@ -92,6 +142,10 @@ const app = buildServer({
     ? { verifyRedemption: (op, asset) => redemptionVerifier.check(op, asset) }
     : {}),
   redemptionReady: releaseReady,
+  bridgeWrapReady: wrapReady,
+  bridgeUnwrapReady: unwrapReady,
+  ...(bridgeProbe ? { bridgeProbe } : {}),
+  bridgeProbeTtlMs,
   network,
   auth,
 });

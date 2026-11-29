@@ -16,7 +16,7 @@ import { Pool } from 'pg';
 import type { AssetConfig } from './config.js';
 import type { AttestationRecord, Operation, OperationStatus, ReserveEntry } from './domain.js';
 import type {
-  ClaimOptions, ClaimUpdate, DepositAddressRecord, HolderBalance, MintCaps, MintReserveResult,
+  BridgeAdmission, ClaimOptions, ClaimUpdate, DepositAddressRecord, HolderBalance, MintCaps, MintReserveResult,
   RedeemIntentRecord, RedeemRequestResult, ReserveDelta, ScanProgress, SettleEffect,
   StaleClaimRecovery, Store, TransferReserveResult,
 } from './store.js';
@@ -59,7 +59,7 @@ const OPERATION_VALUES = '($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$1
  */
 const USABLE_PAYOUT_SQL = `(payout_ref IS NOT NULL
   AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'
-  AND (kind NOT IN ('withdrawal', 'redeem', 'transfer')
+  AND (kind NOT IN ('withdrawal', 'redeem', 'transfer', 'wrap')
        OR payout_ref COLLATE "C" ~ '^0x[0-9a-fA-F]{64}$'))`;
 
 /** SQL twin of `isAmbiguousClaim`: an unusable reference is never safe to retry. */
@@ -218,7 +218,7 @@ export class PgStore implements Store {
   async listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]> {
     const res = await this.pool.query<OperationRow>(
       `SELECT ${OPERATION_COLUMNS} FROM operations
-        WHERE account = $1 AND kind = 'deposit'
+        WHERE account = $1 AND kind IN ('deposit', 'wrap', 'unwrap')
           AND ($2::text IS NULL OR lower(asset_id) = lower($2))
         ORDER BY created_at DESC LIMIT $3`,
       [account, assetId ?? null, clamp(limit)],
@@ -243,9 +243,11 @@ export class PgStore implements Store {
            WHERE status = 'pending'
              AND ($2::text[] IS NULL OR kind = ANY($2::text[])
                   OR ($4::boolean AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'))
-             -- An outage defers unpaid deposits at claim time, so a wall of them
-             -- cannot occupy the batch and starve recorded payouts.
-             AND (NOT $5::boolean OR kind <> 'deposit'
+             -- An outage defers unpaid chain-observed deposits at claim time, so
+             -- a wall of them cannot occupy the batch and starve recorded
+             -- payouts. An unwrap is verified with the same receipt/finality
+             -- RPC, so it must be deferred too instead of failed.
+             AND (NOT $5::boolean OR kind NOT IN ('deposit', 'unwrap')
                   OR payout_ref COLLATE "C" ~ '[A-Za-z0-9]')
            ORDER BY created_at ASC
            LIMIT $1
@@ -270,6 +272,28 @@ export class PgStore implements Store {
         WHERE id = $1 AND status = 'failed' AND ($3::boolean OR NOT ${AMBIGUOUS_CLAIM_SQL})
         RETURNING ${OPERATION_COLUMNS}`,
       [id, now, allowAmbiguous],
+    );
+    return res.rows[0] ? toOperation(res.rows[0]) : undefined;
+  }
+
+  /**
+   * Terminal off-chain refund. The row must be unclaimed and carry no signer
+   * evidence; a payout reference or attempt means a chain leg may exist, so it
+   * must be reconciled first. A `refunded` row becomes non-claimable and is
+   * excluded from the bridge custody sums.
+   */
+  async refundOperation(id: string, now: string): Promise<Operation | undefined> {
+    const res = await this.pool.query<OperationRow>(
+      `UPDATE operations
+          SET status = 'refunded',
+              error = 'external leg returned off-chain; this row must never be paid',
+              updated_at = $2
+        WHERE id = $1
+          AND status IN ('pending', 'failed')
+          AND (payout_ref IS NULL OR payout_ref COLLATE "C" !~ '[A-Za-z0-9]')
+          AND payout_attempted_at IS NULL
+        RETURNING ${OPERATION_COLUMNS}`,
+      [id, now],
     );
     return res.rows[0] ? toOperation(res.rows[0]) : undefined;
   }
@@ -631,10 +655,34 @@ export class PgStore implements Store {
     record: RedeemIntentRecord,
     op: Operation,
     debitRaw: bigint,
+    options: { reserveDeltaRaw?: bigint; admission?: BridgeAdmission } = {},
   ): Promise<RedeemRequestResult> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      if (options.admission) {
+        // Serialize admission per asset: two concurrent wraps must not both read
+        // the same admitted set. The other path that mints (executor) takes its
+        // own reservation; this lock only orders the HTTP admissions.
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`bridge-admit:${record.assetId}`]);
+        // One cap-reserving definition shared with
+        // `sumCapReservingBridgeMints` (and therefore with `/bridge/status`
+        // headroom): every unsettled wrap whose mint may still land, including
+        // a `failed` one with a recorded payout that will be retried.
+        const reserved = await client.query<{ total: string }>(
+          `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+            WHERE asset_id = $1
+              AND kind = 'wrap'
+              AND status <> 'completed'
+              AND status <> 'refunded'`,
+          [record.assetId],
+        );
+        const inFlight = BigInt(reserved.rows[0]?.total ?? '0');
+        if (options.admission.onChainRaw + inFlight + BigInt(record.amountRaw) > options.admission.maxSupplyRaw) {
+          await client.query('ROLLBACK');
+          return { ok: false, reason: 'exceeds-cap' };
+        }
+      }
       const insertedOp = await client.query(
         `INSERT INTO operations (${OPERATION_COLUMNS})
          VALUES ${OPERATION_VALUES}
@@ -660,6 +708,19 @@ export class PgStore implements Store {
       if (insertedIntent.rowCount !== 1) {
         await client.query('ROLLBACK');
         return { ok: false, reason: 'replay' };
+      }
+      const reserveDelta = options.reserveDeltaRaw ?? 0n;
+      if (reserveDelta > 0n) {
+        // A wrap is backed by L1 value already observed. Credit it in the same
+        // transaction as the intent and operation, never in a second write.
+        await client.query(
+          `INSERT INTO reserves (asset_id, reserve_raw, supply_raw, dust_raw, updated_at)
+           VALUES ($1,$2,0,0,now())
+           ON CONFLICT (asset_id) DO UPDATE SET
+             reserve_raw = reserves.reserve_raw + EXCLUDED.reserve_raw,
+             updated_at = now()`,
+          [record.assetId, reserveDelta.toString()],
+        );
       }
       const debit = await client.query(
           `UPDATE holder_balances
@@ -789,6 +850,75 @@ export class PgStore implements Store {
     await this.pool.query(`DELETE FROM mint_reservations WHERE operation_id = $1`, [operationId]);
   }
 
+  async sumPendingBridgeMints(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1
+          AND kind = 'wrap'
+          AND status IN ('pending', 'processing')
+          AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
+  async sumPendingBridgeUnwraps(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1 AND kind = 'unwrap'
+          AND status IN ('pending', 'processing')`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
+  async sumPaidBridgeUnwraps(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1
+          AND kind = 'unwrap'
+          AND status <> 'completed'
+          AND status <> 'refunded'
+          AND payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
+  async sumBridgeUnwraps(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1 AND kind = 'unwrap' AND status <> 'refunded'`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
+  async sumAdmittedBridgeMints(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1
+          AND kind = 'wrap'
+          AND status <> 'completed'
+          AND status <> 'refunded'
+          AND (payout_ref IS NULL OR payout_ref COLLATE "C" !~ '[A-Za-z0-9]')`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
+  async sumCapReservingBridgeMints(assetId: string): Promise<bigint> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(l1_amount_raw), 0) AS total FROM operations
+        WHERE asset_id = $1
+          AND kind = 'wrap'
+          AND status <> 'completed'
+          AND status <> 'refunded'`,
+      [assetId],
+    );
+    return BigInt(res.rows[0]?.total ?? '0');
+  }
+
   async countRedeemRefsAtZero(): Promise<number> {
     const res = await this.pool.query<{ count: string }>(
       `SELECT count(*) AS count FROM operations
@@ -836,6 +966,28 @@ export class PgStore implements Store {
         );
         // Consume the capacity reservation with the supply write.
         await client.query(`DELETE FROM mint_reservations WHERE operation_id = $1`, [op.id]);
+      } else if (effect.kind === 'wrap') {
+        // ERC-20 supply grows; the holder was paid on Ethereum, so there is no
+        // L1 holder-balance credit.
+        const updated = await client.query(
+          `UPDATE reserves
+              SET supply_raw = supply_raw + $2, updated_at = now()
+            WHERE asset_id = $1`,
+          [op.assetId, amount],
+        );
+        if (updated.rowCount !== 1) throw new Error(`no reserve credited for ${op.assetId}`);
+        await client.query(`DELETE FROM mint_reservations WHERE operation_id = $1`, [op.id]);
+      } else if (effect.kind === 'unwrap') {
+        // Retire supply and reserve without touching a (never debited) holder.
+        const updated = await client.query(
+          `UPDATE reserves
+              SET supply_raw = GREATEST(supply_raw - $2, 0),
+                  reserve_raw = GREATEST(reserve_raw - $2, 0),
+                  updated_at = now()
+            WHERE asset_id = $1`,
+          [op.assetId, amount],
+        );
+        if (updated.rowCount !== 1) throw new Error(`no reserve credited for ${op.assetId}`);
       } else if (effect.kind === 'release') {
         const updated = await client.query(
           `UPDATE reserves

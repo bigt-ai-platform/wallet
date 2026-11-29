@@ -101,6 +101,7 @@ describe('L1 redemption source', () => {
   const output = (over: Partial<L1TokenOutput> = {}): L1TokenOutput => ({
     blockHash: 'bh', txHash: 'th', index: 0, valueRaw: 500n,
     tokenId: 'aa11', address: 'REDEEM-ADDR', confirmed: true,
+    spent: false, spendPending: false,
     memo: redemptionMemo('hkd', '500', 'w1'),
     ...over,
   });
@@ -133,6 +134,7 @@ describe('redemption verifier', () => {
   const output = (over: Partial<L1TokenOutput> = {}): L1TokenOutput => ({
     blockHash: 'bh', txHash: 'th', index: 0, valueRaw: 500n,
     tokenId: 'aa11', address: 'REDEEM-ADDR', confirmed: true,
+    spent: false, spendPending: false,
     memo: redemptionMemo('hkd', '500', 'w1'),
     ...over,
   });
@@ -163,6 +165,18 @@ describe('redemption verifier', () => {
       txHash: 'th',
       logIndex: 0,
     });
+    expect(await verifier.verify(op(), ASSET)).toBe(true);
+  });
+
+  it('still proves a funding output the custody payout already spent', async () => {
+    // The custody account pays unwrap payouts, so it can consume a wrap's
+    // funding output before the worker re-verifies it. The history proof must
+    // accept that; only the liquid-custody probe excludes it.
+    const verifier = new BigtAiRedemptionVerifier(
+      wallet({ tokenOutputs: vi.fn(async () => [output({ spent: true })]) }),
+      [ASSET],
+    );
+    expect(await verifier.check(op(), ASSET)).toMatchObject({ status: 'ok' });
     expect(await verifier.verify(op(), ASSET)).toBe(true);
   });
 

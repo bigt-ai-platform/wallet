@@ -187,9 +187,12 @@ export async function scanDeposits(
     }
 
     const timestamp = now();
+    const bridge = !!asset.bridge;
     const operation: Operation = {
       id: newId(),
-      kind: 'deposit',
+      // A bridge deposit is an unwrap: ERC-20 BIG in custody must be paid on L1.
+      // A normal ERC-20 deposit is backed by external value and must be minted.
+      kind: bridge ? 'unwrap' : 'deposit',
       assetId: asset.assetId,
       account: observation.account,
       amountRaw: observation.externalRaw,
@@ -205,11 +208,13 @@ export async function scanDeposits(
       updatedAt: timestamp,
     };
     // Reserve credit and the operation are one write: a crash between them used
-    // to credit the same deposit twice on the next pass.
+    // to credit the same deposit twice on the next pass. A wrap/unwrap deposit
+    // is not new reserve — the wrapped supply is already backed by L1 custody,
+    // and the reserve is only retired when the L1 payout settles.
     const recorded = await store.creditDeposit({
       assetId: asset.assetId,
-      reserveDeltaRaw: l1,
-      dustDeltaRaw: dust,
+      reserveDeltaRaw: bridge ? 0n : l1,
+      dustDeltaRaw: bridge ? 0n : dust,
     }, operation);
     if (recorded) result.recorded += 1;
     else result.skipped += 1;

@@ -31,6 +31,7 @@ Scaffold, with the parts that must be provable already tested:
 | Redemption verification (`BigtAiRedemptionVerifier`) | done — an intent's `l1TxHash` must have a confirmed output of the exact token/amount at `redemptionAddress` carrying the account's funding memo; the unique L1 reference backs one release. Reads public outputs (`src/l1.read.ts`), so it works with an HSM/MPC signer that keeps the key out of the service. The address is only published when verification is wired |
 | Deposit scan cursor (`scan_cursors`) | done — catches up to the finalized head window by window and advances only after a window commits; a budget stop inside a window checkpoints the next address batch and the window's fixed watch plan in `scan_progress`, appending newly allocated addresses without shifting existing units |
 | Release (`Treasury`) | **not implemented** — `RefusingTreasury` fails loudly until the HSM/MPC custody adapter exists |
+| BIG ↔ BIG.eth bridge (`kind: wrap`/`unwrap`, `src/config.ts` `bridge`) | done — wrap verifies the L1 custody output + memo from **address history** (a spent output still proves the payment), checks `min(maxSupplyRaw, cap())` and mints via `treasury-mint`; unwrap pays native BIG on L1 and verifies the payout from history (a spent payout still settles). Liquid L1 custody excludes spent/spend-pending outputs; ERC-20 custody is the recorded unwrap total, not a `balanceOf` scan. Settlement is `wrap`/`unwrap` (reserve/supply move 1:1, no L1 holder balance). `/assets` publishes `wrapReady`/`unwrapReady` separately and the required `chainId`; a paused/disabled or out-of-range row is deferred, never failed with funds in custody. Runbook: `../../docs/big-ethereum-bridge.md`; contract: `contracts/` |
 | Payout ambiguity guard (`payout_attempted_at`) | done — the mint payment / treasury release is recorded before the signer runs; an ordinary requeue refuses an ambiguous payout (reconcile, then force) |
 | Reconciliation + attestations (`src/attestation.ts`, `/health`, `/metrics`) | done — publication target still to be chosen |
 | Runner (`src/cli.ts`) | `loop` serializes passes, reports failed ledger rows and unmatched signer receipts in its heartbeat, and recovers abandoned claims (`STALE_CLAIM_MS`). Restarting or settling an unrelated operation does not clear a failure. |
@@ -140,6 +141,7 @@ NETWORK=Test npx tsx src/cli.ts once
 NETWORK=Test npx tsx src/cli.ts loop
 NETWORK=Test npx tsx src/cli.ts attest
 NETWORK=Test npx tsx src/cli.ts health          # exit 1 on a reserve breach
+NETWORK=Test npx tsx src/cli.ts refund <id>     # mark a returned out-of-range unwrap
 ```
 
 ### Per-user deposit addresses (USDT / ERC-20)
@@ -221,6 +223,11 @@ Optional: `DEPOSIT_XPRV_PATH` (same convention as the xpub), `SWEEP_GAS_LIMIT`
 `SWEEP_ASSET_ID`. Before signing, the runner derives the key and refuses the job
 if it does not control the allocated address. The sweep is balance-based, so a
 crash after broadcast is safe: the next run plans only the remainder.
+
+Bridge assets (`bridge` in `ASSETS_JSON`) are **never swept**. Their per-user
+addresses hold the ERC-20 backing for unwraps, not deposits to consolidate;
+moving it would break `totalSupply === ledger supply + custody` and leave the L1
+leg unpaid. Naming one with `SWEEP_ASSET_ID` fails with an explicit error.
 
 A per-deposit sweep is usually uneconomical (≈65k gas); set the threshold to
 several times the gas cost, or batch through a forwarder. Gas must already be at

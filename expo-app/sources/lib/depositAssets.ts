@@ -48,6 +48,16 @@ export const DEPOSIT_ASSETS: DepositAsset[] = [
         confirmations: 12,
         direct: true,
       },
+      {
+        id: 'sepolia',
+        name: 'Sepolia',
+        chain: 'sepolia',
+        tokenAddress: '',
+        decimals: 18,
+        explorer: 'https://sepolia.etherscan.io',
+        confirmations: 12,
+        direct: true,
+      },
     ],
   },
   {
@@ -73,4 +83,16 @@ export function findDepositAsset(coin: string): DepositAsset | undefined {
 
 export function findDepositNetwork(coin: string, networkId: string): DepositNetwork | undefined {
   return findDepositAsset(coin)?.networks.find((n) => n.id === networkId);
+}
+
+/**
+ * Network row for the selected EVM chain. Network ids match the chain ids
+ * (`ethereum` / `sepolia`), so the overview can deep-link the deposit page to
+ * the chain the user is actually on instead of always offering mainnet.
+ */
+export function depositNetworkIdForChain(
+  coin: string,
+  chainId: 'mainnet' | 'sepolia'
+): string | undefined {
+  return findDepositAsset(coin)?.networks.find((n) => n.chain === chainId)?.id;
 }

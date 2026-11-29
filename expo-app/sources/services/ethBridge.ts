@@ -23,6 +23,8 @@
 
 import { device } from '@/storage';
 import { requireAddress } from '@/lib/eth/address';
+import { isL1Address } from '@/lib/l1Address';
+import { fetchWithTimeout, type DeadlineResponse } from '@/lib/eth/http';
 import {
   ISSUER_API_TOKEN,
   ISSUER_API_URL,
@@ -31,6 +33,31 @@ import {
 } from '@/constants/app';
 
 const KEY = ['eth', 'bridge'];
+
+/**
+ * An issuer HTTP failure with its status, so the deposit page can tell a
+ * **configuration** error the user can fix in Settings (wrong path, missing or
+ * revoked bearer token → 401/403/404) from a **transient** outage (5xx, network,
+ * timeout) that only a Retry can help with.
+ */
+export class IssuerHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'IssuerHttpError';
+  }
+}
+
+/**
+ * The issuer answered, but with a payload the wallet refuses to use (for
+ * example an invalid deposit address). Retrying the same request cannot fix it,
+ * so the UI treats it as a configuration problem.
+ */
+export class IssuerResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IssuerResponseError';
+  }
+}
 
 export interface BridgeSettings {
   /** Issuer status/address API (no trailing slash needed). */
@@ -59,8 +86,12 @@ export interface BridgeDeposit {
   hash: string;
   /** Display units, as returned by the issuer (fallback: raw wei string). */
   amount: string;
-  status: 'pending' | 'credited' | 'failed';
+  status: 'pending' | 'credited' | 'failed' | 'refunded';
   creditedAt?: string;
+  /** `unwrap` rows are paid back on L1; `deposit` rows are minted on L1. */
+  kind?: string;
+  /** L1 payout hash once the issuer paid an unwrap. */
+  payoutHash?: string;
 }
 
 export function getBridgeSettings(): BridgeSettings {
@@ -115,20 +146,17 @@ function authHeaders(token: string): Record<string, string> {
  * hang: a blackholed host would otherwise leave the market list or the address
  * spinner pending forever. Same pattern as `services/p2p.ts`; shorter, because
  * Home/Trade await this before they can show any market.
+ *
+ * The deadline must cover the **response body** too. `fetchWithTimeout` keeps
+ * its timer armed after the headers arrive and races every `json()` read
+ * against it, so a server that answers `200` and then stalls the body cannot
+ * leave `res.json()` pending forever (a plain `AbortController` cleared once
+ * `fetch()` resolved did exactly that).
  */
 const ISSUER_TIMEOUT_MS = 10_000;
 
-async function issuerFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ISSUER_TIMEOUT_MS);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (e) {
-    if (controller.signal.aborted) throw new Error('issuer request timed out');
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+async function issuerFetch(url: string, init: RequestInit = {}): Promise<DeadlineResponse> {
+  return fetchWithTimeout(url, init, ISSUER_TIMEOUT_MS);
 }
 
 /**
@@ -158,14 +186,19 @@ export async function getDepositAddress(
       } catch {
         /* no JSON body */
       }
-      throw new Error(detail || `Deposit address API HTTP ${res.status}`);
+      throw new IssuerHttpError(res.status, detail || `Deposit address API HTTP ${res.status}`);
     }
     const body = (await res.json()) as { address?: string; memo?: string };
     if (body.address) {
       // Validate (and normalize to EIP-55) before the caller can render it as
       // a QR/copy target. A poisoned or malformed allocation must fail here,
       // not send funds to a string the user cannot verify.
-      const address = requireAddress(body.address);
+      let address: string;
+      try {
+        address = requireAddress(body.address);
+      } catch {
+        throw new IssuerResponseError('Deposit address API returned an invalid address');
+      }
       return { address, memo: body.memo || undefined, source: 'api' };
     }
     return null;
@@ -194,8 +227,33 @@ export async function getBridgeDeposits(
   return (body.items ?? []).filter(
     (d): d is BridgeDeposit =>
       !!d && typeof d.hash === 'string' &&
-      (d.status === 'pending' || d.status === 'credited' || d.status === 'failed')
-  );
+      (d.status === 'pending' || d.status === 'credited' || d.status === 'failed'
+        || d.status === 'refunded')
+  ).map((d) => ({
+    ...d,
+    ...(typeof d.kind === 'string' ? { kind: d.kind } : {}),
+    ...(typeof d.payoutHash === 'string' ? { payoutHash: d.payoutHash } : {}),
+  }));
+}
+
+/** The issuer's bridge block for a 1:1 BIG <-> ERC-20 asset. */
+export interface IssuerBridge {
+  /** ERC-20 contract, validated as a 20-byte address. */
+  evmToken: string;
+  /** Base58 L1 custody address that receives wrap funding. */
+  l1CustodyAddress: string;
+  /** Ethereum chain id the issuer mints/monitors on. */
+  chainId: number;
+  minWrapRaw: string;
+  maxWrapRaw: string;
+  minUnwrapRaw: string;
+  maxUnwrapRaw: string;
+  l1FeeFloatRaw: string;
+  paused: boolean;
+  /** True only when the issuer can actually mint/settle (legacy aggregate). */
+  ready: boolean;
+  wrapReady: boolean;
+  unwrapReady: boolean;
 }
 
 export interface IssuerAsset {
@@ -206,6 +264,8 @@ export interface IssuerAsset {
   redemptionAddress?: string;
   /** Canonical L1 token id that must be returned for a redemption. */
   l1TokenId?: string;
+  /** Present for the bidirectional BIG bridge. */
+  bridge?: IssuerBridge;
 }
 
 /**
@@ -219,8 +279,102 @@ export async function getIssuerAssets(): Promise<IssuerAsset[]> {
   const res = await issuerFetch(`${trimBase(s.apiUrl)}/assets`, { headers: authHeaders(s.apiToken) });
   if (!res.ok) throw new Error(`Issuer assets API HTTP ${res.status}`);
   const body = (await res.json()) as { items?: IssuerAsset[] };
-  return (body.items ?? []).filter(
-    (a): a is IssuerAsset =>
-      !!a && typeof a.assetId === 'string' && typeof a.symbol === 'string'
-  );
+  const items: IssuerAsset[] = [];
+  for (const a of body.items ?? []) {
+    // The redeem card calls `.toLowerCase()` on the token id and parses the
+    // address; a malformed row must be dropped here, not crash the screen.
+    if (!a || typeof a.assetId !== 'string' || !a.assetId.trim()) continue;
+    if (typeof a.symbol !== 'string' || !a.symbol.trim()) continue;
+    if (
+      typeof a.decimals !== 'number' ||
+      !Number.isInteger(a.decimals) ||
+      a.decimals < 0 ||
+      a.decimals > 36
+    ) continue;
+    if (
+      a.l1TokenId !== undefined &&
+      (typeof a.l1TokenId !== 'string' || !a.l1TokenId.trim())
+    ) continue;
+    let redemptionAddress = a.redemptionAddress;
+    if (redemptionAddress !== undefined) {
+      // The issuer publishes the L1 funding address (base58) for a redemption,
+      // not an EVM address. Accept both shapes but normalize an EVM one; a
+      // malformed value must never become a payment target.
+      const value = typeof redemptionAddress === 'string' ? redemptionAddress.trim() : '';
+      if (/^0x/i.test(value)) {
+        try {
+          redemptionAddress = requireAddress(value);
+        } catch {
+          continue;
+        }
+      } else if (!/^[1-9A-HJ-NP-Za-km-z]{25,64}$/.test(value)) {
+        continue;
+      } else {
+        redemptionAddress = value;
+      }
+    }
+    let bridge: IssuerBridge | undefined;
+    const rawBridge = (a as { bridge?: unknown }).bridge;
+    if (rawBridge && typeof rawBridge === 'object') {
+      try {
+        bridge = parseIssuerBridge(rawBridge as Record<string, unknown>);
+      } catch {
+        // Never offer a half-valid evmToken/custody pair; the screen reports the
+        // bridge as unavailable instead.
+        bridge = undefined;
+      }
+    }
+    items.push({
+      assetId: a.assetId,
+      symbol: a.symbol,
+      decimals: a.decimals,
+      ...(a.l1TokenId !== undefined ? { l1TokenId: a.l1TokenId } : {}),
+      ...(redemptionAddress !== undefined ? { redemptionAddress } : {}),
+      ...(bridge ? { bridge } : {}),
+    });
+  }
+  return items;
+}
+
+function requireRawAmount(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+    throw new Error(`bridge.${name} must be a decimal string`);
+  }
+  return value;
+}
+
+function parseIssuerBridge(raw: Record<string, unknown>): IssuerBridge {
+  const evmToken = requireAddress(typeof raw.evmToken === 'string' ? raw.evmToken : '');
+  const l1CustodyAddress = typeof raw.l1CustodyAddress === 'string' ? raw.l1CustodyAddress.trim() : '';
+  if (typeof raw.chainId !== 'number' || !Number.isSafeInteger(raw.chainId) || raw.chainId <= 0) {
+    throw new Error('bridge.chainId must be a positive integer');
+  }
+  if (typeof raw.paused !== 'boolean') throw new Error('bridge.paused must be a boolean');
+  const ready = raw.ready === true;
+  // Issuers withhold the custody address while a wrap is paused/unready, so it
+  // is only mandatory when the wrap direction is actually open. When it is
+  // present it must still be a checksummed base58 L1 address: it is a payment
+  // target, and an EVM address or a typo would send the user's BIG nowhere.
+  const wrapOpen = raw.wrapReady === true && raw.paused !== true;
+  if (l1CustodyAddress) {
+    if (!isL1Address(l1CustodyAddress)) {
+      throw new Error('bridge.l1CustodyAddress must be a base58 L1 address');
+    }
+  } else if (wrapOpen) {
+    throw new Error('bridge.l1CustodyAddress is required while a wrap is open');
+  }
+  return {
+    evmToken,
+    l1CustodyAddress,
+    chainId: raw.chainId,
+    minWrapRaw: requireRawAmount(raw.minWrapRaw, 'minWrapRaw'),
+    maxWrapRaw: requireRawAmount(raw.maxWrapRaw, 'maxWrapRaw'),
+    minUnwrapRaw: requireRawAmount(raw.minUnwrapRaw, 'minUnwrapRaw'),
+    maxUnwrapRaw: requireRawAmount(raw.maxUnwrapRaw, 'maxUnwrapRaw'),
+    l1FeeFloatRaw: requireRawAmount(raw.l1FeeFloatRaw ?? '0', 'l1FeeFloatRaw'),
+    paused: raw.paused,
+    ready,
+    wrapReady: typeof raw.wrapReady === 'boolean' ? raw.wrapReady : ready,
+    unwrapReady: typeof raw.unwrapReady === 'boolean' ? raw.unwrapReady : ready,
+  };
 }

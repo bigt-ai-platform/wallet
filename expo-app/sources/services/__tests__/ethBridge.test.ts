@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FetchTimeoutError } from '@/lib/eth/http';
 
 const mocks = vi.hoisted(() => {
   const store = new Map<string, string>();
@@ -23,7 +24,8 @@ vi.mock('@/constants/app', () => ({
 }));
 
 import {
-  getBridgeSettings, getDepositAddress, isBridgeConfigured, setBridgeSettings,
+  getBridgeSettings, getDepositAddress, getIssuerAssets, isBridgeConfigured, setBridgeSettings,
+  IssuerHttpError, IssuerResponseError,
 } from '../ethBridge';
 
 beforeEach(() => {
@@ -32,6 +34,11 @@ beforeEach(() => {
   mocks.defaults.issuerAddress = '';
   mocks.defaults.minUsdt = '';
   mocks.defaults.apiToken = '';
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe('USDT bridge settings', () => {
@@ -131,6 +138,32 @@ describe('USDT bridge settings', () => {
     vi.unstubAllGlobals();
   });
 
+  it('carries the HTTP status so a configuration error can be told from an outage', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    for (const status of [401, 403, 404]) {
+      vi.stubGlobal('fetch', vi.fn(async () => ({
+        ok: false,
+        status,
+        json: async () => ({ error: 'not found' }),
+      })));
+      const error = await getDepositAddress('l1-account', 'usdt').catch((e) => e);
+      expect(error).toBeInstanceOf(IssuerHttpError);
+      expect((error as IssuerHttpError).status).toBe(status);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('types a malformed returned address as a non-retryable response error', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ address: 'not-an-address' }),
+    })));
+    const error = await getDepositAddress('l1-account', 'usdt').catch((e) => e);
+    expect(error).toBeInstanceOf(IssuerResponseError);
+    vi.unstubAllGlobals();
+  });
+
   it('never hands out the static issuer address, which the issuer cannot credit', async () => {
     // A shared ERC-20 address has no memo, so a deposit there has no attributable
     // owner. Showing it would let the user send USDT that is never credited.
@@ -144,6 +177,107 @@ describe('USDT bridge settings', () => {
       json: async () => ({}),
     })));
     await expect(getDepositAddress('l1-account', 'usdt')).resolves.toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('times out when the issuer sends headers and then stalls the body', async () => {
+    // A plain AbortController cleared as soon as `fetch()` resolved left
+    // `res.json()` pending forever; the deadline must cover the body read.
+    vi.useFakeTimers();
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    })));
+
+    const settled = getDepositAddress('l1-account', 'usdt').then(
+      () => 'resolved',
+      (error) => error
+    );
+    await vi.advanceTimersByTimeAsync(9_999);
+    let done = false;
+    void settled.then(() => { done = true; });
+    await Promise.resolve();
+    expect(done).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await settled;
+    expect(error).toBeInstanceOf(FetchTimeoutError);
+  });
+
+  it('drops malformed issuer asset rows instead of crashing the redeem card', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    const valid = {
+      assetId: 'usdt',
+      symbol: 'USDT',
+      decimals: 6,
+      l1TokenId: '0xaaaa',
+      redemptionAddress: '0x52908400098527886e0f7030069857d2e4169ee7',
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        items: [
+          valid,
+          { ...valid, assetId: 'noDecimals', decimals: undefined },
+          { ...valid, assetId: 'stringDecimals', decimals: '6' },
+          { ...valid, assetId: 'numericToken', l1TokenId: 42 },
+          { ...valid, assetId: 'badAddress', redemptionAddress: '0x1234' },
+          // `null` cannot be normalized to a checksum address either.
+          { ...valid, assetId: 'poisonedAddress', redemptionAddress: '0x52908400098527886E0F7030069857D2E4169Ee7' },
+        ],
+      }),
+    })));
+
+    const rows = await getIssuerAssets();
+    expect(rows.map((r) => r.assetId)).toEqual(['usdt']);
+    // Valid rows are normalized before the screen can copy/pay them.
+    expect(rows[0].redemptionAddress).toBe('0x52908400098527886E0F7030069857D2E4169EE7');
+    vi.unstubAllGlobals();
+  });
+
+  it('accepts the base58 L1 address the issuer actually publishes', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    const valid = {
+      assetId: 'big',
+      symbol: 'BIG',
+      decimals: 6,
+      l1TokenId: 'bc',
+      redemptionAddress: '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3',
+      bridge: {
+        evmToken: '0x52908400098527886E0F7030069857D2E4169EE7',
+        l1CustodyAddress: '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3',
+        chainId: 1,
+        minWrapRaw: '1000000', maxWrapRaw: '1000000000000',
+        minUnwrapRaw: '1000000', maxUnwrapRaw: '1000000000000',
+        l1FeeFloatRaw: '0', paused: false, ready: true,
+        wrapReady: true, unwrapReady: true,
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ items: [valid] }),
+    })));
+    const rows = await getIssuerAssets();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].redemptionAddress).toBe('1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3');
+    expect(rows[0].bridge).toMatchObject({
+      l1CustodyAddress: '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3',
+      chainId: 1,
+      wrapReady: true,
+      unwrapReady: true,
+    });
+
+    // A malformed custody address is not a payment target; drop the block.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        items: [{ ...valid, bridge: { ...valid.bridge, l1CustodyAddress: 'CUSTODY' } }],
+      }),
+    })));
+    const invalid = await getIssuerAssets();
+    expect(invalid[0]?.bridge).toBeUndefined();
     vi.unstubAllGlobals();
   });
 });

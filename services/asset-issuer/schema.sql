@@ -29,12 +29,12 @@ CREATE TABLE IF NOT EXISTS reserves (
 
 CREATE TABLE IF NOT EXISTS operations (
     id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer')),
+    kind          TEXT NOT NULL CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap')),
     asset_id      TEXT NOT NULL REFERENCES assets (asset_id),
     account       TEXT NOT NULL,
     amount_raw    NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
     l1_amount_raw NUMERIC(38, 0) NOT NULL CHECK (l1_amount_raw >= 0),
-    status        TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+    status        TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'refunded')),
     chain         TEXT,
     tx_hash       TEXT,
     log_index     INTEGER,
@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS operations (
 
 -- Existing databases: add the signed-intent destination column.
 ALTER TABLE operations ADD COLUMN IF NOT EXISTS destination TEXT;
+-- Existing databases: allow the bidirectional BIG bridge kinds.
+ALTER TABLE operations DROP CONSTRAINT IF EXISTS operations_kind_check;
+ALTER TABLE operations ADD CONSTRAINT operations_kind_check
+    CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap'));
+-- Existing databases: allow an out-of-range unwrap whose ERC-20 was returned
+-- off-chain to be marked `refunded` instead of staying `pending` (or `failed`,
+-- which is still claimable after a limit change and could pay a second leg).
+ALTER TABLE operations DROP CONSTRAINT IF EXISTS operations_status_check;
+ALTER TABLE operations ADD CONSTRAINT operations_status_check
+    CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'refunded'));
 -- Existing databases: add the payout/mint transaction hash.
 ALTER TABLE operations ADD COLUMN IF NOT EXISTS payout_ref TEXT;
 -- Existing databases: add the reissuance reference for mints.

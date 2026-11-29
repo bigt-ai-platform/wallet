@@ -35,6 +35,31 @@ export interface L1TokenOutput {
   /** Memo carried by the payment output (the redemption binding). */
   memo: string;
   confirmed: boolean;
+  /**
+   * The output has been consumed by a later transaction. Proofs must accept a
+   * spent output (the custody key pays unwrap payouts from the same account
+   * that receives wrap funding), while the liquid-custody probe must exclude
+   * it. Read from the node's address-indexed history, never from
+   * `getOutputs` (which only lists current, spendable outputs).
+   */
+  spent: boolean;
+  /** A spend is broadcast but not yet confirmed: not liquid, still a valid proof. */
+  spendPending: boolean;
+}
+
+/**
+ * Liquid custody: only outputs that are confirmed, not spent and not
+ * spend-pending at `address`. A spent output still proves a past payment (see
+ * the verifiers) but cannot back another unwrap payout.
+ */
+export function liquidCustodyRaw(outputs: L1TokenOutput[], address: string): bigint {
+  let total = 0n;
+  for (const output of outputs) {
+    if (output.address !== address) continue;
+    if (!output.confirmed || output.spent || output.spendPending) continue;
+    total += output.valueRaw;
+  }
+  return total;
 }
 
 /** The only `bigt-ai-ts` surface this service depends on. */
@@ -101,7 +126,10 @@ export class BigtAiL1Minter implements L1Minter {
     // Java test infra: without this the token index never moved.
     const tokenId = asset.l1TokenId;
     return withSignerDeadline(async () => {
-      await this.drainSignatures(tokenId);
+      // Native BIG (`bc`) has no minted token block to multi-sign. Asking the
+      // node for signatures on it either errors or no-ops forever; the token is
+      // genesis-issued on the order chain.
+      if (tokenId !== 'bc') await this.drainSignatures(tokenId);
       const paid = await this.options.wallet.pay(tokenId, account, l1Raw);
       if (!paid.txHash) throw new Error('payment returned no transaction hash');
       return paid;
@@ -182,6 +210,17 @@ export class RefusingTreasury implements Treasury {
       `treasury release for ${assetId} is not configured: wire the HSM/MPC custody adapter before enabling redeem`,
     );
   }
+
+  async mintWrapped(
+    assetId: string,
+    _destination: string,
+    _externalRaw: string,
+    _context?: SignerContext,
+  ): Promise<{ txHash: string }> {
+    throw new Error(
+      `bridge mint for ${assetId} is not configured: wire the HSM/MPC minter before enabling wrap`,
+    );
+  }
 }
 
 export type RedemptionCheck = 'ok' | 'pending' | 'invalid';
@@ -231,6 +270,10 @@ export class BigtAiRedemptionVerifier {
     const memo = redemptionMemo(asset.assetId, operation.l1AmountRaw, operation.account);
 
     const txHash = normalizeHash(operation.ref.txHash);
+    // Address-indexed **history**, not the node's spendable-output list: the
+    // custody account also pays unwrap payouts, so it can consume this funding
+    // output before the worker re-verifies it. A spent output still proves the
+    // user paid the exact amount/memo to custody.
     const outputs = await this.wallet.tokenOutputs(asset.l1TokenId);
     const inTx = outputs.filter((output) => normalizeHash(output.txHash) === txHash);
     if (inTx.length === 0) {
@@ -265,6 +308,44 @@ export class BigtAiRedemptionVerifier {
 
 function normalizeHash(value: string): string {
   return value.replace(/^0x/i, '').toLowerCase();
+}
+
+/**
+ * Confirms an `unwrap` L1 payout.
+ *
+ * The payout transaction hash was reported by the signer, so it is only a
+ * claim. The ledger may retire reserve/supply only once a **confirmed** output
+ * of the asset's exact native token and amount sits at the operation's L1
+ * account. A different account or amount means the signer response does not
+ * match the requested transfer and must not settle.
+ *
+ * This reads the address's output **history**, so a payout the user has already
+ * spent still settles the unwrap. `getOutputs` (current spendable outputs) was
+ * the wrong view: the user can move the BIG before the worker's next pass,
+ * leaving the row permanently pending with the ledger supply/reserve unretired.
+ */
+export class BigtAiL1PayoutVerifier {
+  constructor(
+    private readonly wallet: OutputsSource,
+    private readonly assets: AssetConfig[],
+  ) {}
+
+  async verify(operation: Operation, asset: AssetConfig): Promise<boolean> {
+    if (!operation.payoutRef) return false;
+    if (!asset.l1TokenId) return false;
+    if (!this.wallet.outputsFor) throw new Error('L1 payout verification requires an address-indexed outputs source');
+    const want = BigInt(operation.l1AmountRaw);
+    if (want <= 0n) return false;
+    const txHash = normalizeHash(operation.payoutRef);
+    const outputs = await this.wallet.outputsFor(operation.account, asset.l1TokenId);
+    return outputs.some((output) => (
+      normalizeHash(output.txHash) === txHash
+      && output.tokenId === asset.l1TokenId
+      && output.address === operation.account
+      && output.valueRaw === want
+      && output.confirmed
+    ));
+  }
 }
 
 /** Compose a `ChainClient` from the EVM deposit source plus L1 redemptions. */

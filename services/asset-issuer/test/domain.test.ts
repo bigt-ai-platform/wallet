@@ -77,6 +77,16 @@ describe('operation state machine', () => {
     expect(canTransition('failed', 'pending')).toBe(true);
     expect(canTransition('failed', 'processing')).toBe(false);
   });
+
+  it('makes a refund terminal and never payable again', () => {
+    expect(canTransition('pending', 'refunded')).toBe(true);
+    expect(canTransition('failed', 'refunded')).toBe(true);
+    // A worker holding the row must finish or fail it first.
+    expect(canTransition('processing', 'refunded')).toBe(false);
+    expect(canTransition('refunded', 'pending')).toBe(false);
+    expect(canTransition('refunded', 'processing')).toBe(false);
+    expect(canTransition('completed', 'refunded')).toBe(false);
+  });
 });
 
 describe('idempotency keys', () => {

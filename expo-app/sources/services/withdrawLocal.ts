@@ -9,8 +9,10 @@
 import { device } from '@/storage';
 import { requireAddress } from '@/lib/eth/address';
 import {
-  addSavedAddress, isSavedAddress, isWithdrawalRecord, parseList,
-  removeSavedAddress, setWithdrawalStatus as setStatusIn, upsertWithdrawal,
+  addSavedAddress, clearSettledWithdrawals as clearSettledIn, isSavedAddress,
+  isWithdrawalRecord, parseList,
+  removeSavedAddress, setWithdrawalStatus as setStatusIn, updateWithdrawal,
+  upsertWithdrawal,
   type SavedAddress, type WithdrawalRecord, type WithdrawalStatus,
 } from '@/lib/withdrawLocal';
 
@@ -45,6 +47,15 @@ export function recordWithdrawal(record: WithdrawalRecord): WithdrawalRecord[] {
   return next;
 }
 
+export function updateWithdrawalRecord(
+  hash: string,
+  patch: Partial<WithdrawalRecord>
+): WithdrawalRecord[] {
+  const next = updateWithdrawal(listWithdrawals(), hash, patch);
+  device.set(HISTORY_KEY, JSON.stringify(next));
+  return next;
+}
+
 export function setWithdrawalStatus(
   hash: string,
   status: WithdrawalStatus
@@ -54,7 +65,26 @@ export function setWithdrawalStatus(
   return next;
 }
 
-export function clearWithdrawals(): WithdrawalRecord[] {
-  device.set(HISTORY_KEY, JSON.stringify([]));
-  return [];
+/** Applies several resolutions with one storage write (watcher / screen replay). */
+export function applyWithdrawalStatuses(
+  entries: ReadonlyArray<{ hash: string; status: WithdrawalStatus }>
+): WithdrawalRecord[] {
+  let next = listWithdrawals();
+  for (const entry of entries) next = setStatusIn(next, entry.hash, entry.status);
+  device.set(HISTORY_KEY, JSON.stringify(next));
+  return next;
+}
+
+/**
+ * Clears settled rows of the current account + chain only. Pending rows are
+ * kept: they are the record that blocks a second send, and a global wipe used
+ * to erase another wallet's or network's in-flight transaction.
+ */
+export function clearSettledWithdrawals(
+  chainId: number,
+  account?: string
+): WithdrawalRecord[] {
+  const next = clearSettledIn(listWithdrawals(), chainId, account);
+  device.set(HISTORY_KEY, JSON.stringify(next));
+  return next;
 }

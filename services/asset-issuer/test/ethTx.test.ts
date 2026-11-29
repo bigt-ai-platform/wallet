@@ -4,6 +4,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import {
   bigintToBytes,
   bytesToHex,
+  erc20MintData,
   erc20TransferData,
   hexToBytes,
   rlpEncode,
@@ -48,6 +49,15 @@ describe('ERC-20 calldata', () => {
       '0xa9059cbb'
       + '0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf'
       + '0000000000000000000000000000000000000000000000000000000005f5e100',
+    );
+  });
+
+  it('encodes the BIG mint(address,uint256) selector', () => {
+    const data = bytesToHex(erc20MintData(RECIPIENT, 1_000_000n));
+    expect(data).toBe(
+      '0x40c10f19'
+      + '0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf'
+      + '00000000000000000000000000000000000000000000000000000000000f4240',
     );
   });
 });

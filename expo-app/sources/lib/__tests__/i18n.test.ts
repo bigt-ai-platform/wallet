@@ -62,6 +62,90 @@ describe('wallet i18n dicts', () => {
     }
   });
 
+  it('resolve every bigBridge key the bridge screen uses', () => {
+    // A camelCase/underscore slip (`errUnlock` vs `err_unlock`) renders the raw
+    // key. The bigBridge block is multiline in `en` and minified JSON elsewhere,
+    // so the generic pair parser above deliberately does not see it: read each
+    // locale's block literally instead.
+    const screen = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'app', 'big-bridge.tsx'),
+      'utf8',
+    );
+    const keys = [...screen.matchAll(/\bt\('([A-Za-z0-9_.-]+)'/g)]
+      .map((m) => m[1]!)
+      .filter((key) => key.startsWith('bigBridge.'));
+    const dynamic = [
+      'bigBridge.err_invalid',
+      'bigBridge.err_empty',
+      'bigBridge.err_too-small',
+      'bigBridge.err_too-large',
+      'bigBridge.state_pending',
+      'bigBridge.state_credited',
+      'bigBridge.state_failed',
+      'bigBridge.state_refunded',
+    ];
+    const used = [...new Set([...keys, ...dynamic])].map((key) => key.slice('bigBridge.'.length));
+
+    function localeBody(lang: string): string {
+      const start = SOURCE.indexOf(`\n  ${lang}: {\n    translation: {`);
+      expect(start, `dict ${lang} not found`).toBeGreaterThanOrEqual(0);
+      const next = LANGS[LANGS.indexOf(lang as (typeof LANGS)[number]) + 1];
+      const end = next
+        ? SOURCE.indexOf(`\n  ${next}: {\n    translation: {`)
+        : SOURCE.indexOf('\n};\n\nexport const supportedLanguages');
+      expect(end, `dict ${lang} not terminated`).toBeGreaterThan(start);
+      return SOURCE.slice(start, end);
+    }
+
+    function bridgeBlock(lang: string): string {
+      const body = localeBody(lang);
+      const start = body.indexOf('bigBridge: {');
+      expect(start, `${lang} bigBridge block`).toBeGreaterThanOrEqual(0);
+      // `en` opens the object and continues on following lines; every other
+      // locale keeps the whole object on one line. Do not search for the first
+      // `},`: a translation like `{{address}}, puis` ends in exactly that pair.
+      const lineEnd = body.indexOf('\n', start);
+      const firstLine = body.slice(start, lineEnd);
+      if (firstLine.trim() !== 'bigBridge: {') return firstLine;
+      const end = body.indexOf('\n      },', start);
+      expect(end, `${lang} bigBridge block end`).toBeGreaterThan(start);
+      return body.slice(start, end);
+    }
+
+    const missing: string[] = [];
+    for (const lang of LANGS) {
+      const block = bridgeBlock(lang);
+      for (const key of used) {
+        const present = new RegExp(
+          `(?:^|[\\s,{])['"]?${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]?\\s*:`,
+        ).test(block);
+        if (!present) missing.push(`${lang}.${key}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it('labels bridge amounts in display units, never raw smallest units', () => {
+    // The screen formats every balance/limit/status/fee through
+    // `bridgeDisplayAmount` (or ETH units for the fee). A label that still says
+    // "raw"/"wei"/"smallest unit" would make a 1.5 BIG balance look like
+    // 1,500,000, so these four strings must stay unit-free.
+    const blocks = SOURCE.split(/bigBridge:\s*\{/).slice(1).map((part) => {
+      const end = part.indexOf('withdraw:');
+      expect(end, 'bigBridge block not followed by withdraw').toBeGreaterThan(0);
+      return part.slice(0, end);
+    });
+    expect(blocks).toHaveLength(LANGS.length);
+    const rawMarker = /\(raw\)|\braw\b|wei|最小単位|原始单位|원시값|خام|brut|bruto|mentah|Rohwert|минимальных/i;
+    for (const [index, block] of blocks.entries()) {
+      const values = [...block.matchAll(
+        /(?:'|")?(?:l1Balance|ethBalance|statusSupply|feeLine)(?:'|")?\s*:\s*(?:'([^']*)'|"([^"]*)")/g,
+      )].map((m) => m[1] ?? m[2]!);
+      expect(values, LANGS[index]).toHaveLength(4);
+      expect(values.filter((value) => rawMarker.test(value)), LANGS[index]).toEqual([]);
+    }
+  });
+
   it('ship a supportedLanguages entry for every dict', () => {
     const block = SOURCE.match(/export const supportedLanguages = \[[\s\S]*?\];/)![0];
     const codes = [...block.matchAll(/code: '(\w+)'/g)].map((m) => m[1]);

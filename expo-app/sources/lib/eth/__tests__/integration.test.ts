@@ -19,6 +19,7 @@ import path from 'node:path';
 import { signEip1559 } from '../tx';
 import { ERC20_SELECTORS, decodeUint, encodeBalanceOf, encodeTransfer, uintWord } from '../abi';
 import { addressFromPrivateKey, hexToBytes, stripHexPrefix } from '../address';
+import { isRevertError } from '../errors';
 
 const RPC = process.env.ETH_INTEGRATION_RPC;
 const suite = RPC ? describe : describe.skip;
@@ -72,6 +73,23 @@ async function tokenBalance(token: string, owner: string): Promise<bigint> {
     'latest',
   ]);
   return decodeUint(data);
+}
+
+/** Deploy the minimal ERC-20 fixture with the node's unlocked account. */
+async function deployTestToken(supply = 1_000_000_000n): Promise<string> {
+  const [deployer] = await rpc<string[]>('eth_accounts');
+  const bytecode = fs
+    .readFileSync(path.join(__dirname, '../../../../../e2e/fixtures/eth-test-token.bin'), 'utf8')
+    .trim();
+  const hash = await rpc<string>('eth_sendTransaction', [
+    {
+      from: deployer,
+      data: `0x${bytecode}${Buffer.from(uintWord(supply)).toString('hex')}`,
+      gas: q(2_000_000),
+    },
+  ]);
+  const deployed = await waitReceipt(hash);
+  return deployed.contractAddress!;
 }
 
 /** Native transfer built and signed entirely by the wallet code. */
@@ -128,19 +146,8 @@ suite('Ethereum signer against a real EVM (anvil)', () => {
     // creation is not a wallet feature; the fixture's bytecode is compiled
     // from the minimal source in the test description).
     const [deployer] = await rpc<string[]>('eth_accounts');
-    const bytecode = fs
-      .readFileSync(path.join(__dirname, '../../../../../e2e/fixtures/eth-test-token.bin'), 'utf8')
-      .trim();
     const supply = 1_000_000_000n; // 1000 tokens at 6 decimals
-    const deployHash = await rpc<string>('eth_sendTransaction', [
-      {
-        from: deployer,
-        data: `0x${bytecode}${Buffer.from(uintWord(supply)).toString('hex')}`,
-        gas: q(2_000_000),
-      },
-    ]);
-    const deployed = await waitReceipt(deployHash);
-    const token = deployed.contractAddress!;
+    const token = await deployTestToken(supply);
     expect(token).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(await tokenBalance(token, deployer)).toBe(supply);
 
@@ -183,7 +190,7 @@ suite('Ethereum signer against a real EVM (anvil)', () => {
       'eth_getLogs',
       [
         {
-          fromBlock: q(BigInt(deployed.blockNumber)),
+          fromBlock: '0x0',
           toBlock: 'latest',
           address: token,
           topics: [
@@ -203,5 +210,24 @@ suite('Ethereum signer against a real EVM (anvil)', () => {
     // Sanity: the selector we encode matches the real contract's ABI.
     expect(ERC20_SELECTORS.transfer).toBe('0xa9059cbb');
     expect(TOKEN_CHAIN_NOTE).toContain('anvil');
+  }, 60000);
+
+  it('classifies a real reverting ERC-20 estimate as "would fail", so it is never sent', async () => {
+    // A token the account holds none of: transferring any amount reverts. The
+    // wallet's prepare step must treat this as a verdict (isRevertError), not
+    // network trouble, and refuse to sign.
+    const token = await deployTestToken();
+    const data = encodeTransfer(RECIPIENT, 1_000_000n);
+    let failure: unknown = null;
+    try {
+      await rpc<string>('eth_estimateGas', [{ from: ACCOUNT, to: token, data }]);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeTruthy();
+    expect(isRevertError(failure)).toBe(true);
+    // No transaction was broadcast by the estimate, so the token balance is
+    // untouched — the same guarantee prepareTokenTransfer gives the UI.
+    expect(await tokenBalance(token, ACCOUNT)).toBe(0n);
   }, 60000);
 });

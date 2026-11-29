@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatUnits, isValidUnits, parseUnits, shortAddress } from '../units';
+import { formatUnits, isValidUnits, parseUnits, shortAddress, toUnitString } from '../units';
 
 describe('Ethereum amount units', () => {
   it('parses whole and fractional amounts exactly', () => {
@@ -30,6 +30,14 @@ describe('Ethereum amount units', () => {
     expect(formatUnits(1_500_000_000_000_000_000n, 18)).toBe('1.5');
     expect(formatUnits(1_234_567n, 6)).toBe('1.234567');
     expect(formatUnits(0n, 18)).toBe('0');
+  });
+
+  it('emits a plain decimal string that parseUnits accepts back', () => {
+    // Locale grouping/commas must never leak into a form value.
+    expect(toUnitString(1_234_567n, 6)).toBe('1.234567');
+    expect(toUnitString(10n ** 18n, 18)).toBe('1');
+    expect(toUnitString(0n, 6)).toBe('0');
+    expect(parseUnits(toUnitString(1_234_567_890n, 6), 6)).toBe(1_234_567_890n);
   });
 
   it('shortens addresses for lists', () => {

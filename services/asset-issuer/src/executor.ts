@@ -15,6 +15,7 @@ import { findAssetConfig, type AssetConfig } from './config.js';
 import {
   fromL1Amount,
   isExternalPayoutKind,
+  withinCaps,
   type ExternalPayoutStatus,
   type Operation,
   type OperationStatus,
@@ -58,6 +59,17 @@ export interface Treasury {
     externalRaw: string,
     context?: SignerContext,
   ): Promise<{ txHash: string }>;
+  /**
+   * Mint `externalRaw` of the bridge ERC-20 to `destination` for a `wrap`.
+   * Optional so deployments without a bridge keep the release-only adapter;
+   * the executor claims wrap work only when this exists (fail closed, queued).
+   */
+  mintWrapped?(
+    assetId: string,
+    destination: string,
+    externalRaw: string,
+    context?: SignerContext,
+  ): Promise<{ txHash: string }>;
 }
 
 export interface TransferExecutor {
@@ -88,6 +100,14 @@ export type PayoutVerifier = (
   asset: AssetConfig,
 ) => Promise<ExternalPayoutStatus>;
 
+/**
+ * Confirms an `unwrap` payout on the Bigt-Ai L1: a recorded L1 transaction hash
+ * is only evidence when it carries a confirmed output of the exact token and
+ * amount to the operation's account. Unlike `redemption`, the destination is
+ * the user's L1 account, so this cannot reuse the custody-address verifier.
+ */
+export type L1PayoutVerifier = (operation: Operation, asset: AssetConfig) => Promise<boolean>;
+
 export interface ExecutorOptions {
   store: Store;
   assets: AssetConfig[];
@@ -105,6 +125,26 @@ export interface ExecutorOptions {
    * closed rather than retiring supply.
    */
   verifyPayout?: PayoutVerifier;
+  /** Confirms an `unwrap` payout on L1. Required to execute unwraps. */
+  verifyL1Payout?: L1PayoutVerifier;
+  /**
+   * Immutable ERC-20 `cap()` reader. The configured `maxSupplyRaw` can exceed
+   * the deployed cap; using the smaller value here keeps a wrap from being
+   * minted (and reverting) after the user's L1 BIG is already in custody.
+   */
+  contractCap?: (asset: AssetConfig) => Promise<bigint>;
+  /** Master operator switch for bridge work (BRIDGE_LIVE). */
+  bridgeEnabled?: boolean;
+  /** False when the EVM mint adapter/payout verifier is unavailable. */
+  wrapEnabled?: boolean;
+  /** False when the L1 payout signer is unavailable (unwrap stays queued). */
+  unwrapEnabled?: boolean;
+  /**
+   * Current ERC-20 `totalSupply()` reader. The contract cap bounds cumulative
+   * minted supply, while the ledger supply falls on unwrap: without this the
+   * executor can sign a mint the contract then reverts, stranding L1 BIG.
+   */
+  externalSupply?: (asset: AssetConfig) => Promise<bigint>;
   /**
    * False when this deployment cannot mint (signing disabled or no signer).
    * Mint/deposit work is then **not claimed**, so it stays queued instead of
@@ -150,6 +190,12 @@ class LatePayoutError extends Error {}
 class ReceiptWriteError extends Error {}
 /** The payout is broadcast but not finalized yet: keep the row queued. */
 class PayoutPendingError extends Error {}
+/**
+ * The bridge is paused/disabled between intake and execution. This is
+ * operational, not a failure: keep the row `pending` so unpausing resumes it
+ * (an unwrap may already be in custody; failing it strands the transfer).
+ */
+class BridgeDeferredError extends Error {}
 
 /**
  * Require a successful, finalized payout receipt before retiring supply. The
@@ -238,7 +284,7 @@ function settlementAsset(assetId: string): AssetConfig {
 }
 
 export async function runOnce(options: ExecutorOptions, limit = 50): Promise<RunResult> {
-  const { store, assets, l1, treasury, transfers, now, verifyDeposit, verifyRedemption, verifyPayout } = options;
+  const { store, assets, l1, treasury, transfers, now, verifyDeposit, verifyRedemption, verifyPayout, verifyL1Payout } = options;
   const result: RunResult = { completed: 0, failed: 0, skipped: 0 };
   // Only claim kinds this deployment can execute: with signing (or the treasury)
   // disabled a claim would fail the operation, and the operator would have to
@@ -247,6 +293,13 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
   if (options.mintingEnabled !== false) kinds.push('deposit', 'mint');
   if (options.releaseEnabled !== false) kinds.push('withdrawal', 'redeem');
   if (transfers) kinds.push('transfer');
+  // A bridge direction needs both the operator switch and its adapter. Claiming
+  // without one would fail the operation instead of leaving it queued.
+  const wrapEnabled = options.wrapEnabled ?? (options.bridgeEnabled === true && !!treasury.mintWrapped);
+  const unwrapEnabled = options.unwrapEnabled
+    ?? (options.bridgeEnabled === true && !!verifyL1Payout);
+  if (wrapEnabled && treasury.mintWrapped) kinds.push('wrap');
+  if (unwrapEnabled && verifyL1Payout) kinds.push('unwrap');
   // No early return on an empty list: a deployment with every signer disabled
   // must still settle rows whose payout is already recorded (that is pure
   // bookkeeping). The store matches `kinds: []` as "no new signing work", and
@@ -296,7 +349,13 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
         ? options.mintingEnabled !== false
         : RELEASE_KINDS.has(operation.kind)
           ? options.releaseEnabled !== false
-          : !!transfers;
+          : operation.kind === 'transfer'
+            ? !!transfers
+            : operation.kind === 'wrap'
+              ? wrapEnabled && !!treasury.mintWrapped
+              : operation.kind === 'unwrap'
+                ? unwrapEnabled && !!verifyL1Payout
+                : false;
       if (!payable && !executable) {
         // Claimed only because the store's payout filter disagreed about a blank
         // reference, or the deployment changed mid-pass. Never sign it here.
@@ -304,26 +363,91 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
         result.skipped += 1;
         continue;
       }
-      if (!payable && operation.kind === 'deposit' && options.deferDeposits) {
-        // The scanner is down; receipt verification would fail for a reason that
-        // says nothing about the deposit. Keep it queued for the next pass.
+      if (!payable && (operation.kind === 'deposit' || operation.kind === 'unwrap')
+        && options.deferDeposits) {
+        // The scanner is down; receipt verification (the same RPC for a
+        // deposit and an unwrap) would fail for a reason that says nothing
+        // about the observation. Keep it queued for the next pass.
         await releaseOwned(store, operation, now);
         result.skipped += 1;
         continue;
       }
       const asset = findAssetConfig(assets, operation.assetId);
-      if (!payable && (!asset || !asset.enabled)) {
+      if (!payable && !asset) {
         await saveOwned(store, {
           ...operation,
           status: 'failed',
-          error: `unknown or disabled asset: ${operation.assetId}`,
+          error: `unknown asset: ${operation.assetId}`,
+          updatedAt: now(),
+        });
+        result.failed += 1;
+        continue;
+      }
+      if (!payable && asset && !asset.enabled) {
+        // A disabled bridge asset is an operator pause, not bad work: leave the
+        // row queued (the user's funds may already be in custody).
+        if (operation.kind === 'wrap' || operation.kind === 'unwrap') {
+          await releaseOwned(store, operation, now);
+          result.skipped += 1;
+          continue;
+        }
+        await saveOwned(store, {
+          ...operation,
+          status: 'failed',
+          error: `disabled asset: ${operation.assetId}`,
           updatedAt: now(),
         });
         result.failed += 1;
         continue;
       }
       const effectiveAsset = asset ?? settlementAsset(operation.assetId);
-      if (MINT_KINDS.has(operation.kind)) {
+      if (operation.kind === 'wrap') {
+        if (!payable) {
+          assertBridgeOpen(effectiveAsset, 'wrap', BigInt(operation.l1AmountRaw));
+          if (!operation.ref) throw new Error('wrap has no L1 funding transfer');
+          if (!verifyRedemption) {
+            throw new Error('wrap funding verification is not configured (set L1_URL + a custody address)');
+          }
+          let funded: boolean;
+          try {
+            funded = await verifyRedemption(operation, effectiveAsset);
+          } catch (error) {
+            // The L1 BIG is already in custody; an unreachable node is an
+            // outage, not a bad wrap. Failing it would need a manual requeue.
+            throw new BridgeDeferredError(
+              `wrap funding could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          if (!funded) {
+            throw new Error('L1 wrap funding is not confirmed at the bridge custody address');
+          }
+        }
+        await executeWrap(
+          store, effectiveAsset, operation, treasury, verifyPayout, options.externalSupply,
+          options.contractCap, now,
+        );
+      } else if (operation.kind === 'unwrap') {
+        if (!payable) {
+          assertBridgeOpen(effectiveAsset, 'unwrap', BigInt(operation.l1AmountRaw));
+          if (!operation.ref) throw new Error('unwrap has no chain reference');
+          if (!verifyDeposit) {
+            throw new Error('unwrap verification is not configured (set ETH_RPC_URL)');
+          }
+          let present: boolean;
+          try {
+            present = await verifyDeposit(operation, effectiveAsset);
+          } catch (error) {
+            // The token is in custody; an RPC outage must not fail the row.
+            throw new BridgeDeferredError(
+              `unwrap deposit could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          if (!present) {
+            throw new Error('unwrap deposit is not present on chain at finality');
+          }
+        }
+        await executeUnwrap(store, effectiveAsset, operation, l1, verifyL1Payout, now);
+      } else if (MINT_KINDS.has(operation.kind)) {
         if (!payable && operation.kind === 'deposit') {
           if (!operation.ref) throw new Error('deposit has no chain reference');
           if (!verifyDeposit) {
@@ -390,6 +514,15 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
         result.skipped += 1;
         continue;
       }
+      if (error instanceof BridgeDeferredError) {
+        // Paused/disabled by the operator: leave the row queued so unpausing
+        // resumes it, instead of failing work whose funds are already in
+        // custody.
+        const latest = await store.getOperation(operation.id);
+        await releaseOwned(store, latest ?? operation, now);
+        result.skipped += 1;
+        continue;
+      }
       if (error instanceof ClaimLostError) {
         // Another worker owns the row now; touching it would corrupt its state.
         result.skipped += 1;
@@ -412,6 +545,238 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
     }
   }
   return result;
+}
+
+/**
+ * Bridge directions are paused/limited by operator config, not by the caller.
+ * A stale intent or a direct DB row must fail here even if the HTTP check
+ * passed before the operator paused the bridge.
+ */
+function assertBridgeOpen(asset: AssetConfig, direction: 'wrap' | 'unwrap', amountRaw: bigint): void {
+  const bridge = asset.bridge;
+  if (!bridge) throw new Error(`asset ${asset.assetId} is not a bridge asset`);
+  // Paused/disabled is operational: defer, do not fail. A paused unwrap may
+  // already hold the user's ERC-20 in custody; failing it would force a manual
+  // requeue for something the operator will re-enable.
+  if (!asset.enabled) throw new BridgeDeferredError(`bridge asset ${asset.assetId} is disabled`);
+  if (bridge.paused) throw new BridgeDeferredError(`bridge ${asset.assetId} is paused`);
+  // Limits can change after a deposit/transfer was already made. That is an
+  // out-of-band amount the operator must reconcile (the L1 BIG or ERC-20 is
+  // already in custody), not work to mark failed with no refund path. Defer it
+  // and leave the row visible for the runbook's manual reconciliation.
+  if (direction === 'wrap') {
+    if (amountRaw < bridge.minWrapRaw || amountRaw > bridge.maxWrapRaw) {
+      throw new BridgeDeferredError(
+        `wrap amount is outside ${bridge.minWrapRaw}..${bridge.maxWrapRaw}; reconcile manually`,
+      );
+    }
+  } else if (amountRaw < bridge.minUnwrapRaw || amountRaw > bridge.maxUnwrapRaw) {
+    throw new BridgeDeferredError(
+      `unwrap amount is outside ${bridge.minUnwrapRaw}..${bridge.maxUnwrapRaw}; reconcile manually`,
+    );
+  }
+}
+
+/**
+ * `wrap`: the L1 BIG is already in custody (verified before this runs), so the
+ * reserve was credited when the intent was stored. The only value movement left
+ * is the ERC-20 mint, and it must be recorded before the ledger settles.
+ */
+async function executeWrap(
+  store: Store,
+  asset: AssetConfig,
+  operation: Operation,
+  treasury: Treasury,
+  verifyPayout: PayoutVerifier | undefined,
+  externalSupply: ((asset: AssetConfig) => Promise<bigint>) | undefined,
+  contractCap: ((asset: AssetConfig) => Promise<bigint>) | undefined,
+  now: () => string,
+): Promise<void> {
+  const amount = BigInt(operation.l1AmountRaw);
+  let current = operation;
+
+  if (!hasUsablePayout(current)) {
+    if (!treasury.mintWrapped) {
+      throw new Error('bridge mint is not configured: wire the treasury mint adapter');
+    }
+    if (!operation.destination) {
+      throw new Error('wrap requires a verified EVM destination from a signed intent');
+    }
+    const destination = requireEvmAddress(operation.destination, 'destination');
+    // The contract cap is cumulative minted supply; the ledger cap falls on
+    // unwrap. Without this check the API can admit a re-wrap that reverts.
+    if (!externalSupply) {
+      throw new Error('bridge mint cannot verify the ERC-20 supply cap (set ETH_RPC_URL)');
+    }
+    let minted: bigint;
+    try {
+      minted = await externalSupply(asset);
+    } catch (error) {
+      // A transport failure while reading totalSupply says nothing about the
+      // wrap; the L1 BIG is already in custody, so keep the row queued.
+      throw new BridgeDeferredError(
+        `bridge supply could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    let onChainCap: bigint | undefined;
+    if (contractCap) {
+      try {
+        onChainCap = await contractCap(asset);
+      } catch (error) {
+        // Same reasoning as totalSupply: the funding is already in custody.
+        throw new BridgeDeferredError(
+          `bridge contract cap could not be read: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    const maxSupplyRaw = onChainCap !== undefined && onChainCap < asset.maxSupplyRaw
+      ? onChainCap
+      : asset.maxSupplyRaw;
+    if (minted + amount > maxSupplyRaw) {
+      throw new Error('wrap would exceed the ERC-20 cumulative mint cap');
+    }
+    const reserve = await reserveFor(store, asset.assetId);
+    // The server credits the reserve atomically with the intent; a row that
+    // skipped that step must not mint (a chain mint cannot be undone by a later
+    // DB rejection).
+    if (reserve.reserveRaw < reserve.supplyRaw + amount) {
+      throw new Error('wrap would exceed the bridge reserve; refusing to mint');
+    }
+    // Serialize headroom with normal mints: two concurrent wraps (or a wrap and
+    // a mint) must not both pass the same `supply + amount <= maxSupply` read.
+    const reserved = await store.reserveMint(operation.id, asset.assetId, amount, {
+      maxSupplyRaw,
+      maxMintRaw: asset.maxMintRaw,
+    }, operation.attempts);
+    if (reserved === 'claim-lost') throw new ClaimLostError(operation.id);
+    if (reserved !== 'reserved') {
+      throw new Error('wrap would exceed the reserve or the asset cap');
+    }
+    if (!withinCaps(reserve, amount, {
+      maxSupplyRaw,
+      maxMintRaw: asset.maxMintRaw,
+    })) {
+      throw new Error('wrap would exceed the reserve or the asset cap');
+    }
+    if (!current.payoutAttemptedAt) {
+      current = { ...current, payoutAttemptedAt: now(), updatedAt: now() };
+      await saveOwned(store, current);
+    }
+    await renewOrAbort(store, operation);
+    const { txHash } = await treasury.mintWrapped(
+      asset.assetId,
+      destination,
+      operation.l1AmountRaw,
+      { operationId: operation.id },
+    );
+    requireEvmTxHash(txHash, 'bridge mint');
+    current = { ...current, payoutRef: txHash, updatedAt: now() };
+    await persistPayout(store, current, txHash);
+  }
+
+  // A mint is only real when its receipt is finalized and carries a Transfer
+  // from the zero address to the approved destination. A verifier that throws
+  // is an RPC outage: the mint may be mined, so defer instead of failing (and
+  // never re-sign — the hash is already recorded).
+  try {
+    await requirePayoutConfirmed(current, asset, verifyPayout);
+  } catch (error) {
+    if (error instanceof PayoutPendingError) throw error;
+    if (error instanceof Error && /reverted|does not match/.test(error.message)) throw error;
+    throw new BridgeDeferredError(
+      `bridge mint could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  await settleOwned(store,
+    { ...current, status: 'completed', updatedAt: now() },
+    { kind: 'wrap', amountRaw: amount },
+  );
+}
+
+/**
+ * `unwrap`: the ERC-20 is in custody (verified before this runs); the issuer
+ * pays native BIG on L1. Reserve and supply are only retired after the L1
+ * transaction is confirmed, never on the strength of a local hash alone.
+ */
+async function executeUnwrap(
+  store: Store,
+  asset: AssetConfig,
+  operation: Operation,
+  l1: L1Minter,
+  verifyL1Payout: L1PayoutVerifier | undefined,
+  now: () => string,
+): Promise<void> {
+  const amount = BigInt(operation.l1AmountRaw);
+  let current = operation;
+
+  if (operation.payoutRef !== undefined) {
+    if (!hasUsablePayout(operation)) {
+      throw new Error('unusable L1 payout reference: reconcile on chain before requeue');
+    }
+    if (!verifyL1Payout) {
+      throw new Error('L1 payout verification is not configured');
+    }
+    let confirmed: boolean;
+    try {
+      confirmed = await verifyL1Payout(operation, asset);
+    } catch (error) {
+      throw new PayoutPendingError(
+        `L1 payout ${operation.payoutRef} could not be verified: ${
+          error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!confirmed) {
+      throw new PayoutPendingError(`L1 payout ${operation.payoutRef} is not confirmed yet`);
+    }
+    await settleOwned(store,
+      { ...operation, status: 'completed', updatedAt: now() },
+      { kind: 'unwrap', amountRaw: amount },
+    );
+    return;
+  }
+
+  const reserve = await reserveFor(store, asset.assetId);
+  if (reserve.reserveRaw < amount || reserve.supplyRaw < amount) {
+    throw new Error('unwrap would exceed the bridge reserve; refusing to pay out');
+  }
+  if (!current.payoutAttemptedAt) {
+    current = { ...current, payoutAttemptedAt: now(), updatedAt: now() };
+    await saveOwned(store, current);
+  }
+  await renewOrAbort(store, operation);
+  const { txHash } = await l1.pay(
+    asset.assetId,
+    operation.account,
+    operation.l1AmountRaw,
+    { operationId: operation.id },
+  );
+  if (!/[A-Za-z0-9]/.test(txHash)) {
+    throw new Error('L1 payout returned no usable transaction hash');
+  }
+  current = { ...current, payoutRef: txHash, updatedAt: now() };
+  await persistPayout(store, current, txHash);
+
+  if (!verifyL1Payout) {
+    throw new Error('L1 payout verification is not configured');
+  }
+  let confirmed: boolean;
+  try {
+    confirmed = await verifyL1Payout(current, asset);
+  } catch (error) {
+    // The payout is already broadcast; a read outage must not fail the row
+    // (which would need a manual requeue and could look like a double pay).
+    throw new PayoutPendingError(
+      `L1 payout ${txHash} could not be verified: ${
+        error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!confirmed) {
+    throw new PayoutPendingError(`L1 payout ${txHash} is not confirmed yet`);
+  }
+  await settleOwned(store,
+    { ...current, status: 'completed', updatedAt: now() },
+    { kind: 'unwrap', amountRaw: amount },
+  );
 }
 
 async function executeMint(

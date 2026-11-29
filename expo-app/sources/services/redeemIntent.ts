@@ -19,8 +19,15 @@ import {
   type NetworkParameters,
 } from 'bigt-ai-ts';
 import type { WalletKey } from '@/lib/walletKeys';
+import { FetchTimeoutError, fetchWithTimeout } from '@/lib/eth/http';
 
 export const REDEEM_INTENT_DOMAIN = 'bigt-ai-wallet-redeem-v2';
+
+/**
+ * A submission follows an L1 return that has already been paid, so it must not
+ * hang the redeem card forever. The shared helper covers the response body too.
+ */
+const REDEEM_TIMEOUT_MS = 10_000;
 
 export type RedeemNetwork = 'Mainnet' | 'Test';
 export type RedeemKeyType = 'EC' | 'PQ';
@@ -133,6 +140,17 @@ function addressMatches(account: string, key: ECKey | PQKey, params: NetworkPara
   return false;
 }
 
+/**
+ * Base58 L1 address controlled by a legacy EC key. The bridge pays an unwrap
+ * back to this address, not the PQ account: the issuer verifies the L1 payout
+ * by pubkey hash, which is derivable from a base58 address but not from a PQ
+ * address envelope.
+ */
+export function l1AccountFromEcKey(key: WalletKey, network: RedeemNetwork): string {
+  const ec = ECKey.fromPrivateString(key.privateKey);
+  return ec.toAddressString(networkParams(network));
+}
+
 /** Sign the intent with the wallet's Bigt-Ai key (PQ or legacy EC). */
 export function signRedeemIntent(key: WalletKey, intent: RedeemIntent): RedeemProof {
   const params = networkParams(intent.network);
@@ -167,32 +185,44 @@ export async function submitRedeemIntent(
   settings: RedeemSettings,
 ): Promise<RedeemResult> {
   if (!settings.apiUrl) throw new Error('Issuer API URL is not configured');
-  const response = await fetch(`${settings.apiUrl.replace(/\/+$/, '')}/redeem-intents`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(settings.apiToken ? { authorization: `Bearer ${settings.apiToken}` } : {}),
+  const response = await fetchWithTimeout(
+    `${settings.apiUrl.replace(/\/+$/, '')}/redeem-intents`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(settings.apiToken ? { authorization: `Bearer ${settings.apiToken}` } : {}),
+      },
+      body: JSON.stringify({
+        account: intent.account,
+        assetId: intent.assetId,
+        amount: intent.amountRaw,
+        destination: intent.destination,
+        l1TxHash: intent.l1TxHash,
+        nonce: intent.nonce,
+        expiry: intent.expiry,
+        keyType: proof.keyType,
+        publicKey: proof.publicKey,
+        signature: proof.signature,
+      }),
     },
-    body: JSON.stringify({
-      account: intent.account,
-      assetId: intent.assetId,
-      amount: intent.amountRaw,
-      destination: intent.destination,
-      l1TxHash: intent.l1TxHash,
-      nonce: intent.nonce,
-      expiry: intent.expiry,
-      keyType: proof.keyType,
-      publicKey: proof.publicKey,
-      signature: proof.signature,
-    }),
-  });
+    REDEEM_TIMEOUT_MS
+  );
 
-  const body = (await response.json().catch(() => ({}))) as {
+  let body: {
     id?: string;
     status?: string;
     error?: string;
     retryable?: boolean;
   };
+  try {
+    body = (await response.json()) as typeof body;
+  } catch (error) {
+    // A stalled body is a timeout, not a malformed response: surface it so the
+    // caller shows the translated retry notice instead of "missing operation id".
+    if (error instanceof FetchTimeoutError) throw error;
+    body = {};
+  }
   if (!response.ok) {
     // The L1 funding transfer is not confirmed yet; the caller may retry the
     // same signed intent (nothing was reserved server-side).

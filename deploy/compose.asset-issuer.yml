@@ -69,6 +69,11 @@ x-issuer-env: &issuer-env
   # spend scanning before settlement runs. Both are read by the worker.
   ETH_RPC_TIMEOUT_MS: ${ETH_RPC_TIMEOUT_MS:-15000}
   ETH_SCAN_BUDGET_MS: ${ETH_SCAN_BUDGET_MS:-60000}
+  # `/bridge/status`, `/health` and `/metrics` share one bridge probe per window,
+  # so a 15 s wallet poll cannot drive an RPC read per request. The probe is two
+  # eth_calls (totalSupply, cap) plus one L1 custody history read; ERC-20 custody
+  # is a ledger sum, not a per-address balanceOf scan.
+  BRIDGE_PROBE_TTL_MS: ${BRIDGE_PROBE_TTL_MS:-15000}
   L1_URL: ${L1_URL:-}
   L1_ISSUER_KEY: ${L1_ISSUER_KEY:-}
   ALLOW_LIVE_L1: ${ALLOW_LIVE_L1:-0}
@@ -79,6 +84,10 @@ x-issuer-env: &issuer-env
   SWEEP_SIGN_COMMAND: ${SWEEP_SIGN_COMMAND:-}
   TREASURY_RELEASE_COMMAND: ${TREASURY_RELEASE_COMMAND:-}
   ALLOW_LIVE_TREASURY: ${ALLOW_LIVE_TREASURY:-0}
+  # BIG <-> BIG.eth bridge. Both directions stay queued unless this is 1 AND
+  # the mint adapter (TREASURY_RELEASE_COMMAND + ALLOW_LIVE_TREASURY) and
+  # ETH_RPC_URL are configured.
+  BRIDGE_LIVE: ${BRIDGE_LIVE:-0}
   SIGNER_TIMEOUT_MS: ${SIGNER_TIMEOUT_MS:-30000}
   FROM_BLOCK: ${FROM_BLOCK:-0}
 

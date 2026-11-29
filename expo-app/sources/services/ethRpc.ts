@@ -87,9 +87,9 @@ export function isEthRpcConfigured(): boolean {
 }
 
 /** Address-index base for native transfer history (Blockscout-compatible). */
-export function ethIndexUrl(): string {
+export function ethIndexUrl(chain: EthChain = getEthChain()): string {
   const custom = getEthSettings().indexUrl.trim();
-  return custom || process.env.EXPO_PUBLIC_ETH_INDEX_URL || defaultEthIndexUrl();
+  return custom || defaultEthIndexUrl(chain);
 }
 
 /** Built-in tokens of the chain plus the ones the user added by contract. */

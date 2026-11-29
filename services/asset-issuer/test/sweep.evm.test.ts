@@ -26,6 +26,35 @@ const asset: AssetConfig = {
   enabled: true,
 };
 
+/**
+ * The documented bridge row: per-user addresses, no omnibus (the ERC-20 there
+ * is unwrap backing). The sweeper must leave it alone.
+ */
+const bridgeAsset: AssetConfig = {
+  assetId: 'big',
+  symbol: 'BIG',
+  depositKind: 'evm',
+  depositAddressMode: 'per-user',
+  contract: CONTRACT,
+  l1TokenId: 'bc',
+  redemptionAddress: '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3',
+  externalDecimals: 6,
+  l1Decimals: 6,
+  maxSupplyRaw: 10n ** 17n,
+  maxMintRaw: 10n ** 12n,
+  enabled: true,
+  bridge: {
+    l1CustodyAddress: '1FB3WSwtExGLQUmNp4AQF66tAwAQp6igW3',
+    chainId: 1,
+    minWrapRaw: 1_000_000n,
+    maxWrapRaw: 10n ** 12n,
+    minUnwrapRaw: 1_000_000n,
+    maxUnwrapRaw: 10n ** 12n,
+    l1FeeFloatRaw: 100_000_000n,
+    paused: false,
+  },
+};
+
 const replies: Record<string, unknown> = {
   eth_chainId: '0x1',
   eth_getBlockByNumber: { baseFeePerGas: '0x3b9aca00' },
@@ -130,5 +159,25 @@ describe('EVM sweeper', () => {
     const result = await run({ store: isolated, live: true, signer: localSigner() });
     expect(bodies.some((b) => b.method === 'eth_sendRawTransaction')).toBe(false);
     expect(result.assets[0]!.failed.map((f) => f.error).join(' ')).toMatch(/not requested address|does not control/);
+  });
+
+  it('never sweeps a bridge asset, and refuses to target one explicitly', async () => {
+    await store.putDepositAddress({
+      assetId: 'big',
+      account: 'l1-big',
+      address: '0x8888888888888888888888888888888888888888',
+      addressIndex: 4,
+      chain: 'ethereum',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    // Adding the documented BIG row must not stop the existing USDT sweep: a
+    // bridge asset has no omnibus and its per-user ERC-20 is unwrap backing.
+    const mixed = await run({ assets: [asset, bridgeAsset] });
+    expect(mixed.assets.map((entry) => entry.assetId)).toEqual(['usdt']);
+    expect(mixed.live).toBe(false);
+
+    await expect(run({ assets: [bridgeAsset], assetId: 'big' }))
+      .rejects.toThrow(/bridge asset.*unwrap custody/);
   });
 });

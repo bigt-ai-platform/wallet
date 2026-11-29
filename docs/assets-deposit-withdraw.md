@@ -265,6 +265,10 @@ Sidebar → TRADE → **Deposit** (below Portfolio), matching the exchange flow
 4. Optional **Pay from this wallet**: estimates the network fee first, shows it
    on the confirm sheet, and signs an ERC-20 `transfer` to the issuer address on
    Ethereum (same signer and fee ceiling as `/withdraw`) and adds a pending row.
+   The row is `kind: 'deposit'` (Withdraw history labels it **Deposit payment**),
+   blocks a second send until it resolves, and keeps that identity through Speed
+   up / Cancel; the deposit history resolves `replacedBy` so a sped-up payment is
+   shown as sent (pending issuer credit), never as failed.
 
 Issuer side (contract in `services/ethBridge.ts`):
 
@@ -273,16 +277,25 @@ GET <api>/deposit-address?account=<l1 address>  -> { address, memo? }
 GET <api>/deposits?account=<l1 address>         -> { items: [{ hash, amount, status }] }
 ```
 
-With no API, a single static issuer address is used (vmproject's
-`BinanceETHPayADDRESS` model: track deposits by balance delta). The issuer
-credits the **same token** (USDT created on the L1 order chain) to the user's L1
+The issuer hands out a **per-user** deposit address; there is no static
+fallback. A shared ERC-20 address carries no memo, so the issuer cannot tell
+which account paid it, and the page fails closed (`getDepositAddress` returns
+`null`) instead of showing a QR that would lose the funds. The issuer credits
+the **same token** (USDT created on the L1 order chain) to the user's L1
 address; the app cannot do that leg (it would need the issuer's L1 key).
-Supplied at **build time** (`EXPO_PUBLIC_ISSUER_DEPOSIT_ADDRESS`,
-`EXPO_PUBLIC_ISSUER_API_URL`, `EXPO_PUBLIC_ISSUER_MIN_USDT` — see
-`constants/app.ts`), so a fresh install can deposit without configuring
-anything. Settings → Ethereum keeps the same three fields as a collapsed
-override for operators; a device value wins field by field, otherwise the
-build-time default applies.
+Supplied at **build time** (`EXPO_PUBLIC_ISSUER_API_URL`,
+`EXPO_PUBLIC_ISSUER_MIN_USDT` — see `constants/app.ts`), so a fresh install can
+deposit without configuring anything. Settings → Ethereum keeps the API URL and
+minimum as a collapsed override; the legacy `EXPO_PUBLIC_ISSUER_DEPOSIT_ADDRESS`
+is parsed only so an old config does not break, and is never used as a
+destination. A transient issuer 5xx offers **Retry** (Settings cannot fix it);
+**Open Settings** is shown only for a configuration-class error (missing API,
+401/403/404, or a malformed returned address). Every issuer read and the redeem
+submission are time-boxed to 10 s through `lib/eth/http.ts`, whose deadline
+stays armed until the **response body** has been read — a server that sends
+headers and then stalls the body cannot leave the address card or the redeem
+card spinning; the redeem path falls back to the translated `redeemRetry`
+notice.
 
 ## 15. Implemented: exchange-style withdraw (`/withdraw`)
 
@@ -298,3 +311,59 @@ page and the destination of its `Withdraw` tab:
    coin), the confirm sheet, then on-device signing and broadcast. History rows
    go pending → confirmed/failed with a notification and an explorer link.
    Sending to the wallet's own address is rejected with a translated message.
+4. **Safety (§8) as implemented:**
+   - The review sheet and the form both show the **full checksummed address**
+     plus the amount, network, fee ceiling and what the recipient receives; a
+     WebAuthn/device-unlock path cannot fall back to a shortened form.
+   - A first-time recipient (never saved and never used) gets an explicit
+     look-alike/poisoning warning.
+   - `T…` (TRON) and `bc1…`/`1…`/`3…` (Bitcoin) inputs are blocked by name with
+     `detectAddressFamily`, not the generic "invalid address" error.
+   - A chain estimate that says the transfer would revert (`TransferWouldFailError`)
+     never reaches `eth_sendRawTransaction`; Submit is off and the reason is shown.
+     A transport failure still sends with a conservative gas floor, labelled as
+     an unconfirmed estimate.
+   - An unreadable balance is "Balance unavailable" (never 0); Max is disabled
+     and the insufficient check does not run.
+   - One pending transaction per account/chain blocks a second send. The pending
+     row offers **Speed up** (same nonce, fees ≥ 12.5% higher) and **Cancel**
+     (0-value self transfer); both go through the same fee approval.
+   - History records the chain id, signing account (`from`), nonce and fees;
+     legacy rows count as mainnet and are never re-queried against another
+     network. Pending state is scoped to the current signing account, so one
+     wallet's transaction never blocks another.
+   - Pending rows resolve by **nonce**, not only by receipt: once the mined
+     nonce has passed a row's nonce, a mined sibling at the same nonce marks the
+     others `replaced`, and a consumed nonce with no receipt marks them
+     `dropped`. Speed up / Cancel keep the original pending until that
+     resolution, so a mined original still records its success and notice. A
+     legacy row that cannot be replaced (no `from`/nonce) offers **Dismiss** so
+     it can never block sends forever; Dismiss is only offered for this signing
+     account's own row, and the row stays watched so a late receipt still
+     resolves and announces it.
+   - **Clear** removes only settled rows of the current account + chain and is
+     offered only when such a row exists — pending rows are kept because they are
+     the record that blocks a second send.
+   - A deposit payment that is sped up keeps `kind: 'deposit'` on the
+     replacement, and the deposit history follows `replacedBy` to the
+     replacement that actually mined, so it is never reported as **Failed** (or
+     announced as a withdrawal) after a successful speed-up.
+   - `EthActivityWatcher` finalizes withdrawals and announces new deposits while
+     the app is open, so leaving `/withdraw` does not lose the notice. Its
+     state is scoped by account and chain
+     (`notifications/eth/<account>/<chainId>`), and a deposit baseline is only
+     seeded from a **complete** scan. A confirmed cancel announces
+     "Transaction cancelled" (never "0 USDT sent"), and a row replaced by a
+     cancel reads **Cancelled** in the history.
+   - QR scanning accepts an EIP-681 URI for the selected chain/token only.
+   - Deposit history lists only known token contracts, opens explorer links,
+     shows confirmations, and says when a log chunk could not be read; the native
+     index read is time-boxed to 15 s and refuses another chain's index. The
+     chain check reads the index's own tip (`GET /api/v2/blocks`), probes a
+     block ~12 confirmations below the lower of the two heads, and compares
+     that block's hash on both sides — so a lagging index is accepted, a reorg
+     at the tip cannot cause a false alarm, and a much shorter Sepolia index
+     behind a mainnet RPC is caught. An index that cannot serve the probe is
+     treated as unknown, not refused.
+   - A history row's explorer link uses the row's recorded chain, not the
+     currently selected network.

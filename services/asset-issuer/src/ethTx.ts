@@ -71,20 +71,41 @@ export function hexToBigInt(hex: string): bigint {
 /** keccak256("transfer(address,uint256)") */
 const TRANSFER_SELECTOR = Uint8Array.of(0xa9, 0x05, 0x9c, 0xbb);
 
-/** ERC-20 `transfer(to, amount)` calldata. */
-export function erc20TransferData(to: string, amountRaw: bigint): Uint8Array {
-  const address = hexToBytes(to);
-  if (address.length !== 20) throw new Error('ERC-20 recipient must be a 20-byte address');
+/** keccak256("mint(address,uint256)") */
+const MINT_SELECTOR = Uint8Array.of(0x40, 0xc1, 0x0f, 0x19);
+
+function addressWord(address: string): Uint8Array {
+  const bytes = hexToBytes(address);
+  if (bytes.length !== 20) throw new Error('ERC-20 address must be a 20-byte address');
+  const word = new Uint8Array(32);
+  word.set(bytes, 12);
+  return word;
+}
+
+function amountWord(amountRaw: bigint): Uint8Array {
   if (amountRaw < 0n) throw new Error('amount must be >= 0');
-  const addressWord = new Uint8Array(32);
-  addressWord.set(address, 12);
   const amount = new Uint8Array(32);
   let value = amountRaw;
   for (let i = 31; i >= 0 && value > 0n; i -= 1) {
     amount[i] = Number(value & 0xffn);
     value >>= 8n;
   }
-  return concat([TRANSFER_SELECTOR, addressWord, amount]);
+  return amount;
+}
+
+/** ERC-20 `transfer(to, amount)` calldata. */
+export function erc20TransferData(to: string, amountRaw: bigint): Uint8Array {
+  return concat([TRANSFER_SELECTOR, addressWord(to), amountWord(amountRaw)]);
+}
+
+/**
+ * ERC-20 `mint(to, amount)` calldata for the bridge token. The selector is
+ * pinned by the contract interface (`BigtAiToken.mint`), and the deployment's
+ * minter role is what authorizes it; the issuer never falls back to a generic
+ * proxy call.
+ */
+export function erc20MintData(to: string, amountRaw: bigint): Uint8Array {
+  return concat([MINT_SELECTOR, addressWord(to), amountWord(amountRaw)]);
 }
 
 export interface Type2Tx {
