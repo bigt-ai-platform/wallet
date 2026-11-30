@@ -4,10 +4,10 @@ Long-running **write** simulation against the deployed **L1-order** chain.
 
 > Prediction markets were merged into `l1-order` (blockchain `20d1ef204`) and the
 > standalone prediction deployment was retired (`dfc30bec0`). The soak therefore
-> targets the same chain as the order book (`ordereuN`); `predicteu1/2` and
-> `predicthk1` are the old, retired hosts. It is the prediction counterpart of
-> `e2e/prod-order-soak.sh` and `e2e/prod-soak.sh` (read-only probe); no local
-> infra is started and the normal e2e suite never runs it.
+> targets the L1-order chain (`ordereuN`); there is no separate prediction host.
+> It is the prediction counterpart of `e2e/prod-order-soak.sh` and
+> `e2e/prod-soak.sh` (read-only probe); no local infra is started and the normal
+> e2e suite never runs it.
 
 ```bash
 ./e2e/prod-prediction-soak.sh                    # 10 iterations
@@ -54,9 +54,9 @@ non-zero if any iteration fails (`MAX_FAILS`, default 2, aborts early).
 
 ## Funding prerequisite (one-time)
 
-The prediction chain mints **no BIG at genesis**: funds arrive only as a bridge
+The L1-order chain mints **no BIG at genesis**: funds arrive only as a bridge
 peg-in from L0. The suite signs with the shared test wallet (ML-DSA seed
-`0x01`, the genesis key), so that wallet needs BIG on the prediction chain for
+`0x01`, the genesis key), so that wallet needs BIG on the L1-order chain for
 token/contract fees plus the split collateral
 (`SPLIT_AMOUNT` = 100000 sat = 0.1 BIG per market).
 
@@ -67,11 +67,11 @@ key (`-Dbridge.beneficiarySeed`, added for this purpose):
 BRIDGE_CHAIN_ID=ordermatch \
 BRIDGE_AMOUNT_BIG=1 \
 BRIDGE_BENEFICIARY_SEED=$(printf '01%.0s' {1..32}) \
-PROD_L1_URL=https://ordereu1.bigt-ai.org/ \
+PROD_L1_URL=https://ordereu1.bigtangle.org/ \
   ./e2e/prod-bridge-smoke.sh
 ```
 
-The smoke waits for the prediction node's `PegInWatcher` to mint and fails if it
+The smoke waits for the order node's `PegInWatcher` to mint and fails if it
 never does. Note the tool locks the **whole source UTXO** it picks (≥ the
 requested amount) and mints it 1:1 — a `BRIDGE_AMOUNT_BIG=1` run against a
 50-BIG UTXO locks and mints 50 BIG, which is plenty for a soak (each iteration
@@ -80,7 +80,7 @@ bridge smoke: the locked amount stays in the L0 vault.
 `PREDICTION_FUND=1` makes the soak run this peg-in automatically the first time
 an iteration cannot pay a fee.
 
-Reaching the funding gate means the **prediction node must run with the bridge
+Reaching the funding gate means the **order node must run with the bridge
 enabled**: `BRIDGE_VAULT_PUBKEY` (the L0 vault), `BRIDGE_ISSUANCE_PUBKEY` /
 `BRIDGE_ISSUANCE_PRIKEY` and `ANCHOR_L0_URL` — see
 `../blockchain/helper/prod/prod-order.sh` (`up`). Without them the peg-in
@@ -91,9 +91,9 @@ finalises on L0 and is skipped on the order chain, so the soak keeps failing at
 
 | env | default | meaning |
 |---|---|---|
-| `PREDICTION_URL` | `https://ordereu1.bigt-ai.org/` | L1-order API under test (hosts prediction) |
-| `PROD_URL` | `https://eu1.bigt-ai.org/` | L0 API (fees/peg-in source) |
-| `PROD_L1_URL` | `https://ordereu1.bigt-ai.org/` | L1-order API (prodtest preflight) |
+| `PREDICTION_URL` | `https://ordereu1.bigtangle.org/` | L1-order API under test (hosts prediction) |
+| `PROD_URL` | `https://eu1.bigtangle.org/` | L0 API (fees/peg-in source) |
+| `PROD_L1_URL` | `https://ordereu1.bigtangle.org/` | L1-order API (prodtest preflight) |
 | `NET_PARAMS` | `main` | network params for the test client |
 | `PREDICTION_TESTS` | whole `RemotePredictionIT` | class or `Class#method` |
 | `PREDICTION_SOAK_ITERS` | `10` | iterations (or first positional arg) |

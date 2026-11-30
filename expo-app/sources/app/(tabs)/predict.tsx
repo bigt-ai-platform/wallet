@@ -25,10 +25,10 @@ const SECONDS_PER_DAY = 86400;
 
 /**
  * Predict tab: lists the prediction markets (contract tokens) on the
- * L1-prediction chain, shows the user's YES/NO positions, and drives the
- * contract events (create / split / merge / resolve / dispute / redeem).
- * Trading the YES/collateral or NO/collateral pair reuses the Spot screen once
- * the prediction chain is selected as the active L1 chain.
+ * L1-order chain, shows the user's YES/NO positions, and drives the contract
+ * events (create / split / merge / resolve / dispute / redeem). Trading the
+ * YES/collateral or NO/collateral pair reuses the Spot screen on that same
+ * chain.
  */
 export default function PredictScreen() {
   const { t } = useTranslation();

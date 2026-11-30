@@ -1,11 +1,11 @@
 /**
- * Prediction-market service (docs/prediction-market.md, l1-prediction-server).
+ * Prediction-market service (docs/prediction-market.md).
  *
- * Wraps the bigt-ai-ts prediction helpers against the L1-prediction chain:
- * listing contract tokens (the events), reading positions, and submitting the
- * contract events (create/split/merge/resolve/dispute/redeem). Trading the
+ * Wraps the bigt-ai-ts prediction helpers against the L1-order chain: listing
+ * contract tokens (the events), reading positions, and submitting the contract
+ * events (create/split/merge/resolve/dispute/redeem). Trading the
  * YES/collateral and NO/collateral pairs reuses the normal L1 order flow
- * (`orderOnLayer1`) once the prediction chain is selected.
+ * (`orderOnLayer1`) on that same chain.
  */
 
 import {
@@ -361,7 +361,7 @@ export async function getPositions(privateKeyHex: string, keyType?: 'PQ' | 'EC')
 
 /**
  * Submit the domain (root-signer) multi-signature for a freshly created token
- * block. On the prediction chain a token block is not solid until the chain's
+ * block. On the L1-order chain a token block is not solid until the chain's
  * domain key signs it (`ServiceBaseCheck.checkFullTokenSolidity` throws
  * `MissingSignatureException` otherwise), so unlike a plain L0 token creation
  * this step is mandatory. Retries because the block's pending signature may not

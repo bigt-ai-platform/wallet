@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# prod-prediction-soak.sh — long-run simulation against the DEPLOYED prediction
-# L1-order chain (prediction markets were merged into it; the old predicteu1/2
-# hosts are retired). This is the WRITE/load
-# companion to e2e/prod-soak.mjs, for the prediction chain the read soak does
-# not touch.
+# prod-prediction-soak.sh — long-run simulation against the DEPLOYED L1-order
+# chain. Prediction markets were merged into l1-order. This is the WRITE/load
+# companion to e2e/prod-soak.mjs, for the prediction-market surface the read
+# soak does not touch.
 #
 # Each iteration runs the remote suite RemotePredictionIT against the live node
 # (one `mvn test` per iteration ⇒ one log per iteration):
@@ -32,15 +31,15 @@
 # Funding gate: every prediction write pays BIG fees (FEE_DEFAULT) and a split
 # locks SPLIT_AMOUNT collateral, and the chain mints no BIG at genesis — funds
 # arrive ONLY as a bridge peg-in from L0. The suite's wallet is the shared test
-# key (ML-DSA seed 0x01). When it has no BIG on the prediction chain the run
+# key (ML-DSA seed 0x01). When it has no BIG on the L1-order chain the run
 # aborts with the exact funding command; pass PREDICTION_FUND=1 to run that
 # peg-in automatically (default 1 BIG, locked in the L0 vault like every
 # peg-in — see e2e/prod-bridge-smoke.sh).
 #
 # Env:
-#   PREDICTION_URL            L1-order API     (default https://ordereu1.bigt-ai.org/)
-#   PROD_URL                  L0 API           (default https://eu1.bigt-ai.org/)
-#   PROD_L1_URL               L1-order API     (default https://ordereu1.bigt-ai.org/)
+#   PREDICTION_URL            L1-order API     (default https://ordereu1.bigtangle.org/)
+#   PROD_URL                  L0 API           (default https://eu1.bigtangle.org/)
+#   PROD_L1_URL               L1-order API     (default https://ordereu1.bigtangle.org/)
 #   NET_PARAMS                default main
 #   PREDICTION_TESTS          test class/method(s) (default the whole IT)
 #   PREDICTION_SOAK_ITERS     iterations (default 10; positional arg wins)
@@ -66,9 +65,9 @@ BRIDGE="$ROOT/e2e/prod-bridge-smoke.sh"
 [[ -x "$BRIDGE" ]] || { echo "ERROR: $BRIDGE not found" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 required" >&2; exit 1; }
 
-PREDICTION_URL="${PREDICTION_URL:-https://ordereu1.bigt-ai.org/}"
-PROD_URL="${PROD_URL:-https://eu1.bigt-ai.org/}"
-PROD_L1_URL="${PROD_L1_URL:-https://ordereu1.bigt-ai.org/}"
+PREDICTION_URL="${PREDICTION_URL:-https://ordereu1.bigtangle.org/}"
+PROD_URL="${PROD_URL:-https://eu1.bigtangle.org/}"
+PROD_L1_URL="${PROD_L1_URL:-https://ordereu1.bigtangle.org/}"
 NET_PARAMS="${NET_PARAMS:-main}"
 PREDICTION_TESTS="${PREDICTION_TESTS:-net.bigt-ai.server.remote.RemotePredictionIT}"
 PREDICTION_SOAK_ITERS="${PREDICTION_SOAK_ITERS:-10}"
@@ -94,7 +93,7 @@ PREDICTION_BASE="${PREDICTION_URL%/}"
 pred_post() { # $1=cmd $2=json body
     curl -fsS -m 20 -X POST -H 'Content-Type: application/json' -d "${2:-{\}}" "$PREDICTION_BASE/$1"
 }
-# "chainLength justifiedEpoch finalizedEpoch" of the live prediction chain.
+# "chainLength justifiedEpoch finalizedEpoch" of the live L1-order chain.
 chain_state() {
     pred_post getChainNumber | python3 -c '
 import json, sys
@@ -124,23 +123,23 @@ print(len(d.get("tokens") or d.get("contractTokens") or []))
 
 preflight() {
     echo "=== prod prediction soak ==="
-    echo "prediction:  $PREDICTION_BASE"
+    echo "L1-order:    $PREDICTION_BASE"
     echo "L0 / L1:     $PROD_URL / $PROD_L1_URL"
     echo "tests:       $PREDICTION_TESTS"
     echo "iterations:  $PREDICTION_SOAK_ITERS${PREDICTION_SOAK_SECONDS:+ (budget ${PREDICTION_SOAK_SECONDS}s)}"
     echo "per-iter:    head +$PREDICTION_MIN_CHAIN_ADVANCE block(s), markets +$PREDICTION_MIN_NEW_MARKETS"
-    echo "funding:     ${PREDICTION_FUND} (${PREDICTION_FUND_BIG} BIG via chainId prediction when dry)"
+    echo "funding:     ${PREDICTION_FUND} (${PREDICTION_FUND_BIG} BIG via BRIDGE_CHAIN_ID=ordermatch when dry)"
     echo "logs:        $LOG_DIR"
     echo ""
     local before after markets
-    before="$(chain_state)" || { echo "ERROR: prediction chain unreachable at $PREDICTION_BASE" >&2; exit 1; }
+    before="$(chain_state)" || { echo "ERROR: L1-order chain unreachable at $PREDICTION_BASE" >&2; exit 1; }
     markets="$(market_count)" || markets="?"
     read -r len1 just1 fin1 <<< "$before"
-    [ "$len1" -gt 0 ] || { echo "ERROR: prediction chain reports chainLength=$len1" >&2; exit 1; }
+    [ "$len1" -gt 0 ] || { echo "ERROR: L1-order chain reports chainLength=$len1" >&2; exit 1; }
     echo "chain now:   length=$len1 justifiedEpoch=$just1 finalizedEpoch=$fin1 markets=$markets"
     if [ "$PREDICTION_PREFLIGHT_SEC" -gt 0 ]; then
         sleep "$PREDICTION_PREFLIGHT_SEC"
-        after="$(chain_state)" || { echo "ERROR: prediction chain unreachable after ${PREDICTION_PREFLIGHT_SEC}s" >&2; exit 1; }
+        after="$(chain_state)" || { echo "ERROR: L1-order chain unreachable after ${PREDICTION_PREFLIGHT_SEC}s" >&2; exit 1; }
         read -r len2 just2 fin2 <<< "$after"
         echo "chain +${PREDICTION_PREFLIGHT_SEC}s: length=$len2 justifiedEpoch=$just2 finalizedEpoch=$fin2"
         [ "$len2" -gt "$len1" ] || {
@@ -155,14 +154,14 @@ preflight() {
     echo ""
 }
 
-# The suite needs BIG on the PREDICTION chain for token/contract fees and the
+# The suite needs BIG on the L1-order chain for token/contract fees and the
 # split collateral; the chain mints none at genesis, so it can only come from
 # an L0 vault peg-in. The peg-in finalises on L0 and is minted by the
-# prediction node's PegInWatcher a few minutes later, so the smoke's own wait
+# order node's PegInWatcher a few minutes later, so the smoke's own wait
 # can return before the wrapped BIG is confirmed AND spendable — poll getOutputs
 # (the endpoint the wallet's spend path uses) before handing over to the suite.
 fund_prediction() {
-    echo "--- funding the test wallet on prediction (peg-in ${PREDICTION_FUND_BIG} BIG) ---"
+    echo "--- funding the test wallet on L1-order (peg-in ${PREDICTION_FUND_BIG} BIG) ---"
     BRIDGE_AMOUNT_BIG="$PREDICTION_FUND_BIG" \
     BRIDGE_CHAIN_ID=ordermatch \
     BRIDGE_BENEFICIARY_SEED="$PREDICTION_FUND_SEED" \
@@ -170,7 +169,7 @@ fund_prediction() {
     PROD_L1_URL="$PREDICTION_URL" \
     NET_PARAMS="$NET_PARAMS" \
         "$BRIDGE" >"$LOG_DIR/funding.log" 2>&1 || {
-            echo "FAIL: peg-in to prediction failed — log=$LOG_DIR/funding.log" >&2
+            echo "FAIL: peg-in to L1-order failed — log=$LOG_DIR/funding.log" >&2
             tail -n 20 "$LOG_DIR/funding.log" | sed 's/^/    | /' >&2
             return 1
         }
@@ -193,7 +192,7 @@ for o in d.get("outputs") or []:
         sys.exit(0)
 sys.exit(1)
 '; then
-            echo "PASS: spendable BIG confirmed on prediction after ${waited}s"
+            echo "PASS: spendable BIG confirmed on L1-order after ${waited}s"
             return 0
         fi
         sleep 10
@@ -201,14 +200,14 @@ sys.exit(1)
         [ $((waited % 60)) -eq 0 ] && echo "  … still waiting for the mint (${waited}s)"
     done
     echo "FAIL: no spendable BIG at $h160 after ${PREDICTION_FUND_WAIT_SEC}s — the peg-in is not finalized/minted yet." >&2
-    echo "      A prediction node that never mints is missing the bridge config (BRIDGE_VAULT_PUBKEY," >&2
+    echo "      An order node that never mints is missing the bridge config (BRIDGE_VAULT_PUBKEY," >&2
     echo "      BRIDGE_ISSUANCE_PUBKEY/PRIIKEY, ANCHOR_L0_URL) — see ../blockchain/helper/prod/prod-order.sh." >&2
     return 1
 }
 
 run_iteration() { # $1=log path
     # RemotePredictionIT reads TEST_L1_URL: prediction now runs on the order
-    # chain, so there is no separate l1p url to pass.
+    # chain, so there is no separate prediction URL to pass.
     TEST_L1_URL="$PREDICTION_URL" PROD_URL="$PROD_URL" PROD_L1_URL="$PROD_L1_URL" NET_PARAMS="$NET_PARAMS" \
         "$PRODTEST" "$PREDICTION_TESTS" >"$1" 2>&1
 }
@@ -245,7 +244,7 @@ main() {
         start=$(date +%s)
         if run_iteration "$log"; then rc=0; else rc=$?; fi
         if [ "$rc" -ne 0 ] && unfunded "$log" && [ "$PREDICTION_FUND" = "1" ] && [ "$funded" = "0" ]; then
-            echo "    test wallet has no BIG on prediction — funding via L0 peg-in"
+            echo "    test wallet has no BIG on L1-order — funding via L0 peg-in"
             if fund_prediction; then funded=1; if run_iteration "$log"; then rc=0; else rc=$?; fi; fi
         fi
         dur=$(( $(date +%s) - start ))
@@ -273,7 +272,7 @@ main() {
             echo "FAIL  iter $i  (${dur}s, rc=$rc)  log=$log"
             tail -n 25 "$log" | sed 's/^/    | /'
             if unfunded "$log"; then
-                echo "    the suite could not pay a prediction-chain fee (no BIG on $PREDICTION_BASE)." >&2
+                echo "    the suite could not pay an L1-order fee (no BIG on $PREDICTION_BASE)." >&2
                 echo "    fund the shared test wallet once:" >&2
                 echo "      BRIDGE_CHAIN_ID=ordermatch BRIDGE_AMOUNT_BIG=$PREDICTION_FUND_BIG \\" >&2
                 echo "      BRIDGE_BENEFICIARY_SEED=$PREDICTION_FUND_SEED \\" >&2

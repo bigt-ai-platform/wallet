@@ -15,11 +15,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Port of Java RemotePredictionIT (../blockchain layer0-server .../remote):
- * L1-prediction is a fully separated chain - all operations (token creation,
- * contract events, engine execution via beacon confirmation) run on the
- * L1-prediction server. Exercised lifecycle: create -> split -> merge (the
- * non-timed happy path; resolver/dispute ladder is time-dependent and covered
- * by PredictionEngineTest on the Java side).
+ * prediction markets run on the L1-order chain (merged in blockchain
+ * 20d1ef204). All operations (token creation, contract events, engine
+ * execution via beacon confirmation) run on the L1-order server. Exercised
+ * lifecycle: create -> split -> merge (the non-timed happy path;
+ * resolver/dispute ladder is time-dependent and covered by PredictionEngineTest
+ * on the Java side).
  */
 class RemotePredictionTests extends RemoteTest {
   // Prediction markets live on the L1-order chain (blockchain 20d1ef204).
@@ -34,7 +35,7 @@ class RemotePredictionTests extends RemoteTest {
 
   constructor() {
     super();
-    // All operations run against the L1-prediction server.
+    // All operations run against the L1-order server.
     this.contextRoot = this.l1Url;
   }
 
@@ -81,7 +82,7 @@ class RemotePredictionTests extends RemoteTest {
     const resolutionTimeSec = Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
     await this.createPredictionContract(contractKey, contractId, yesId, noId, resolutionTimeSec);
     const contractToken = await this.waitForToken(contractId, 60);
-    expect(contractToken, "contract token should exist on the prediction chain").not.toBeNull();
+    expect(contractToken, "contract token should exist on the L1-order chain").not.toBeNull();
 
     // The operator wallet (the key that holds YES/NO) submits the events.
     const w = Wallet.fromKeysURL(this.networkParameters, [yesKey, noKey, contractKey], this.contextRoot);

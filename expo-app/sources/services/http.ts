@@ -321,13 +321,11 @@ export class HttpService {
    * Get all configured L1 chains. Older configs saved without a chainId are
    * back-filled on read so every chain is keyable by its unique on-chain id;
    * configs still pinned to the legacy JSF host are migrated to the current
-   * mainnet default (/l1/ on web, the public order node on native), and a
-   * `prediction` chain pointing at the ORDER base is moved to the prediction
-   * node (see lib/predictionChain).
+   * mainnet default (/l1/ on web, the public order node on native).
    *
    * With nothing stored the network defaults are used, keeping a saved order
-   * URL for `ordermatch`: the old single-chain fallback dropped the
-   * `prediction` chain entirely, so the Predict page could never resolve it.
+   * URL for `ordermatch`. Prediction markets live on that chain, so there is
+   * no separate prediction row to resolve.
    */
   getL1Chains(): L1ChainConfig[] {
     const stored = device.get(STORAGE_KEYS.L1_CHAINS);

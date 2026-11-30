@@ -239,11 +239,11 @@ export async function importAndUnlock(page: Page, privKeyHex: string, password: 
 }
 
 /**
- * Point a configured L1 chain (by its chainId, e.g. `prediction`) at `url`
+ * Point a configured L1 chain (by its chainId, e.g. `ordermatch`) at `url`
  * through the Settings screen. The chain rows only render once auto-discovery
  * is off (like the manual L0 URL field); the web build bakes prod defaults, so
- * an e2e must retarget the prediction chain at the local L1P before its list
- * can load. Returns false when no such chain row exists.
+ * an e2e must retarget the order chain at the local L1 before its list can
+ * load. Returns false when no such chain row exists.
  */
 export async function setL1ChainUrl(page: Page, chainId: string, url: string): Promise<boolean> {
   await clickTab(page, 'Settings');

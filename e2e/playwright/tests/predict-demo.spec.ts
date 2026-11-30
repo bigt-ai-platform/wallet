@@ -6,14 +6,14 @@ import { waitForApp, clickTab, importAndUnlock, setL1ChainUrl, configureServerUr
 /**
  * Predict demo capture (docs/prediction-demo/*.md): creates the nine example
  * markets — US (en), Germany (de), China (zh) — through the real create form on
- * the local L1-prediction chain and saves screenshots for the demo docs.
+ * the local L1-order chain and saves screenshots for the demo docs.
  *
  * Opt-in: E2E_PREDICT_DEMO=1 plus the predict lifecycle env (E2E_SERVER_URL,
  * E2E_L1_URL, E2E_PREDICTION_KEY = the funded, domain-authorized operator).
  * Run via `./e2e/e2etest.sh predict-demo`.
  */
 const E2E_SERVER_URL = process.env.E2E_SERVER_URL || '';
-// Prediction runs on the L1-order chain (no separate prediction node).
+// Prediction markets are hosted on the L1-order chain.
 const E2E_L1_URL = process.env.E2E_L1_URL || '';
 const E2E_PREDICTION_KEY = process.env.E2E_PREDICTION_KEY || '';
 const ENABLED = process.env.E2E_PREDICT_DEMO === '1' && !!E2E_SERVER_URL && !!E2E_L1_URL && !!E2E_PREDICTION_KEY;

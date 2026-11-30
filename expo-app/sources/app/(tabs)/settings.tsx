@@ -81,7 +81,7 @@ export default function SettingsScreen() {
   const useTestnet = httpService.getUseTestnet();
   const [serverUrl, setServerUrl] = React.useState(httpService.getServerUrl());
   const [l1Chains, setL1Chains] = React.useState<L1ChainConfig[]>(() => httpService.getL1Chains());
-  // Auto-selection owns the order/prediction chain set. Keep the manual editor
+  // Auto-selection owns the L1-order chain set. Keep the manual editor
   // folded away, and show it expanded only when there is no chain at all.
   const [chainsOpen, setChainsOpen] = React.useState(() => httpService.getL1Chains().length === 0);
   const [activeChainId, setActiveChainId] = React.useState(() => httpService.getActiveL1ChainId());
