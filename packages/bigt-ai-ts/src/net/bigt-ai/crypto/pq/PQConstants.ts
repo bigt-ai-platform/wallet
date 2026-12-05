@@ -10,11 +10,14 @@ export const PQConstants = {
   SLH_DSA_256S_PUBKEY_BYTES: 64,
   SLH_DSA_256S_SEED_BYTES: 32,
 
+  // Wire/on-disk constants: the strings (not the product name) are part of the
+  // signature/key-derivation format and must match the Java chain, router and
+  // httpsms verifier. Keep BIGTANGLE here even though the packages are bigt-ai.
   MLDSA_SIG_DOMAIN: "MLDSA-SIG-DOMAIN",
   SLHDSA_SIG_DOMAIN: "SLHDSA-SIG-DOMAIN",
-  TX_DOMAIN: "BIGT-AI-PQ-TX-v1",
-  MERKLE_DOMAIN: "BIGT-AI-MERKLE-v1",
-  HKDF_SALT: "BIGT-AI-PQ-v1",
+  TX_DOMAIN: "BIGTANGLE-PQ-TX-v1",
+  MERKLE_DOMAIN: "BIGTANGLE-MERKLE-v1",
+  HKDF_SALT: "BIGTANGLE-PQ-v1",
   HKDF_INFO_WALLET: "wallet root",
 
   ADDRESS_VERSION: 1,
@@ -35,7 +38,7 @@ export const PQConstants = {
 
   NEVER_ACTIVATE: -1,
   DUAL_SUITE_DEFAULT_ACTIVATION_HEIGHT: -1,
-  DUAL_ACTIVATION_PROPERTY: "net.bigt-ai.pq.dualActivationHeight",
+  DUAL_ACTIVATION_PROPERTY: "net.bigtangle.pq.dualActivationHeight",
 
   dualActivationHeightFromProperty(): number {
     let v: string | undefined;
