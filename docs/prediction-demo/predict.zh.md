@@ -137,7 +137,7 @@
 
 ## 截图（本地测试链）
 
-由 `./e2e/e2etest.sh predict-demo` 在本地 L1-prediction 链上生成。
+由 `./e2e/e2etest.sh predict-demo` 在本地 L1-order 链上生成。
 
 ### 市场 1 — 2026 年第四季度 GDP
 

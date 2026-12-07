@@ -22,7 +22,7 @@ case "$CMD" in
     info "  L1   : http://localhost:${L1_PORT:-24086}/"
     info "  DB   : postgres:${PG_PORT:-21532}"
 
-    # remote.sh infra builds the modules, starts L0/L1/L1-prediction, registers
+    # remote.sh infra builds the modules, starts L0/L1-order, registers
     # the PoS validator, and keeps everything running until Ctrl+C. Env
     # overrides (L0_PORT, L1_PORT, PG_PORT, ...) are forwarded through.
     exec bash "$REMOTE_SH" infra

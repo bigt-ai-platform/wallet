@@ -17,7 +17,7 @@ import {
  *     card or the empty state — never an eternal spinner from a request error).
  *  3. Full lifecycle — skipped unless E2E_L1_URL + E2E_PREDICTION_KEY are set:
  *     create a market in the UI, split collateral into YES+NO, then merge the
- *     pair back. The key must be the prediction-chain operator key (funded with
+ *     pair back. The key must be the L1-order operator key (funded with
  *     BC, authorized to create domain tokens) — the same key RemotePredictionIT
  *     uses. Exposed as `./e2etest.sh predict`.
  */
@@ -30,7 +30,7 @@ const PASSWORD = 'PredictE2ePass123!';
 
 /**
  * The UI imports a *full* ML-DSA private key, but the harness is usually given
- * the chain's 32-byte seed (e.g. the prediction genesis seed 0x01 as 64 hex
+ * the chain's 32-byte seed (e.g. the L1-order genesis seed 0x01 as 64 hex
  * chars). Accept either: expand a bare 64-hex seed via `PQKey.fromMLDSA`, else
  * use the value as-is.
  */
@@ -52,7 +52,7 @@ async function waitListSettled(page: Page, ms = 30000) {
   ).toBeVisible({ timeout: ms });
 }
 
-async function configurePredictionChain(page: Page, url: string) {
+async function configureOrderChain(page: Page, url: string) {
   let ok = await setL1ChainUrl(page, 'ordermatch', url);
   if (!ok) {
     const fields = page.getByTestId('new-chain-id-input').locator('..');
@@ -65,9 +65,9 @@ async function configurePredictionChain(page: Page, url: string) {
   expect(ok, 'no `ordermatch` L1 chain row in Settings').toBe(true);
 }
 
-/** Point the app at the local L1-prediction chain and (re)open the Predict tab. */
-async function pointAtL1P(page: Page) {
-  await configurePredictionChain(page, E2E_L1_URL);
+/** Point the app at the local L1-order chain and (re)open the Predict tab. */
+async function pointAtOrderChain(page: Page) {
+  await configureOrderChain(page, E2E_L1_URL);
   await clickTab(page, 'Predict');
 }
 
@@ -103,7 +103,7 @@ test.describe('Predict Screen', () => {
         } : { contractTokenid, confirmed: false, state: null } });
       });
       await waitForApp(page);
-      await configurePredictionChain(page, 'http://127.0.0.1:24086/');
+      await configureOrderChain(page, 'http://127.0.0.1:24086/');
       await clickTab(page, 'Predict');
       await expect(page.getByTestId('predict-loading')).toHaveCount(0);
       const count = page.getByTestId('predict-market-count');
@@ -249,7 +249,7 @@ test.describe('Predict Screen', () => {
       ] } }));
       await page.goto('/', { waitUntil: 'load' });
       await createWallet(page, PASSWORD);
-      await configurePredictionChain(page, 'http://127.0.0.1:24086/');
+      await configureOrderChain(page, 'http://127.0.0.1:24086/');
       await clickTab(page, 'Predict');
       const card = page.getByTestId('predict-event-market');
       await expect(card.getByTestId('predict-status')).toHaveText('Open');
@@ -288,11 +288,11 @@ test.describe('Predict Screen', () => {
 });
 
 test.describe('Predict Chain', () => {
-  test('lists markets from the L1-prediction chain (card or empty state)', async ({ page }) => {
+  test('lists markets from the L1-order chain (card or empty state)', async ({ page }) => {
     test.skip(!HAS_L1, 'requires E2E_L1_URL (L1-order chain, which hosts prediction)');
     await waitForApp(page);
     await configureServerUrl(page, E2E_SERVER_URL, E2E_L1_URL);
-    await pointAtL1P(page);
+    await pointAtOrderChain(page);
     await expect(await getElement(page, 'predict-screen')).toBeAttached({ timeout: 10000 });
     await waitListSettled(page);
   });
@@ -302,7 +302,7 @@ test.describe('Predict Chain', () => {
     await waitForApp(page);
     await createWallet(page, PASSWORD);
     await configureServerUrl(page, E2E_SERVER_URL, E2E_L1_URL);
-    await pointAtL1P(page);
+    await pointAtOrderChain(page);
     const card = page.locator('[data-testid^="predict-event-"]').first();
     if ((await card.count()) === 0) test.skip(true, 'no prediction markets on this chain');
     await card.click();
@@ -318,7 +318,7 @@ test.describe('Predict Chain', () => {
   });
 });
 
-test.describe('Predict Lifecycle (real L1-prediction)', () => {
+test.describe('Predict Lifecycle (real L1-order)', () => {
   test('create, split, merge, trade, resolve and redeem a market', async ({ page }) => {
     test.setTimeout(25 * 60 * 1000);
     test.skip(!HAS_LIFECYCLE, 'requires E2E_L1_URL + E2E_PREDICTION_KEY (funded operator key)');
@@ -345,7 +345,7 @@ test.describe('Predict Lifecycle (real L1-prediction)', () => {
       message: 'prediction operator must have confirmed collateral' }).toBeGreaterThanOrEqual(1000000n);
     await waitForApp(page);
     await configureServerUrl(page, E2E_SERVER_URL, E2E_L1_URL);
-    await configurePredictionChain(page, E2E_L1_URL);
+    await configureOrderChain(page, E2E_L1_URL);
     await importAndUnlock(page, privateKey, PASSWORD);
     await clickTab(page, 'Predict');
 
@@ -359,7 +359,7 @@ test.describe('Predict Lifecycle (real L1-prediction)', () => {
     await page.getByTestId('predict-create-submit').click();
 
     // The created market must surface in the list (the token + create event land
-    // on L1P; a rejected block or a missing domain multisign leaves it absent).
+    // on L1-order; a rejected block or a missing domain multisign leaves it absent).
     const card = page.locator('[data-testid^="predict-event-"]').filter({ hasText: question });
     await expect(card).toBeVisible({ timeout: 240000 });
     await expect(card.getByTestId('predict-status')).toHaveText('Open', { timeout: 240000 });

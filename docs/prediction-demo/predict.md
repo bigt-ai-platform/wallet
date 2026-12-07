@@ -23,11 +23,11 @@ lifecycle from creation to redemption.
 ## Before you start
 
 - **A PQ (ML-DSA) wallet.** Prediction actions reject EC wallets.
-- **BIG on the prediction chain.** BIG pays the fees and is the collateral.
+- **BIG on the L1-order chain.** BIG pays the fees and is the collateral.
   There is no bridge/peg-in screen in the app yet, so an operator funds
-  demo wallets on the prediction chain.
+  demo wallets on the L1-order chain.
 - **Market creation is permissioned.** The creator's key must be authorized
-  to sign the prediction chain's token domain. Trading, resolving, disputing,
+  to sign the L1-order chain's token domain. Trading, resolving, disputing,
   voting and redeeming are open to any funded PQ wallet.
 - **Committee addresses.** For committee markets, collect the hex addresses
   of the resolvers (each resolver's wallet address). With 3 resolvers a
@@ -162,7 +162,7 @@ market again later. *Mine* shows the markets where you hold shares.
 
 ## Screenshots (local test chain)
 
-Captured by `./e2e/e2etest.sh predict-demo` against the local L1-prediction
+Captured by `./e2e/e2etest.sh predict-demo` against the local L1-order
 chain.
 
 ### Market 1 — Fed decision
