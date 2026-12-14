@@ -1,0 +1,10 @@
+.hvigor/
+.hvigor-cache/
+build/
+entry/build/
+entry/.preview/
+oh_modules/
+local.properties
+*.p12
+*.cer
+*.p7b

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Bigt-Ai Wallet entry module",
+  "main": "",
+  "author": "bigt.ai",
+  "license": "AGPL-3.0-or-later",
+  "dependencies": {}
+}

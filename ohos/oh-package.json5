@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "wallet-ohos",
+  "version": "1.0.0",
+  "description": "Bigt-Ai Wallet for HarmonyOS",
+  "main": "",
+  "author": "bigt.ai",
+  "license": "AGPL-3.0-or-later",
+  "dependencies": {}
+}

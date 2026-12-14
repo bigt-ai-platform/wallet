@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Bigt-Ai Wallet"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Bigt-Ai blockchain wallet"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Wallet"
+    }
+  ]
+}
