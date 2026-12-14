@@ -18,6 +18,8 @@ import { buildServer } from './server.js';
 import type { BridgeProbe } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
+import { PaymentService } from './payments/service.js';
+import { paymentsConfigFromEnv } from './payments/registry.js';
 
 const port = Number(process.env.PORT ?? 8090);
 // Accept both names: `DATABASE_URL` is the generic one, `POSTGRES_URL` matches
@@ -130,6 +132,28 @@ const bridgeProbe: BridgeProbe | undefined = evmRead && nodeOutputs
   }
   : undefined;
 
+const paymentsConfig = paymentsConfigFromEnv(process.env);
+const payments = new PaymentService({
+  store,
+  assets,
+  gateways: paymentsConfig.gateways,
+  methods: paymentsConfig.methods,
+  instantMaxRaw: paymentsConfig.instantMaxRaw,
+  bankMinRaw: paymentsConfig.bankMinRaw,
+  bankMaxRaw: paymentsConfig.bankMaxRaw,
+  // Production must replace this flag with a real KYC/risk check. Without it a
+  // captured card/PayPal payment is held for operator settlement.
+  ...(process.env.PAYMENT_INSTANT_UNVERIFIED === '1'
+    ? { instantAllowed: async () => true }
+    : {}),
+  returnUrl: paymentsConfig.returnUrl,
+  cancelUrl: paymentsConfig.cancelUrl,
+  now: () => new Date().toISOString(),
+});
+if (!paymentsConfig.live || paymentsConfig.gateways.length === 0) {
+  console.warn('[asset-issuer] USD instant payments disabled (PAYMENTS_LIVE/keys not configured); bank intake stays available');
+}
+
 const app = buildServer({
   store,
   assets,
@@ -138,6 +162,8 @@ const app = buildServer({
   ...(process.env.DEPOSIT_XPUB_PATH ? { depositXpubPath: process.env.DEPOSIT_XPUB_PATH } : {}),
   ...(process.env.DEPOSIT_ASSET_ID ? { defaultDepositAssetId: process.env.DEPOSIT_ASSET_ID } : {}),
   ...(process.env.MINT_API_TOKEN?.trim() ? { mintToken: process.env.MINT_API_TOKEN.trim() } : {}),
+  ...(process.env.BANK_API_TOKEN?.trim() ? { bankToken: process.env.BANK_API_TOKEN.trim() } : {}),
+  ...(payments ? { payments } : {}),
   ...(redemptionVerifier
     ? { verifyRedemption: (op, asset) => redemptionVerifier.check(op, asset) }
     : {}),

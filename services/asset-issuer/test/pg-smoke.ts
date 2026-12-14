@@ -571,6 +571,134 @@ async function main() {
     migrated?.status === 'failed' && migrated?.payoutRef === undefined
       && /unusable/.test(migrated?.error ?? ''));
 
+  // USD on-ramp: server-issued bank reference + atomic bank/payment credit.
+  const depositIntent = await store.createDepositIntent({
+    reference: 'smoke-usd-ref',
+    assetId: 'usd',
+    account: 'w1',
+    status: 'open',
+    createdAt: now(),
+  });
+  check('creates and reads a bank reference',
+    depositIntent.reference === 'smoke-usd-ref'
+      && (await store.getDepositIntent('smoke-usd-ref'))?.status === 'open');
+
+  // Other smoke cases already use `usd`; measure the delta instead of assuming
+  // a zero starting reserve.
+  const baseUsdReserve = (await store.getReserve('usd'))?.reserveRaw ?? 0n;
+  const bankOp = {
+    ...op,
+    id: 'smoke_bank_op',
+    assetId: 'usd',
+    amountRaw: '25000000',
+    l1AmountRaw: '25000000',
+    idempotencyKey: 'smoke-bank-key',
+    ref: { chain: 'bank:usd', txHash: 'smoke-bank-1', logIndex: 0 },
+  };
+  const bankCredit = await store.creditBankDeposit(
+    {
+      id: 'smoke_bank_row',
+      assetId: 'usd',
+      bankTxId: 'smoke-bank-1',
+      reference: 'smoke-usd-ref',
+      account: 'w1',
+      amountRaw: '25000000',
+      currency: 'USD',
+      status: 'credited',
+      createdAt: now(),
+    },
+    bankOp,
+    { assetId: 'usd', reserveDeltaRaw: 25_000_000n, dustDeltaRaw: 0n },
+  );
+  check('bank credit is atomic and idempotent',
+    bankCredit === 'credited'
+      && (await store.getBankDeposit('usd', 'smoke-bank-1'))?.status === 'credited'
+      && (await store.getDepositIntent('smoke-usd-ref'))?.status === 'used'
+      && (await store.getReserve('usd'))?.reserveRaw === baseUsdReserve + 25_000_000n);
+  check('a re-imported bank line is a duplicate',
+    (await store.creditBankDeposit(
+      {
+        id: 'smoke_bank_row_2',
+        assetId: 'usd',
+        bankTxId: 'smoke-bank-1',
+        account: 'w1',
+        amountRaw: '25000000',
+        currency: 'USD',
+        status: 'credited',
+        createdAt: now(),
+      },
+      { ...bankOp, id: 'smoke_bank_op_2' },
+      { assetId: 'usd', reserveDeltaRaw: 25_000_000n, dustDeltaRaw: 0n },
+    )) === 'duplicate'
+      && (await store.getReserve('usd'))?.reserveRaw === baseUsdReserve + 25_000_000n);
+
+  const payment = await store.createPaymentIntent({
+    id: 'smoke_pay_1',
+    account: 'w1',
+    assetId: 'usd',
+    provider: 'stripe',
+    method: 'card',
+    amountRaw: '100000000',
+    feeRaw: '2900000',
+    netRaw: '97100000',
+    currency: 'USD',
+    status: 'created',
+    idempotencyKey: 'smoke-pay-key',
+    instant: true,
+    createdAt: now(),
+    updatedAt: now(),
+  });
+  const replayPayment = await store.createPaymentIntent({
+    ...payment.record,
+    id: 'smoke_pay_2',
+  });
+  check('payment intent client key is idempotent',
+    payment.created && !replayPayment.created && replayPayment.record.id === 'smoke_pay_1');
+
+  const paymentOp = {
+    ...op,
+    id: 'smoke_payment_op',
+    assetId: 'usd',
+    amountRaw: '97100000',
+    l1AmountRaw: '97100000',
+    idempotencyKey: 'smoke-payment-key',
+    ref: { chain: 'stripe', txHash: 'cs_smoke', logIndex: 0 },
+  };
+  const paymentCredit = await store.creditPaymentDeposit(
+    { ...payment.record, providerIntentId: 'cs_smoke', providerChargeId: 'pi_smoke', updatedAt: now() },
+    paymentOp,
+    { assetId: 'usd', reserveDeltaRaw: 97_100_000n, dustDeltaRaw: 0n },
+  );
+  check('payment credit marks the intent succeeded and creates the deposit',
+    paymentCredit === 'credited'
+      && (await store.getPaymentIntent('smoke_pay_1'))?.status === 'succeeded'
+      && (await store.getOperation('smoke_payment_op'))?.kind === 'deposit'
+      && (await store.getReserve('usd'))?.reserveRaw === baseUsdReserve + 122_100_000n);
+  check('a replayed payment credit is a no-op',
+    (await store.creditPaymentDeposit(
+      { ...payment.record, providerIntentId: 'cs_smoke', updatedAt: now() },
+      { ...paymentOp, id: 'smoke_payment_op_2' },
+      { assetId: 'usd', reserveDeltaRaw: 97_100_000n, dustDeltaRaw: 0n },
+    )) === 'duplicate'
+      && (await store.getReserve('usd'))?.reserveRaw === baseUsdReserve + 122_100_000n);
+
+  const paymentEvent = {
+    provider: 'stripe' as const,
+    providerEventId: 'evt_smoke_pay',
+    eventType: 'checkout.session.completed',
+    payload: { id: 'evt_smoke_pay' },
+    signatureOk: true,
+    receivedAt: now(),
+  };
+  check('payment event replay is idempotent',
+    (await store.recordPaymentEvent(paymentEvent))
+      && !(await store.recordPaymentEvent(paymentEvent))
+      && (await store.getPaymentEvent('stripe', 'evt_smoke_pay'))?.eventType
+        === 'checkout.session.completed');
+  await store.markPaymentEventProcessed('stripe', 'evt_smoke_pay');
+  check('payment event processed timestamp is stored',
+    !!(await store.getPaymentEvent('stripe', 'evt_smoke_pay'))?.processedAt);
+
   await store.close();
   console.log(failures === 0 ? '\nRESULT=OK' : `\nRESULT=FAIL(${failures})`);
   process.exit(failures === 0 ? 0 : 1);

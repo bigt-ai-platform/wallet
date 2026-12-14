@@ -9,6 +9,9 @@ import type {
   AttestationRecord, Operation, OperationKind, OperationStatus, ReserveEntry,
 } from './domain.js';
 import { chainKey, isEvmTransactionHash, isExternalPayoutKind } from './domain.js';
+import type {
+  BankDepositRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
+} from './payments/types.js';
 
 export interface HolderBalance {
   assetId: string;
@@ -295,6 +298,55 @@ export interface Store {
    */
   creditDeposit(delta: ReserveDelta, op: Operation): Promise<boolean>;
   /**
+   * Return the open bank reference for `(asset, account)`, creating one when
+   * there is none. The caller owns reference generation; the store enforces the
+   * one-open-reference rule.
+   */
+  createDepositIntent(record: DepositIntentRecord): Promise<DepositIntentRecord>;
+  getDepositIntent(reference: string): Promise<DepositIntentRecord | undefined>;
+  markDepositIntentUsed(reference: string): Promise<void>;
+  /** Store an unmatched/rejected bank line without crediting the reserve. */
+  putBankDeposit(record: BankDepositRecord): Promise<boolean>;
+  getBankDeposit(assetId: string, bankTxId: string): Promise<BankDepositRecord | undefined>;
+  /**
+   * Credit the bank reserve, insert the `bank_deposits` row and create the
+   * pending deposit operation in one write. A duplicate `(asset, bankTxId)` is
+   * a no-op so a re-import cannot mint twice.
+   */
+  creditBankDeposit(
+    record: BankDepositRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'>;
+  /** Create a payment intent; a duplicate client key returns the existing row. */
+  createPaymentIntent(record: PaymentIntentRecord): Promise<{ record: PaymentIntentRecord; created: boolean }>;
+  getPaymentIntent(id: string): Promise<PaymentIntentRecord | undefined>;
+  findPaymentIntentByProvider(
+    provider: PaymentIntentRecord['provider'],
+    providerIntentId: string,
+  ): Promise<PaymentIntentRecord | undefined>;
+  savePaymentIntent(record: PaymentIntentRecord): Promise<void>;
+  /** True when the provider event was inserted; false on a replay. */
+  recordPaymentEvent(event: PaymentEventRecord): Promise<boolean>;
+  getPaymentEvent(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | undefined>;
+  markPaymentEventProcessed(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+    error?: string,
+  ): Promise<void>;
+  /**
+   * Mark a captured payment succeeded, credit the reserve and create the pending
+   * deposit operation atomically. A replayed webhook is a no-op.
+   */
+  creditPaymentDeposit(
+    record: PaymentIntentRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'>;
+  /**
    * Atomically reserve the intent (nonce + hash + L1 funding ref), create the
    * pending operation and debit the holder's available balance when it covers
    * the amount. The debit is bookkeeping only: the L1 funding transfer is what
@@ -427,6 +479,12 @@ export class MemoryStore implements Store {
   private readonly scanCursors = new Map<string, number>();
   private readonly scanProgress = new Map<string, ScanProgress>();
   private readonly mintReservations = new Map<string, { assetId: string; amountRaw: bigint }>();
+  private readonly depositIntents = new Map<string, DepositIntentRecord>();
+  private readonly bankDeposits = new Map<string, BankDepositRecord>();
+  private readonly paymentIntents = new Map<string, PaymentIntentRecord>();
+  private readonly paymentByProvider = new Map<string, string>();
+  private readonly paymentByClientKey = new Map<string, string>();
+  private readonly paymentEvents = new Map<string, PaymentEventRecord>();
 
   async saveOperation(op: Operation): Promise<void> {
     this.operations.set(op.id, { ...op });
@@ -710,6 +768,185 @@ export class MemoryStore implements Store {
     });
     await this.saveOperation(op);
     return true;
+  }
+
+  async createDepositIntent(record: DepositIntentRecord): Promise<DepositIntentRecord> {
+    for (const existing of this.depositIntents.values()) {
+      if (existing.status === 'open'
+        && existing.assetId === record.assetId
+        && existing.account === record.account) {
+        return { ...existing };
+      }
+    }
+    this.depositIntents.set(record.reference, { ...record });
+    return { ...record };
+  }
+
+  async getDepositIntent(reference: string): Promise<DepositIntentRecord | undefined> {
+    const record = this.depositIntents.get(reference);
+    return record ? { ...record } : undefined;
+  }
+
+  async markDepositIntentUsed(reference: string): Promise<void> {
+    const record = this.depositIntents.get(reference);
+    if (record) this.depositIntents.set(reference, { ...record, status: 'used' });
+  }
+
+  async putBankDeposit(record: BankDepositRecord): Promise<boolean> {
+    const key = `${record.assetId}:${record.bankTxId}`;
+    if (this.bankDeposits.has(key)) return false;
+    this.bankDeposits.set(key, { ...record });
+    return true;
+  }
+
+  async getBankDeposit(assetId: string, bankTxId: string): Promise<BankDepositRecord | undefined> {
+    const record = this.bankDeposits.get(`${assetId}:${bankTxId}`);
+    return record ? { ...record } : undefined;
+  }
+
+  async creditBankDeposit(
+    record: BankDepositRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'> {
+    const key = `${record.assetId}:${record.bankTxId}`;
+    const existing = this.bankDeposits.get(key);
+    if (existing?.status === 'credited' || existing?.status === 'rejected') return 'duplicate';
+    if (!(await this.creditDeposit(delta, op))) return 'duplicate';
+    this.bankDeposits.set(key, {
+      ...existing,
+      ...record,
+      status: 'credited',
+      operationId: op.id,
+    });
+    if (record.reference) await this.markDepositIntentUsed(record.reference);
+    return 'credited';
+  }
+
+  async createPaymentIntent(
+    record: PaymentIntentRecord,
+  ): Promise<{ record: PaymentIntentRecord; created: boolean }> {
+    const key = record.idempotencyKey
+      ? `${record.account}:${record.assetId}:${record.idempotencyKey}`
+      : undefined;
+    if (key) {
+      const existingId = this.paymentByClientKey.get(key);
+      const existing = existingId ? this.paymentIntents.get(existingId) : undefined;
+      if (existing) return { record: { ...existing }, created: false };
+    }
+    if (this.paymentIntents.has(record.id)) {
+      return { record: { ...this.paymentIntents.get(record.id)! }, created: false };
+    }
+    this.paymentIntents.set(record.id, { ...record });
+    if (key) this.paymentByClientKey.set(key, record.id);
+    if (record.providerIntentId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerIntentId}`,
+        record.id,
+      );
+    }
+    if (record.providerChargeId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerChargeId}`,
+        record.id,
+      );
+    }
+    return { record: { ...record }, created: true };
+  }
+
+  async getPaymentIntent(id: string): Promise<PaymentIntentRecord | undefined> {
+    const record = this.paymentIntents.get(id);
+    return record ? { ...record } : undefined;
+  }
+
+  async findPaymentIntentByProvider(
+    provider: PaymentIntentRecord['provider'],
+    providerIntentId: string,
+  ): Promise<PaymentIntentRecord | undefined> {
+    const id = this.paymentByProvider.get(`${provider}:${providerIntentId}`);
+    if (!id) return undefined;
+    return this.getPaymentIntent(id);
+  }
+
+  async savePaymentIntent(record: PaymentIntentRecord): Promise<void> {
+    this.paymentIntents.set(record.id, { ...record });
+    if (record.providerIntentId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerIntentId}`,
+        record.id,
+      );
+    }
+    if (record.providerChargeId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerChargeId}`,
+        record.id,
+      );
+    }
+    if (record.idempotencyKey) {
+      this.paymentByClientKey.set(
+        `${record.account}:${record.assetId}:${record.idempotencyKey}`,
+        record.id,
+      );
+    }
+  }
+
+  async recordPaymentEvent(event: PaymentEventRecord): Promise<boolean> {
+    const key = `${event.provider}:${event.providerEventId}`;
+    if (this.paymentEvents.has(key)) return false;
+    this.paymentEvents.set(key, { ...event });
+    return true;
+  }
+
+  async getPaymentEvent(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | undefined> {
+    const record = this.paymentEvents.get(`${provider}:${providerEventId}`);
+    return record ? { ...record } : undefined;
+  }
+
+  async markPaymentEventProcessed(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+    error?: string,
+  ): Promise<void> {
+    const key = `${provider}:${providerEventId}`;
+    const existing = this.paymentEvents.get(key);
+    if (!existing) return;
+    this.paymentEvents.set(key, {
+      ...existing,
+      processedAt: new Date().toISOString(),
+      ...(error ? { error } : {}),
+    });
+  }
+
+  async creditPaymentDeposit(
+    record: PaymentIntentRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'> {
+    const existing = this.paymentIntents.get(record.id);
+    if (existing?.status === 'succeeded' && existing.operationId) return 'duplicate';
+    if (!(await this.creditDeposit(delta, op))) return 'duplicate';
+    this.paymentIntents.set(record.id, {
+      ...existing,
+      ...record,
+      status: 'succeeded',
+      operationId: op.id,
+    });
+    if (record.providerIntentId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerIntentId}`,
+        record.id,
+      );
+    }
+    if (record.providerChargeId) {
+      this.paymentByProvider.set(
+        `${record.provider}:${record.providerChargeId}`,
+        record.id,
+      );
+    }
+    return 'credited';
   }
 
   async putRedeemRequest(

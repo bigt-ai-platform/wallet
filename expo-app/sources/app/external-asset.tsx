@@ -196,9 +196,15 @@ export default function ExternalAssetScreen() {
   const depositInstruction = () =>
     catalogEntry(asset.id)?.depositInstructions ?? t('extAsset.depositUnavailable');
 
-  /** EVM deposits are addressed, not referenced. */
+  /**
+   * EVM deposits are addressed, not referenced. USD bank references are
+   * server-issued by `/usd-deposit`; the old client-generated reference is not
+   * reversible and must never be shown for a real wire.
+   */
   const depositReference = () =>
-    asset.depositKind === 'evm' ? '' : buildDepositReference(asset, account, referenceNonce);
+    asset.depositKind === 'evm' || asset.id === 'usd'
+      ? ''
+      : buildDepositReference(asset, account, referenceNonce);
 
   const depositAddress = () => catalogEntry(asset.id)?.depositAddress ?? '';
 
@@ -296,6 +302,15 @@ export default function ExternalAssetScreen() {
             <View style={s.card} testID="ext-deposit">
               <Text style={s.cardTitle}>{t('extAsset.depositTitle', { symbol: asset.symbol })}</Text>
               <Text style={s.meta}>{depositInstruction()}</Text>
+              {asset.id === 'usd' ? (
+                <TouchableOpacity
+                  style={s.btn}
+                  onPress={() => router.push('/usd-deposit' as never)}
+                  testID="ext-usd-deposit"
+                >
+                  <Text style={s.btnText}>{t('extAsset.instantTitle')}</Text>
+                </TouchableOpacity>
+              ) : null}
               {depositReference() ? (
                 <>
                   <Text style={s.label}>{t('extAsset.depositRef')}</Text>

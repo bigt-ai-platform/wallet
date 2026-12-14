@@ -216,6 +216,167 @@ ALTER TABLE scan_progress ADD COLUMN IF NOT EXISTS plan_fingerprint TEXT;
 -- Existing databases: keep the open window's fixed watch plan.
 ALTER TABLE scan_progress ADD COLUMN IF NOT EXISTS plan_json TEXT;
 
+-- ── USD on-ramp: bank references and instant-payment intents ────────────────
+-- A bank reference is issued by the server and stored with the L1 account that
+-- must be credited. The client-generated `buildDepositReference()` is not
+-- reversible and must not be used for a real wire.
+CREATE TABLE IF NOT EXISTS deposit_intents (
+    reference  TEXT PRIMARY KEY,
+    asset_id   TEXT NOT NULL REFERENCES assets (asset_id),
+    account    TEXT NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('open', 'used', 'expired')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ
+);
+
+-- One open reference per (asset, account): a repeated request returns it.
+CREATE UNIQUE INDEX IF NOT EXISTS deposit_intents_open_account
+    ON deposit_intents (asset_id, account)
+    WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS bank_deposits (
+    id             TEXT PRIMARY KEY,
+    asset_id       TEXT NOT NULL REFERENCES assets (asset_id),
+    bank_tx_id     TEXT NOT NULL,
+    reference      TEXT REFERENCES deposit_intents (reference),
+    account        TEXT,
+    amount_raw     NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    currency       TEXT NOT NULL CHECK (currency = 'USD'),
+    value_date     DATE,
+    sender_name    TEXT,
+    statement_hash TEXT,
+    status         TEXT NOT NULL CHECK (status IN ('unmatched', 'matched', 'credited', 'rejected')),
+    operation_id   TEXT REFERENCES operations (id),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The bank transaction id is the idempotency key: re-importing a statement
+    -- must never credit the reserve twice.
+    UNIQUE (asset_id, bank_tx_id),
+    CONSTRAINT bank_deposit_account_required CHECK (
+        status IN ('unmatched', 'rejected') OR account IS NOT NULL
+    )
+);
+
+CREATE INDEX IF NOT EXISTS bank_deposits_status_created
+    ON bank_deposits (status, created_at);
+
+CREATE TABLE IF NOT EXISTS payment_intents (
+    id                TEXT PRIMARY KEY,
+    account           TEXT NOT NULL,
+    asset_id          TEXT NOT NULL REFERENCES assets (asset_id),
+    provider          TEXT NOT NULL CHECK (provider IN ('stripe', 'paypal')),
+    method            TEXT NOT NULL CHECK (method IN ('card', 'google_pay', 'apple_pay', 'paypal')),
+    amount_raw        NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    fee_raw           NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (fee_raw >= 0),
+    net_raw           NUMERIC(38, 0) NOT NULL CHECK (net_raw > 0),
+    currency          TEXT NOT NULL CHECK (currency = 'USD'),
+    status            TEXT NOT NULL CHECK (status IN (
+                          'created', 'requires_action', 'processing', 'succeeded',
+                          'failed', 'refunded', 'disputed', 'expired')),
+    provider_intent_id TEXT,
+    provider_charge_id TEXT,
+    checkout_url      TEXT,
+    idempotency_key   TEXT,
+    instant           BOOLEAN NOT NULL DEFAULT FALSE,
+    metadata          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    operation_id      TEXT REFERENCES operations (id),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at        TIMESTAMPTZ,
+    error             TEXT,
+    CONSTRAINT payment_intent_net CHECK (net_raw + fee_raw = amount_raw)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS payment_intents_provider_id
+    ON payment_intents (provider, provider_intent_id)
+    WHERE provider_intent_id IS NOT NULL;
+
+-- A client retry with the same key returns the same intent. Scoped to the
+-- account/asset so one user's key cannot collide with another's.
+CREATE UNIQUE INDEX IF NOT EXISTS payment_intents_client_key
+    ON payment_intents (account, asset_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS payment_intents_account_created
+    ON payment_intents (account, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS payment_intents_status_created
+    ON payment_intents (status, created_at);
+
+CREATE TABLE IF NOT EXISTS payment_events (
+    id                BIGSERIAL PRIMARY KEY,
+    provider          TEXT NOT NULL CHECK (provider IN ('stripe', 'paypal')),
+    provider_event_id TEXT NOT NULL,
+    event_type        TEXT NOT NULL,
+    payload           JSONB NOT NULL,
+    signature_ok      BOOLEAN NOT NULL,
+    received_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at      TIMESTAMPTZ,
+    error             TEXT,
+    UNIQUE (provider, provider_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS payment_events_unprocessed
+    ON payment_events (received_at)
+    WHERE processed_at IS NULL;
+
+-- Operational float/chargeback tracking. The ledger reserve is the accounting
+-- backing; this table is the liquid-coverage check for instant minting.
+CREATE TABLE IF NOT EXISTS payment_float (
+    provider               TEXT PRIMARY KEY CHECK (provider IN ('stripe', 'paypal')),
+    available_raw          NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (available_raw >= 0),
+    pending_raw            NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (pending_raw >= 0),
+    chargeback_reserve_raw NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (chargeback_reserve_raw >= 0),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS payment_settlements (
+    id                     TEXT PRIMARY KEY,
+    provider               TEXT NOT NULL CHECK (provider IN ('stripe', 'paypal')),
+    provider_settlement_id TEXT NOT NULL,
+    amount_raw             NUMERIC(38, 0) NOT NULL CHECK (amount_raw >= 0),
+    currency               TEXT NOT NULL,
+    status                 TEXT NOT NULL CHECK (status IN ('pending', 'settled', 'failed')),
+    settled_at             TIMESTAMPTZ,
+    raw                    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (provider, provider_settlement_id)
+);
+
+CREATE TABLE IF NOT EXISTS payment_disputes (
+    id                  TEXT PRIMARY KEY,
+    intent_id           TEXT NOT NULL REFERENCES payment_intents (id),
+    provider_dispute_id TEXT NOT NULL,
+    amount_raw          NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    status              TEXT NOT NULL CHECK (status IN ('open', 'won', 'lost', 'closed')),
+    reason              TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (provider_dispute_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_holds (
+    id         TEXT PRIMARY KEY,
+    asset_id   TEXT NOT NULL REFERENCES assets (asset_id),
+    account    TEXT NOT NULL,
+    amount_raw NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    reason     TEXT NOT NULL,
+    intent_id  TEXT REFERENCES payment_intents (id),
+    status     TEXT NOT NULL CHECK (status IN ('active', 'released', 'captured')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS account_holds_active
+    ON account_holds (asset_id, account)
+    WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS account_kyc (
+    account           TEXT PRIMARY KEY,
+    status            TEXT NOT NULL CHECK (status IN ('none', 'pending', 'verified', 'enhanced', 'rejected')),
+    provider          TEXT,
+    instant_limit_raw NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (instant_limit_raw >= 0),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS attestations (
     asset_id      TEXT NOT NULL REFERENCES assets (asset_id),
     version       BIGINT NOT NULL,

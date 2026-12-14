@@ -378,3 +378,134 @@ function parseIssuerBridge(raw: Record<string, unknown>): IssuerBridge {
     unwrapReady: typeof raw.unwrapReady === 'boolean' ? raw.unwrapReady : ready,
   };
 }
+
+// ── USD on-ramp: bank references + hosted instant checkout ───────────────────
+
+export interface DepositMethod {
+  method: 'bank' | 'card' | 'google_pay' | 'apple_pay' | 'paypal';
+  provider: 'bank' | 'stripe' | 'paypal';
+  instant: boolean;
+  /** Smallest units of the L1 token (6 decimals). */
+  minRaw: string;
+  maxRaw: string;
+  feeBps: number;
+}
+
+export interface DepositIntent {
+  reference: string;
+  assetId: string;
+  account: string;
+  instructions?: string;
+  expiresAt?: string;
+}
+
+export type PaymentIntentStatus =
+  | 'created'
+  | 'requires_action'
+  | 'processing'
+  | 'succeeded'
+  | 'failed'
+  | 'refunded'
+  | 'disputed'
+  | 'expired';
+
+export interface PaymentIntent {
+  intentId: string;
+  account: string;
+  assetId: string;
+  provider: 'stripe' | 'paypal';
+  method: 'card' | 'google_pay' | 'apple_pay' | 'paypal';
+  amountRaw: string;
+  feeRaw: string;
+  netRaw: string;
+  currency: 'USD';
+  status: PaymentIntentStatus;
+  checkoutUrl?: string;
+  operationId?: string;
+  expiresAt?: string;
+  error?: string;
+}
+
+async function issuerPost(path: string, body: unknown): Promise<DeadlineResponse> {
+  const s = getBridgeSettings();
+  if (!s.apiUrl) throw new IssuerHttpError(0, 'issuer is not configured');
+  return issuerFetch(`${trimBase(s.apiUrl)}${path}`, {
+    method: 'POST',
+    headers: { ...authHeaders(s.apiToken), 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function requireIssuerJson<T>(res: DeadlineResponse, what: string): Promise<T> {
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = (await res.json()) as { error?: string };
+      detail = typeof body.error === 'string' ? body.error.trim() : '';
+    } catch {
+      /* no JSON body */
+    }
+    throw new IssuerHttpError(res.status, detail || `${what} HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+/** Enabled deposit methods for an asset, including bank and instant rails. */
+export async function getDepositMethods(assetId: string, account: string): Promise<DepositMethod[]> {
+  const s = getBridgeSettings();
+  if (!s.apiUrl) return [];
+  const res = await issuerFetch(
+    `${trimBase(s.apiUrl)}/payment-methods?assetId=${encodeURIComponent(assetId)}`
+      + `&account=${encodeURIComponent(account)}`,
+    { headers: authHeaders(s.apiToken) },
+  );
+  const body = await requireIssuerJson<{ methods?: unknown[] }>(res, 'payment methods');
+  const out: DepositMethod[] = [];
+  for (const row of body.methods ?? []) {
+    if (!row || typeof row !== 'object') continue;
+    const item = row as Record<string, unknown>;
+    const method = typeof item.method === 'string' ? item.method : '';
+    const provider = typeof item.provider === 'string' ? item.provider : '';
+    if (!['bank', 'card', 'google_pay', 'apple_pay', 'paypal'].includes(method)) continue;
+    if (!['bank', 'stripe', 'paypal'].includes(provider)) continue;
+    if (typeof item.minRaw !== 'string' || typeof item.maxRaw !== 'string') continue;
+    if (typeof item.feeBps !== 'number' || !Number.isSafeInteger(item.feeBps)) continue;
+    out.push({
+      method: method as DepositMethod['method'],
+      provider: provider as DepositMethod['provider'],
+      instant: item.instant === true,
+      minRaw: item.minRaw,
+      maxRaw: item.maxRaw,
+      feeBps: item.feeBps,
+    });
+  }
+  return out;
+}
+
+/** Server-issued bank reference (one open reference per account/asset). */
+export async function createDepositIntent(assetId: string, account: string): Promise<DepositIntent> {
+  const res = await issuerPost('/deposit-intents', { assetId, account });
+  return requireIssuerJson<DepositIntent>(res, 'deposit intent');
+}
+
+/** Create a hosted checkout (Stripe card/Google Pay or PayPal). */
+export async function createPaymentIntent(input: {
+  assetId: string;
+  account: string;
+  amount: string;
+  method: string;
+  idempotencyKey?: string;
+}): Promise<PaymentIntent> {
+  const res = await issuerPost('/payment-intents', input);
+  return requireIssuerJson<PaymentIntent>(res, 'payment intent');
+}
+
+export async function getPaymentIntent(id: string): Promise<PaymentIntent> {
+  const s = getBridgeSettings();
+  if (!s.apiUrl) throw new IssuerHttpError(0, 'issuer is not configured');
+  const res = await issuerFetch(
+    `${trimBase(s.apiUrl)}/payment-intents/${encodeURIComponent(id)}`,
+    { headers: authHeaders(s.apiToken) },
+  );
+  return requireIssuerJson<PaymentIntent>(res, 'payment intent');
+}

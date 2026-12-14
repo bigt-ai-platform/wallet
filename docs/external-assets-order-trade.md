@@ -467,7 +467,10 @@ after its legal gate.
 
 ---
 
-**See also:** [`external-assets-operations.md`](./external-assets-operations.md)
+**See also:** [`usd-fiat-l1-order-plan.md`](./usd-fiat-l1-order-plan.md)
+(concrete USD funding paths: bank wire, card / Google Pay / Apple Pay via
+Stripe, PayPal, instant-credit float and KYC/chargeback controls),
+[`external-assets-operations.md`](./external-assets-operations.md)
 (runbook: bring-up, issuance, custody, go-live gates, day-2),
 [`external-assets-backlog.md`](./external-assets-backlog.md) (what is left to
 build, with sizes), [`external-assets.md`](./external-assets.md) (implemented

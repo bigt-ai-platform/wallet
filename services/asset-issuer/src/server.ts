@@ -50,6 +50,7 @@ import {
 } from './intent.js';
 import { bytesToHex } from './ethTx.js';
 import type { RedemptionMatch } from './l1.js';
+import { PaymentService, PaymentError } from './payments/service.js';
 
 export interface ServerOptions {
   store: Store;
@@ -87,6 +88,14 @@ export interface ServerOptions {
    * reserve. Absent = the mint API is disabled.
    */
   mintToken?: string;
+  /**
+   * Operator credential for `POST /bank-deposits`. Falls back to `mintToken` so
+   * an existing deployment can use one operator secret; a dedicated
+   * `BANK_API_TOKEN` is preferred.
+   */
+  bankToken?: string;
+  /** Bank reference + instant-payment intake. Absent = those routes are 501. */
+  payments?: PaymentService;
   /**
    * Confirms a redemption is backed by a finalized L1 transfer to the asset's
    * `redemptionAddress`. Without it `/redeem-intents` fails closed.
@@ -196,6 +205,16 @@ interface OperationBody {
   memo?: string;
   reference?: string;
   idempotencyKey?: string;
+  /** Instant-payment intake. */
+  method?: string;
+  returnUrl?: string;
+  cancelUrl?: string;
+  /** Operator bank-line intake. */
+  bankTxId?: string;
+  currency?: string;
+  valueDate?: string;
+  senderName?: string;
+  statementHash?: string;
   /** Signed redemption intent. */
   destination?: string;
   /** L1 funding transaction hash for the redemption. */
@@ -223,6 +242,17 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const now = options.now ?? (() => new Date().toISOString());
   const newId = options.newId ?? (() => `op_${Math.random().toString(36).slice(2, 12)}`);
   const app = Fastify({ logger: false });
+  // Stripe signs the exact request bytes. Keep the raw JSON body for the
+  // webhook while still giving every other route the parsed object it expects.
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {
+    (request as unknown as { rawBody?: Buffer }).rawBody = body as Buffer;
+    try {
+      done(null, JSON.parse((body as Buffer).toString('utf8')));
+    } catch (error) {
+      done(error as Error, undefined);
+    }
+  });
   const auth = options.auth ?? { mode: 'off' as const };
 
   function header(value: string | string[] | undefined): string | undefined {
@@ -234,6 +264,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.addHook('preValidation', async (request) => {
     const path = request.url.split('?')[0] ?? request.url;
     if (request.method === 'OPTIONS' || path === '/health') return;
+    // Provider webhooks are authenticated by their own signature, not the wallet
+    // bearer. The route rejects an unverifiable event.
+    if (path === '/webhooks/stripe' || path === '/webhooks/paypal') return;
     if (auth.mode === 'off') return;
 
     if (auth.mode === 'bearer') {
@@ -632,9 +665,33 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     }
   }
 
+  function requireBankAuthority(headers: Record<string, string | string[] | undefined>): void {
+    const expected = options.bankToken ?? options.mintToken;
+    if (!expected) {
+      throw new HttpError(403, 'the bank API is disabled: set BANK_API_TOKEN (or MINT_API_TOKEN) on the issuer');
+    }
+    const presented = header(headers['x-bank-token']) ?? header(headers['x-mint-token']) ?? '';
+    if (!safeEqual(presented, expected)) {
+      throw new HttpError(403, 'invalid bank credential');
+    }
+  }
+
+  function requirePayments(): PaymentService {
+    if (!options.payments) {
+      throw new HttpError(501, 'payments are not configured on this issuer');
+    }
+    return options.payments;
+  }
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof AuthError) {
       return reply.status(error.status).send({ error: error.message });
+    }
+    if (error instanceof PaymentError) {
+      return reply.status(error.statusCode).send({
+        error: error.message,
+        ...(error.retryable ? { retryable: true } : {}),
+      });
     }
     if (error instanceof HttpError) {
       return reply.status(error.status).send({
@@ -757,7 +814,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.get('/assets', async () => ({
-    items: enabled().map((a) => {
+    items: await Promise.all(enabled().map(async (a) => {
       // An EVM deposit address must come from `/deposit-address` (per-user):
       // a static shared address cannot be attributed (no memo on an ERC-20
       // transfer), and in per-user mode the configured `depositAddress` is
@@ -814,9 +871,117 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             },
           }
           : {}),
+        // Deposit rails the wallet can render without a second discovery call:
+        // bank is always present for a bank asset; card/PayPal appear only when
+        // the provider is configured and PAYMENTS_LIVE=1.
+        ...(options.payments
+          ? { depositMethods: await options.payments.paymentMethods(a.assetId) }
+          : {}),
       };
-    }),
+    })),
   }));
+
+  // ── USD on-ramp: bank references, instant intents, provider webhooks ──────
+
+  app.post('/deposit-intents', async (request) => {
+    const payments = requirePayments();
+    const body = (request.body ?? {}) as OperationBody;
+    const asset = requireAsset(body.assetId);
+    const account = requireL1Account(body.account);
+    if (asset.depositKind !== 'bank') {
+      throw new HttpError(400, `asset ${asset.assetId} has no bank deposit rail`);
+    }
+    const intent = await payments.createDepositIntent({ assetId: asset.assetId, account });
+    return {
+      reference: intent.reference,
+      assetId: intent.assetId,
+      account: intent.account,
+      instructions: asset.depositInstructions,
+      expiresAt: intent.expiresAt,
+    };
+  });
+
+  app.post('/bank-deposits', async (request) => {
+    requireBankAuthority(request.headers);
+    const payments = requirePayments();
+    const body = (request.body ?? {}) as OperationBody;
+    const asset = requireAsset(body.assetId);
+    if (!body.bankTxId?.trim()) throw new HttpError(400, 'bankTxId is required');
+    if (!body.amount?.trim()) throw new HttpError(400, 'amount is required');
+    const operatorAccount = body.account?.trim() ? requireL1Account(body.account) : undefined;
+    const result = await payments.creditBankDeposit({
+      assetId: asset.assetId,
+      bankTxId: body.bankTxId,
+      amount: body.amount,
+      ...(body.reference ? { reference: body.reference } : {}),
+      ...(operatorAccount ? { account: operatorAccount } : {}),
+      ...(body.currency ? { currency: body.currency } : {}),
+      ...(body.valueDate ? { valueDate: body.valueDate } : {}),
+      ...(body.senderName ? { senderName: body.senderName } : {}),
+      ...(body.statementHash ? { statementHash: body.statementHash } : {}),
+    });
+    return result;
+  });
+
+  app.post('/payment-intents', async (request) => {
+    const payments = requirePayments();
+    const body = (request.body ?? {}) as OperationBody;
+    const asset = requireAsset(body.assetId);
+    const account = requireL1Account(body.account);
+    if (!body.amount?.trim()) throw new HttpError(400, 'amount is required');
+    if (!body.method?.trim()) throw new HttpError(400, 'method is required');
+    return payments.createPaymentIntent({
+      assetId: asset.assetId,
+      account,
+      amount: body.amount,
+      method: body.method,
+      ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
+      ...(body.returnUrl ? { returnUrl: body.returnUrl } : {}),
+      ...(body.cancelUrl ? { cancelUrl: body.cancelUrl } : {}),
+    });
+  });
+
+  app.get('/payment-intents/:id', async (request) => {
+    const payments = requirePayments();
+    const { id } = request.params as { id: string };
+    return payments.getPaymentIntent(id);
+  });
+
+  app.post('/payment-intents/:id/settle', async (request) => {
+    requireBankAuthority(request.headers);
+    const payments = requirePayments();
+    const { id } = request.params as { id: string };
+    return payments.settleDelayed(id);
+  });
+
+  app.get('/payment-methods', async (request) => {
+    const payments = requirePayments();
+    const query = request.query as { assetId?: string };
+    const asset = requireAsset(query.assetId);
+    return { methods: await payments.paymentMethods(asset.assetId) };
+  });
+
+  app.post('/webhooks/stripe', async (request, reply) => {
+    const payments = requirePayments();
+    const raw = (request as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.from('');
+    const result = await payments.handleWebhook(
+      'stripe',
+      raw,
+      request.headers as Record<string, string | undefined>,
+    );
+    return reply.status(200).send(result);
+  });
+
+  app.post('/webhooks/paypal', async (request, reply) => {
+    const payments = requirePayments();
+    const raw = (request as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.from('');
+    const result = await payments.handleWebhook(
+      'paypal',
+      raw,
+      request.headers as Record<string, string | undefined>,
+    );
+    return reply.status(200).send(result);
+  });
 
   app.get('/bridge/status', async (request) => {
     const query = request.query as { assetId?: string };

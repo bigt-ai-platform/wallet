@@ -21,6 +21,9 @@ import type {
   StaleClaimRecovery, Store, TransferReserveResult,
 } from './store.js';
 import { hasRecordedPayout } from './store.js';
+import type {
+  BankDepositRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
+} from './payments/types.js';
 
 interface OperationRow {
   id: string;
@@ -122,6 +125,110 @@ function toOperation(row: OperationRow): Operation {
     ...(row.error ? { error: row.error } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+interface DepositIntentRow {
+  reference: string;
+  asset_id: string;
+  account: string;
+  status: DepositIntentRecord['status'];
+  created_at: Date;
+  expires_at: Date | null;
+}
+
+function toDepositIntent(row: DepositIntentRow): DepositIntentRecord {
+  return {
+    reference: row.reference,
+    assetId: row.asset_id,
+    account: row.account,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+    ...(row.expires_at ? { expiresAt: row.expires_at.toISOString() } : {}),
+  };
+}
+
+interface BankDepositRow {
+  id: string;
+  asset_id: string;
+  bank_tx_id: string;
+  reference: string | null;
+  account: string | null;
+  amount_raw: string;
+  currency: 'USD';
+  value_date: Date | null;
+  sender_name: string | null;
+  statement_hash: string | null;
+  status: BankDepositRecord['status'];
+  operation_id: string | null;
+  created_at: Date;
+}
+
+function toBankDeposit(row: BankDepositRow): BankDepositRecord {
+  return {
+    id: row.id,
+    assetId: row.asset_id,
+    bankTxId: row.bank_tx_id,
+    ...(row.reference ? { reference: row.reference } : {}),
+    ...(row.account ? { account: row.account } : {}),
+    amountRaw: row.amount_raw,
+    currency: row.currency,
+    ...(row.value_date ? { valueDate: row.value_date.toISOString().slice(0, 10) } : {}),
+    ...(row.sender_name ? { senderName: row.sender_name } : {}),
+    ...(row.statement_hash ? { statementHash: row.statement_hash } : {}),
+    status: row.status,
+    ...(row.operation_id ? { operationId: row.operation_id } : {}),
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+interface PaymentIntentRow {
+  id: string;
+  account: string;
+  asset_id: string;
+  provider: PaymentIntentRecord['provider'];
+  method: PaymentIntentRecord['method'];
+  amount_raw: string;
+  fee_raw: string;
+  net_raw: string;
+  currency: 'USD';
+  status: PaymentIntentRecord['status'];
+  provider_intent_id: string | null;
+  provider_charge_id: string | null;
+  checkout_url: string | null;
+  idempotency_key: string | null;
+  instant: boolean;
+  metadata: Record<string, string> | null;
+  operation_id: string | null;
+  created_at: Date;
+  updated_at: Date;
+  expires_at: Date | null;
+  error: string | null;
+}
+
+function toPaymentIntent(row: PaymentIntentRow): PaymentIntentRecord {
+  return {
+    id: row.id,
+    account: row.account,
+    assetId: row.asset_id,
+    provider: row.provider,
+    method: row.method,
+    amountRaw: row.amount_raw,
+    feeRaw: row.fee_raw,
+    netRaw: row.net_raw,
+    currency: row.currency,
+    status: row.status,
+    ...(row.provider_intent_id ? { providerIntentId: row.provider_intent_id } : {}),
+    ...(row.provider_charge_id ? { providerChargeId: row.provider_charge_id } : {}),
+    ...(row.checkout_url ? { checkoutUrl: row.checkout_url } : {}),
+    ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
+    instant: row.instant,
+    ...(row.metadata ? { metadata: row.metadata } : {}),
+    ...(row.operation_id ? { operationId: row.operation_id } : {}),
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    ...(row.expires_at ? { expiresAt: row.expires_at.toISOString() } : {}),
+    ...(row.error ? { error: row.error } : {}),
   };
 }
 
@@ -638,6 +745,368 @@ export class PgStore implements Store {
       }
       await client.query('COMMIT');
       return true;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async createDepositIntent(record: DepositIntentRecord): Promise<DepositIntentRecord> {
+    await this.pool.query(
+      `INSERT INTO deposit_intents (reference, asset_id, account, status, created_at, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT DO NOTHING`,
+      [
+        record.reference, record.assetId, record.account, record.status,
+        record.createdAt, record.expiresAt ?? null,
+      ],
+    );
+    // The partial unique index on the open (asset, account) row makes a
+    // concurrent create collapse to the winner.
+    const res = await this.pool.query<DepositIntentRow>(
+      `SELECT reference, asset_id, account, status, created_at, expires_at
+         FROM deposit_intents
+        WHERE asset_id = $1 AND account = $2 AND status = 'open'
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [record.assetId, record.account],
+    );
+    return res.rows[0] ? toDepositIntent(res.rows[0]) : record;
+  }
+
+  async getDepositIntent(reference: string): Promise<DepositIntentRecord | undefined> {
+    const res = await this.pool.query<DepositIntentRow>(
+      `SELECT reference, asset_id, account, status, created_at, expires_at
+         FROM deposit_intents WHERE reference = $1`,
+      [reference],
+    );
+    return res.rows[0] ? toDepositIntent(res.rows[0]) : undefined;
+  }
+
+  async markDepositIntentUsed(reference: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE deposit_intents SET status = 'used' WHERE reference = $1 AND status = 'open'`,
+      [reference],
+    );
+  }
+
+  async putBankDeposit(record: BankDepositRecord): Promise<boolean> {
+    const res = await this.pool.query(
+      `INSERT INTO bank_deposits
+         (id, asset_id, bank_tx_id, reference, account, amount_raw, currency,
+          value_date, sender_name, statement_hash, status, operation_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       ON CONFLICT (asset_id, bank_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        record.id, record.assetId, record.bankTxId, record.reference ?? null,
+        record.account ?? null, record.amountRaw, record.currency,
+        record.valueDate ?? null, record.senderName ?? null,
+        record.statementHash ?? null, record.status, record.operationId ?? null,
+        record.createdAt,
+      ],
+    );
+    return res.rowCount === 1;
+  }
+
+  async getBankDeposit(assetId: string, bankTxId: string): Promise<BankDepositRecord | undefined> {
+    const res = await this.pool.query<BankDepositRow>(
+      `SELECT id, asset_id, bank_tx_id, reference, account, amount_raw, currency,
+              value_date, sender_name, statement_hash, status, operation_id, created_at
+         FROM bank_deposits
+        WHERE asset_id = $1 AND bank_tx_id = $2`,
+      [assetId, bankTxId],
+    );
+    return res.rows[0] ? toBankDeposit(res.rows[0]) : undefined;
+  }
+
+  async creditBankDeposit(
+    record: BankDepositRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Lock the bank row first. An `unmatched` line may be promoted by the
+      // operator; a credited/rejected line is terminal. The operation must be
+      // inserted BEFORE `bank_deposits.operation_id` is written (FK).
+      const existing = await client.query<{ status: BankDepositRecord['status'] }>(
+        `SELECT status FROM bank_deposits
+          WHERE asset_id = $1 AND bank_tx_id = $2
+          FOR UPDATE`,
+        [record.assetId, record.bankTxId],
+      );
+      const status = existing.rows[0]?.status;
+      if (status === 'credited' || status === 'rejected') {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      const inserted = await client.query(
+        `INSERT INTO operations (${OPERATION_COLUMNS})
+         VALUES ${OPERATION_VALUES}
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        operationParams(op),
+      );
+      if (inserted.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      let bank;
+      if (status === 'unmatched' || status === 'matched') {
+        bank = await client.query(
+          `UPDATE bank_deposits
+              SET status = 'credited', operation_id = $3, account = $4, reference = $5,
+                  amount_raw = $6, currency = $7, value_date = $8, sender_name = $9,
+                  statement_hash = $10
+            WHERE asset_id = $1 AND bank_tx_id = $2
+            RETURNING id`,
+          [
+            record.assetId, record.bankTxId, op.id, record.account ?? null,
+            record.reference ?? null, record.amountRaw, record.currency,
+            record.valueDate ?? null, record.senderName ?? null,
+            record.statementHash ?? null,
+          ],
+        );
+      } else {
+        bank = await client.query(
+          `INSERT INTO bank_deposits
+             (id, asset_id, bank_tx_id, reference, account, amount_raw, currency,
+              value_date, sender_name, statement_hash, status, operation_id, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'credited',$11,$12)
+           ON CONFLICT (asset_id, bank_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            record.id, record.assetId, record.bankTxId, record.reference ?? null,
+            record.account ?? null, record.amountRaw, record.currency,
+            record.valueDate ?? null, record.senderName ?? null,
+            record.statementHash ?? null, op.id, record.createdAt,
+          ],
+        );
+      }
+      if (bank.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      await client.query(
+        `INSERT INTO reserves (asset_id, reserve_raw, supply_raw, dust_raw, updated_at)
+         VALUES ($1,$2,0,$3,now())
+         ON CONFLICT (asset_id) DO UPDATE SET
+           reserve_raw = reserves.reserve_raw + EXCLUDED.reserve_raw,
+           dust_raw = reserves.dust_raw + EXCLUDED.dust_raw,
+           updated_at = now()`,
+        [delta.assetId, delta.reserveDeltaRaw.toString(), delta.dustDeltaRaw.toString()],
+      );
+      if (record.reference) {
+        await client.query(
+          `UPDATE deposit_intents SET status = 'used'
+            WHERE reference = $1 AND status = 'open'`,
+          [record.reference],
+        );
+      }
+      await client.query('COMMIT');
+      return 'credited';
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async createPaymentIntent(
+    record: PaymentIntentRecord,
+  ): Promise<{ record: PaymentIntentRecord; created: boolean }> {
+    if (record.idempotencyKey) {
+      const existing = await this.pool.query<PaymentIntentRow>(
+        `SELECT * FROM payment_intents
+          WHERE account = $1 AND asset_id = $2 AND idempotency_key = $3`,
+        [record.account, record.assetId, record.idempotencyKey],
+      );
+      if (existing.rows[0]) return { record: toPaymentIntent(existing.rows[0]), created: false };
+    }
+    const inserted = await this.pool.query<PaymentIntentRow>(
+      `INSERT INTO payment_intents
+         (id, account, asset_id, provider, method, amount_raw, fee_raw, net_raw,
+          currency, status, provider_intent_id, provider_charge_id, checkout_url,
+          idempotency_key, instant, metadata, operation_id, created_at, updated_at,
+          expires_at, error)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+       ON CONFLICT (id) DO NOTHING
+       RETURNING *`,
+      [
+        record.id, record.account, record.assetId, record.provider, record.method,
+        record.amountRaw, record.feeRaw, record.netRaw, record.currency, record.status,
+        record.providerIntentId ?? null, record.providerChargeId ?? null,
+        record.checkoutUrl ?? null, record.idempotencyKey ?? null, record.instant,
+        JSON.stringify(record.metadata ?? {}), record.operationId ?? null,
+        record.createdAt, record.updatedAt, record.expiresAt ?? null, record.error ?? null,
+      ],
+    );
+    if (inserted.rows[0]) return { record: toPaymentIntent(inserted.rows[0]), created: true };
+    const existing = await this.pool.query<PaymentIntentRow>(
+      `SELECT * FROM payment_intents WHERE id = $1`, [record.id],
+    );
+    return { record: toPaymentIntent(existing.rows[0]!), created: false };
+  }
+
+  async getPaymentIntent(id: string): Promise<PaymentIntentRecord | undefined> {
+    const res = await this.pool.query<PaymentIntentRow>(
+      `SELECT * FROM payment_intents WHERE id = $1`, [id],
+    );
+    return res.rows[0] ? toPaymentIntent(res.rows[0]) : undefined;
+  }
+
+  async findPaymentIntentByProvider(
+    provider: PaymentIntentRecord['provider'],
+    providerIntentId: string,
+  ): Promise<PaymentIntentRecord | undefined> {
+    const res = await this.pool.query<PaymentIntentRow>(
+      `SELECT * FROM payment_intents
+        WHERE provider = $1
+          AND (provider_intent_id = $2 OR provider_charge_id = $2)
+        LIMIT 1`,
+      [provider, providerIntentId],
+    );
+    return res.rows[0] ? toPaymentIntent(res.rows[0]) : undefined;
+  }
+
+  async savePaymentIntent(record: PaymentIntentRecord): Promise<void> {
+    await this.pool.query(
+      `UPDATE payment_intents SET
+         status = $2,
+         provider_intent_id = $3,
+         provider_charge_id = $4,
+         checkout_url = $5,
+         metadata = $6,
+         operation_id = $7,
+         updated_at = $8,
+         expires_at = $9,
+         error = $10
+       WHERE id = $1`,
+      [
+        record.id, record.status, record.providerIntentId ?? null,
+        record.providerChargeId ?? null, record.checkoutUrl ?? null,
+        JSON.stringify(record.metadata ?? {}), record.operationId ?? null,
+        record.updatedAt, record.expiresAt ?? null, record.error ?? null,
+      ],
+    );
+  }
+
+  async recordPaymentEvent(event: PaymentEventRecord): Promise<boolean> {
+    const res = await this.pool.query(
+      `INSERT INTO payment_events
+         (provider, provider_event_id, event_type, payload, signature_ok, received_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (provider, provider_event_id) DO NOTHING
+       RETURNING id`,
+      [
+        event.provider, event.providerEventId, event.eventType,
+        JSON.stringify(event.payload), event.signatureOk, event.receivedAt,
+      ],
+    );
+    return res.rowCount === 1;
+  }
+
+  async getPaymentEvent(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | undefined> {
+    const res = await this.pool.query<{
+      provider: PaymentEventRecord['provider'];
+      provider_event_id: string;
+      event_type: string;
+      payload: unknown;
+      signature_ok: boolean;
+      received_at: Date;
+      processed_at: Date | null;
+      error: string | null;
+    }>(
+      `SELECT provider, provider_event_id, event_type, payload, signature_ok,
+              received_at, processed_at, error
+         FROM payment_events
+        WHERE provider = $1 AND provider_event_id = $2`,
+      [provider, providerEventId],
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    return {
+      provider: row.provider,
+      providerEventId: row.provider_event_id,
+      eventType: row.event_type,
+      payload: row.payload,
+      signatureOk: row.signature_ok,
+      receivedAt: row.received_at.toISOString(),
+      ...(row.processed_at ? { processedAt: row.processed_at.toISOString() } : {}),
+      ...(row.error ? { error: row.error } : {}),
+    };
+  }
+
+  async markPaymentEventProcessed(
+    provider: PaymentEventRecord['provider'],
+    providerEventId: string,
+    error?: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE payment_events
+          SET processed_at = now(), error = $3
+        WHERE provider = $1 AND provider_event_id = $2`,
+      [provider, providerEventId, error ?? null],
+    );
+  }
+
+  async creditPaymentDeposit(
+    record: PaymentIntentRecord,
+    op: Operation,
+    delta: ReserveDelta,
+  ): Promise<'credited' | 'duplicate'> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const current = await client.query<{ status: PaymentIntentRecord['status']; operation_id: string | null }>(
+        `SELECT status, operation_id FROM payment_intents WHERE id = $1 FOR UPDATE`,
+        [record.id],
+      );
+      const row = current.rows[0];
+      if (!row) throw new Error(`unknown payment intent: ${record.id}`);
+      if (row.status === 'succeeded' && row.operation_id) {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      const inserted = await client.query(
+        `INSERT INTO operations (${OPERATION_COLUMNS})
+         VALUES ${OPERATION_VALUES}
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        operationParams(op),
+      );
+      if (inserted.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      await client.query(
+        `INSERT INTO reserves (asset_id, reserve_raw, supply_raw, dust_raw, updated_at)
+         VALUES ($1,$2,0,$3,now())
+         ON CONFLICT (asset_id) DO UPDATE SET
+           reserve_raw = reserves.reserve_raw + EXCLUDED.reserve_raw,
+           dust_raw = reserves.dust_raw + EXCLUDED.dust_raw,
+           updated_at = now()`,
+        [delta.assetId, delta.reserveDeltaRaw.toString(), delta.dustDeltaRaw.toString()],
+      );
+      await client.query(
+        `UPDATE payment_intents SET
+           status = 'succeeded',
+           operation_id = $2,
+           provider_charge_id = COALESCE($3, provider_charge_id),
+           updated_at = $4
+         WHERE id = $1`,
+        [record.id, op.id, record.providerChargeId ?? null, record.updatedAt],
+      );
+      await client.query('COMMIT');
+      return 'credited';
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
