@@ -71,6 +71,62 @@ describe('EVM bridge probes', () => {
 });
 
 describe('EVM deposit scanning with per-user addresses', () => {
+  it('scans an explicit USDC rail on a bank asset and credits the same asset', async () => {
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    const usd: AssetConfig = {
+      assetId: 'usd',
+      symbol: 'USD',
+      depositKind: 'bank',
+      depositSources: [
+        { kind: 'bank' },
+        { kind: 'evm', contract: USDC, depositAddressMode: 'per-user', label: 'USDC (Ethereum)' },
+      ],
+      externalDecimals: 6,
+      l1Decimals: 6,
+      maxSupplyRaw: 10n ** 18n,
+      maxMintRaw: 10n ** 12n,
+      enabled: true,
+    };
+    const bodies: Array<{ method: string; params: Array<{ address?: string }> }> = [];
+    const scan = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [usd],
+      depositAddresses: async () => [{ address: USER, account: 'l1-user' }],
+      fetchImpl: (async (_url: string, init: { body?: string }) => {
+        const body = JSON.parse(init.body ?? '{}') as { method: string; params: Array<{ address?: string }> };
+        bodies.push(body);
+        return {
+          ok: true,
+          json: async () => ({
+            result: [{
+              ...log(USER, EXCHANGE, 100_000_000n, '0xAAA'),
+              address: USDC,
+            }],
+          }),
+        };
+      }) as unknown as typeof fetch,
+    });
+    const observations = await scan.deposits(16);
+    expect(bodies[0]!.params[0]!.address).toBe(USDC);
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      assetId: 'usd',
+      account: 'l1-user',
+      externalRaw: '100000000',
+    });
+    // A log from any other contract is never credited to the USD rail.
+    const wrong = new EvmChainClient({
+      rpcUrl: 'http://rpc.test',
+      assets: [usd],
+      depositAddresses: async () => [{ address: USER, account: 'l1-user' }],
+      fetchImpl: (async () => ({
+        ok: true,
+        json: async () => ({ result: [log(USER, EXCHANGE, 1n, '0xBBB')] }),
+      })) as unknown as typeof fetch,
+    });
+    expect(await wrong.deposits(16)).toEqual([]);
+  });
+
   it('attributes a transfer by the allocated address, not the sender', async () => {
     const observations = await client([log(USER, EXCHANGE, 100_000_000n, '0xAAA')]).deposits(16);
     expect(observations).toHaveLength(1);

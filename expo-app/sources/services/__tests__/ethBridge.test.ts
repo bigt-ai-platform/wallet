@@ -125,6 +125,32 @@ describe('USDT bridge settings', () => {
     vi.unstubAllGlobals();
   });
 
+  it('returns the ERC-20 rail contract and chain when the issuer names one', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example';
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        address: '0x52908400098527886e0f7030069857d2e4169ee7',
+        contract: USDC.toLowerCase(),
+        chain: 'ethereum',
+        label: 'USDC (Ethereum)',
+      }),
+    })));
+    await expect(getDepositAddress('l1-account', 'usd')).resolves.toMatchObject({
+      contract: USDC,
+      chain: 'ethereum',
+      label: 'USDC (Ethereum)',
+    });
+    // A malformed contract must not be shown as the token to send.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ address: '0x52908400098527886E0F7030069857D2E4169EE7', contract: '0x1234' }),
+    })));
+    await expect(getDepositAddress('l1-account', 'usd')).rejects.toThrow(/invalid token contract/);
+    vi.unstubAllGlobals();
+  });
+
   it('surfaces the issuer reason when no deposit address can be handed out', async () => {
     mocks.defaults.apiUrl = 'https://issuer.example';
     vi.stubGlobal('fetch', vi.fn(async () => ({

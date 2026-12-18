@@ -22,7 +22,7 @@
 
 import Fastify, { type FastifyInstance } from 'fastify';
 import { Address, MainNetParams, PQAddress, TestParams } from 'bigt-ai-ts';
-import { DEFAULT_ASSETS, findAssetConfig, type AssetConfig } from './config.js';
+import { DEFAULT_ASSETS, evmDepositSources, findAssetConfig, type AssetConfig } from './config.js';
 import {
   canMint,
   chainKey,
@@ -562,7 +562,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       if (!asset) throw new HttpError(404, `unknown or disabled asset: ${id}`);
       return asset;
     }
-    const asset = pool.find((a) => a.depositKind === 'evm') ?? pool[0];
+    const asset = pool.find((a) => evmDepositSources(a).length > 0)
+      ?? pool.find((a) => a.depositKind === 'evm')
+      ?? pool[0];
     if (!asset) throw new HttpError(404, 'no asset is configured for deposits');
     return asset;
   }
@@ -820,7 +822,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       // transfer), and in per-user mode the configured `depositAddress` is
       // unused. Publishing either would invite a client to send funds into
       // unattributable custody.
-      const publishDepositAddress = !!a.depositAddress && a.depositKind !== 'evm';
+      const evmSources = evmDepositSources(a);
+      const publishDepositAddress = !!a.depositAddress
+        && a.depositKind !== 'evm' && evmSources.length === 0;
       // A wrap payment target is published only while a wrap can actually be
       // admitted. Leaving the custody address visible during a pause or before
       // the minter is wired invites an L1 BIG transfer the issuer will refuse
@@ -831,6 +835,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         symbol: a.symbol,
         decimals: a.l1Decimals,
         depositKind: a.depositKind,
+        ...(a.depositSources
+          ? {
+            depositSources: a.depositSources.map((source) => (
+              source.kind === 'evm'
+                ? {
+                  kind: 'evm' as const,
+                  chain: 'ethereum',
+                  contract: source.contract,
+                  depositAddressMode: source.depositAddressMode,
+                  ...(source.label ? { label: source.label } : {}),
+                }
+                : { kind: source.kind }
+            )),
+          }
+          : {}),
         ...(a.depositInstructions ? { depositInstructions: a.depositInstructions } : {}),
         ...(publishDepositAddress ? { depositAddress: a.depositAddress } : {}),
         ...(a.depositAddressMode ? { depositAddressMode: a.depositAddressMode } : {}),
@@ -1027,9 +1046,17 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       }
     }
     const memo = asset.depositMemo ? { memo: asset.depositMemo } : {};
+    const evmSources = evmDepositSources(asset);
+    const source = evmSources[0];
+    // An asset can carry both a bank rail and an ERC-20 rail (e.g. USD-X via
+    // bank USD or USDC on Ethereum). The EVM rail's address model wins when it
+    // exists; legacy top-level fields apply otherwise.
+    const perUser = source
+      ? source.depositAddressMode === 'per-user'
+      : (asset.depositAddressMode ?? 'static') === 'per-user';
 
-    if ((asset.depositAddressMode ?? 'static') === 'per-user') {
-      const xpub = asset.depositXpub ?? options.depositXpub;
+    if (perUser) {
+      const xpub = source?.depositXpub ?? asset.depositXpub ?? options.depositXpub;
       if (!xpub) {
         throw new HttpError(503, 'per-user deposit addresses are not configured: set DEPOSIT_XPUB');
       }
@@ -1038,11 +1065,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           store,
           asset,
           xpub,
-          path: asset.depositXpubPath ?? options.depositXpubPath ?? '0',
-          chain: asset.depositKind === 'evm' ? 'ethereum' : asset.assetId,
+          path: source?.depositXpubPath ?? asset.depositXpubPath ?? options.depositXpubPath ?? '0',
+          chain: evmSources.length > 0 || asset.depositKind === 'evm' ? 'ethereum' : asset.assetId,
           now,
         }, account);
-        return { address: displayAddress(record.address), ...memo };
+        return {
+          address: displayAddress(record.address),
+          ...(source
+            ? {
+              chain: 'ethereum',
+              contract: source.contract,
+              ...(source.label ? { label: source.label } : {}),
+            }
+            : {}),
+          ...memo,
+        };
       } catch (error) {
         throw new HttpError(
           503,
@@ -1051,14 +1088,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       }
     }
 
-    const address = asset.depositAddress ?? asset.custodyAddress;
+    const address = source?.depositAddress ?? source?.custodyAddress
+      ?? asset.depositAddress ?? asset.custodyAddress;
     if (!address) throw new HttpError(404, `no deposit address configured for ${asset.assetId}`);
     // A shared ERC-20 address has no memo, so a transfer to it cannot say which
     // L1 account it belongs to: attributing it by sender credits an exchange
     // hot wallet (or an address that cannot be paid on L1 at all). Refuse to
     // hand out an address whose deposits we cannot credit, instead of losing
     // them in custody.
-    if (asset.depositKind === 'evm') {
+    if (evmSources.length > 0 || asset.depositKind === 'evm') {
       throw new HttpError(
         503,
         `static EVM deposits are not creditable for ${asset.assetId}: `

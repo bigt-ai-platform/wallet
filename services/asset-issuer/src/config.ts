@@ -16,6 +16,81 @@ import { Address, MainNetParams, TestParams } from 'bigt-ai-ts';
 /** How value enters custody for this asset. */
 export type DepositKind = 'bank' | 'vault' | 'evm' | 'l1';
 
+/**
+ * One explicit EVM/ERC-20 deposit source on an asset.
+ *
+ * An ERC-20 transfer carries no memo, so attribution is the **destination
+ * address**: `depositAddressMode: 'per-user'` is required. The same asset can
+ * have a bank rail plus one or more ERC-20 rails (for example USD-X funded by
+ * bank USD or by USDC on Ethereum); every source credits the same reserve and
+ * mints the same L1 token.
+ */
+export interface EvmDepositSource {
+  kind: 'evm';
+  /** ERC-20 contract to watch (20-byte hex). Pin the chain's canonical token. */
+  contract: string;
+  depositAddressMode: 'per-user' | 'static';
+  /** Display label for the rail, e.g. `USDC (Ethereum)`. */
+  label?: string;
+  /** Shared destination for `static` (not creditable without mapAccount). */
+  depositAddress?: string;
+  /** Sweep/omnibus address for per-user deposits of this ERC-20. */
+  custodyAddress?: string;
+  /** Override the service-level `DEPOSIT_XPUB` for this rail. */
+  depositXpub?: string;
+  depositXpubPath?: string;
+}
+
+/** Non-EVM deposit rail marker (details live in the bank/vault runbook). */
+export interface NonEvmDepositSource {
+  kind: Exclude<DepositKind, 'evm'>;
+}
+
+export type DepositSource = EvmDepositSource | NonEvmDepositSource;
+
+/** EVM source with the asset-level legacy fields folded in. */
+export interface ResolvedEvmSource {
+  contract: string;
+  depositAddressMode: 'per-user' | 'static';
+  label?: string;
+  depositAddress?: string;
+  custodyAddress?: string;
+  depositXpub?: string;
+  depositXpubPath?: string;
+}
+
+/**
+ * EVM sources for an asset. Explicit `depositSources` win; otherwise the
+ * legacy single-rail fields (`depositKind: 'evm'` + `contract`) are used so
+ * existing configurations keep working unchanged.
+ */
+export function evmDepositSources(asset: AssetConfig): ResolvedEvmSource[] {
+  if (asset.depositSources) {
+    return asset.depositSources
+      .filter((source): source is EvmDepositSource => source.kind === 'evm')
+      .map((source) => ({
+        contract: source.contract,
+        depositAddressMode: source.depositAddressMode,
+        ...(source.label ? { label: source.label } : {}),
+        ...(source.depositAddress ? { depositAddress: source.depositAddress } : {}),
+        ...(source.custodyAddress ? { custodyAddress: source.custodyAddress } : {}),
+        ...(source.depositXpub ? { depositXpub: source.depositXpub } : {}),
+        ...(source.depositXpubPath ? { depositXpubPath: source.depositXpubPath } : {}),
+      }));
+  }
+  if (asset.depositKind === 'evm' && asset.contract) {
+    return [{
+      contract: asset.contract,
+      depositAddressMode: asset.depositAddressMode ?? 'static',
+      ...(asset.depositAddress ? { depositAddress: asset.depositAddress } : {}),
+      ...(asset.custodyAddress ? { custodyAddress: asset.custodyAddress } : {}),
+      ...(asset.depositXpub ? { depositXpub: asset.depositXpub } : {}),
+      ...(asset.depositXpubPath ? { depositXpubPath: asset.depositXpubPath } : {}),
+    }];
+  }
+  return [];
+}
+
 /** Base58check L1 address on either network (the issuer is network-agnostic here). */
 function isL1Address(value: string): boolean {
   for (const params of [new MainNetParams(), new TestParams()]) {
@@ -68,6 +143,12 @@ export interface AssetConfig {
   symbol: string;
   /** Funding rail the wallet must show for a deposit. */
   depositKind: DepositKind;
+  /**
+   * Additional/alternative funding rails for the same asset (e.g. bank USD +
+   * USDC on Ethereum). When present it is the full source list for intake;
+   * `depositKind` stays the primary UI rail.
+   */
+  depositSources?: DepositSource[];
   /** Free-text funding instructions (bank account, vault, custody address). */
   depositInstructions?: string;
   /** For `depositKind: 'evm'`: the custody address to send to. */
@@ -173,10 +254,17 @@ export function assetsFromEnv(raw: string | undefined): AssetConfig[] {
       throw new Error(`ASSETS_JSON ${entry.assetId}: enabled must be a boolean`);
     }
     const bridge = entry.bridge ? parseBridge(entry.assetId, entry) : undefined;
+    const depositSources = entry.depositSources
+      ? parseDepositSources(entry.assetId, entry)
+      : undefined;
+    if (bridge && depositSources) {
+      throw new Error(`ASSETS_JSON ${entry.assetId}: bridge assets cannot also set depositSources`);
+    }
     return {
       assetId: entry.assetId,
       symbol: entry.symbol ?? entry.assetId.toUpperCase(),
       depositKind: entry.depositKind ?? 'bank',
+      ...(depositSources ? { depositSources } : {}),
       ...(entry.depositInstructions ? { depositInstructions: entry.depositInstructions } : {}),
       ...(entry.depositAddress ? { depositAddress: entry.depositAddress } : {}),
       ...(entry.depositMemo ? { depositMemo: entry.depositMemo } : {}),
@@ -198,6 +286,64 @@ export function assetsFromEnv(raw: string | undefined): AssetConfig[] {
       ...(bridge ? { bridge } : {}),
     };
   });
+}
+
+/** Validate an explicit deposit-source list. */
+function parseDepositSources(
+  assetId: string,
+  entry: Partial<AssetConfig>,
+): DepositSource[] {
+  const raw = entry.depositSources as unknown;
+  if (!Array.isArray(raw)) {
+    throw new Error(`ASSETS_JSON ${assetId}: depositSources must be an array`);
+  }
+  const out: DepositSource[] = [];
+  const seenContracts = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      throw new Error(`ASSETS_JSON ${assetId}: depositSources entries must be objects`);
+    }
+    const source = item as Record<string, unknown>;
+    const kind = source.kind;
+    if (kind === 'bank' || kind === 'vault' || kind === 'l1') {
+      out.push({ kind });
+      continue;
+    }
+    if (kind !== 'evm') {
+      throw new Error(`ASSETS_JSON ${assetId}: unknown depositSources kind`);
+    }
+    const contract = typeof source.contract === 'string' ? source.contract.trim() : '';
+    if (!/^0x[0-9a-fA-F]{40}$/.test(contract)) {
+      throw new Error(`ASSETS_JSON ${assetId}: evm deposit source needs a 20-byte contract address`);
+    }
+    if (seenContracts.has(contract.toLowerCase())) {
+      throw new Error(`ASSETS_JSON ${assetId}: duplicate evm deposit contract ${contract}`);
+    }
+    seenContracts.add(contract.toLowerCase());
+    if (source.depositAddressMode !== 'per-user') {
+      // ERC-20 has no memo: a shared address cannot attribute an exchange
+      // withdrawal, so an explicit source must allocate a per-user address.
+      throw new Error(
+        `ASSETS_JSON ${assetId}: evm deposit source requires depositAddressMode "per-user"`,
+      );
+    }
+    if (source.custodyAddress !== undefined
+      && (typeof source.custodyAddress !== 'string'
+        || !/^0x[0-9a-fA-F]{40}$/.test(source.custodyAddress))) {
+      throw new Error(`ASSETS_JSON ${assetId}: evm source custodyAddress must be a 20-byte address`);
+    }
+    const parsed: EvmDepositSource = {
+      kind: 'evm',
+      contract,
+      depositAddressMode: 'per-user',
+      ...(typeof source.label === 'string' && source.label.trim() ? { label: source.label.trim() } : {}),
+      ...(typeof source.custodyAddress === 'string' ? { custodyAddress: source.custodyAddress } : {}),
+      ...(typeof source.depositXpub === 'string' ? { depositXpub: source.depositXpub } : {}),
+      ...(typeof source.depositXpubPath === 'string' ? { depositXpubPath: source.depositXpubPath } : {}),
+    };
+    out.push(parsed);
+  }
+  return out;
 }
 
 function parsePositiveRaw(assetId: string, name: string, value: unknown): bigint {

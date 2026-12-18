@@ -42,7 +42,7 @@ import { getEthChain } from '@/services/ethRpc';
 import { formatUnits, parseUnits, shortAddress, toUnitString } from '@/lib/eth/units';
 import { isAddress, requireAddress, sameAddress, toChecksumAddress } from '@/lib/eth/address';
 import { planWithdrawScan } from '@/lib/eth/scan';
-import { DEPOSIT_ASSETS, findDepositAsset, type DepositNetwork } from '@/lib/depositAssets';
+import { DEPOSIT_ASSETS, findDepositAsset, issuerAssetIdFor, type DepositNetwork } from '@/lib/depositAssets';
 import { MONO_FONT } from '@/constants/fonts';
 
 /**
@@ -228,8 +228,19 @@ export default function DepositScreen() {
         setTargetErrorKind('config');
         return;
       }
-      const next = await getDepositAddress(publicInfo.address, coin.toLowerCase());
+      const next = await getDepositAddress(publicInfo.address, issuerAssetIdFor(coin));
       if (generation !== targetRequest.current) return;
+      // The wallet pins the ERC-20 contract it shows (USDC on Ethereum); if the
+      // issuer watches a different contract/chain for this rail, the deposit
+      // would never be credited. Refuse to display the address.
+      if (next?.contract && network.tokenAddress
+        && !sameAddress(next.contract, network.tokenAddress)) {
+        setTarget(null);
+        setTargetKey('');
+        setTargetError(t('deposit.notConfigured'));
+        setTargetErrorKind('config');
+        return;
+      }
       setTarget(next);
       setTargetKey(next ? requestKey : '');
       if (!next) {
@@ -348,7 +359,7 @@ export default function DepositScreen() {
     let remote: BridgeDeposit[] = [];
     try {
       if (publicInfo?.address) {
-        remote = await getBridgeDeposits(publicInfo.address, coin.toLowerCase());
+        remote = await getBridgeDeposits(publicInfo.address, issuerAssetIdFor(coin));
       }
       if (generation !== historyRequest.current) return;
       setHistoryIncomplete(false);

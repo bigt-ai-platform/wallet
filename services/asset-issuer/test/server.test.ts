@@ -520,6 +520,43 @@ describe('deposit page endpoints', () => {
     expect(item).not.toHaveProperty('depositAddress');
   });
 
+  it('serves a per-user address for an EVM rail on a bank asset', async () => {
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    const usd: AssetConfig = {
+      assetId: 'usd',
+      symbol: 'USD',
+      depositKind: 'bank',
+      depositInstructions: 'Bank transfer to the segregated USD reserve',
+      referencePrefix: 'USD',
+      depositSources: [
+        { kind: 'bank' },
+        { kind: 'evm', contract: USDC, depositAddressMode: 'per-user', label: 'USDC (Ethereum)' },
+      ],
+      externalDecimals: 6,
+      l1Decimals: 6,
+      maxSupplyRaw: 10n ** 18n,
+      maxMintRaw: 10n ** 12n,
+      enabled: true,
+    };
+    await rebuild({ store, assets: [usd], depositXpub: XPUB, defaultDepositAssetId: 'usd' });
+
+    const res = await app.inject({ method: 'GET', url: `/deposit-address?account=${L1_A}&assetId=usd` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { address: string; contract: string; chain: string; label: string };
+    expect(body.address).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    expect(body).toMatchObject({ contract: USDC, chain: 'ethereum', label: 'USDC (Ethereum)' });
+    expect(await store.findAccountByDepositAddress('usd', body.address)).toBe(L1_A);
+
+    const assets = await app.inject({ method: 'GET', url: '/assets' });
+    const item = (assets.json() as { items: Array<Record<string, unknown>> }).items[0];
+    expect(item.depositSources).toEqual([
+      { kind: 'bank' },
+      { kind: 'evm', chain: 'ethereum', contract: USDC, depositAddressMode: 'per-user', label: 'USDC (Ethereum)' },
+    ]);
+    // The per-user address is handed out only by /deposit-address.
+    expect(item).not.toHaveProperty('depositAddress');
+  });
+
   it('refuses to allocate a deposit address to an invalid L1 beneficiary', async () => {
     await rebuild({ store, assets: [usdt()], depositXpub: XPUB, defaultDepositAssetId: 'usdt' });
     const res = await app.inject({ method: 'GET', url: '/deposit-address?account=not-an-address' });

@@ -30,6 +30,8 @@ export interface DepositAsset {
   /** Display symbol on both sides. */
   coin: string;
   name: string;
+  /** Issuer asset id to call (`/deposit-address`, `/deposits`); defaults to the lowercase coin. */
+  issuerAssetId?: string;
   networks: DepositNetwork[];
 }
 
@@ -75,7 +77,30 @@ export const DEPOSIT_ASSETS: DepositAsset[] = [
       },
     ],
   },
+  {
+    coin: 'USDC',
+    name: 'USD Coin',
+    // ERC-20 USDC funds USD-X (id `usd`) on L1-order: the issuer credits 1:1
+    // USDC into the USD reserve and mints USD-X to the same L1 account.
+    issuerAssetId: 'usd',
+    networks: [
+      {
+        id: 'ethereum',
+        name: 'Ethereum (ERC-20)',
+        chain: 'mainnet',
+        tokenAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+        decimals: 6,
+        explorer: 'https://etherscan.io',
+        confirmations: 12,
+      },
+    ],
+  },
 ];
+
+/** Issuer asset id a coin deposits into (e.g. USDC -> `usd`). */
+export function issuerAssetIdFor(coin: string): string {
+  return findDepositAsset(coin)?.issuerAssetId ?? coin.trim().toLowerCase();
+}
 
 export function findDepositAsset(coin: string): DepositAsset | undefined {
   return DEPOSIT_ASSETS.find((a) => a.coin === coin);

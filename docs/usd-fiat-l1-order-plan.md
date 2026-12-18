@@ -48,6 +48,14 @@ charged back, a bank wire cannot. Instant minting is therefore backed by a
   minting.
 - Wallet deposit method picker and status.
 - KYC/fraud/chargeback controls required to make instant minting safe.
+- Optional direct **USDC (ERC-20) rail**: a second funding source on the same
+  `usd` asset (`depositSources`), so a user can send USDC on Ethereum to a
+  per-user issuer address (for example fiat USD -> Binance -> USDC -> withdraw
+  ERC-20). The watcher credits the USD reserve 1:1 and mints USD-X; the pinned
+  contract is part of issuer config, and per-user addresses attribute
+  exchange-origin withdrawals. The reserve is then USDC-backed as well as bank
+  USD-backed, which the attestation must disclose. Config example:
+  `deploy/env.issuer.example` (`depositSources`).
 
 ### Out of scope
 

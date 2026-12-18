@@ -180,4 +180,40 @@ describe('EVM sweeper', () => {
     await expect(run({ assets: [bridgeAsset], assetId: 'big' }))
       .rejects.toThrow(/bridge asset.*unwrap custody/);
   });
+
+  it('sweeps an explicit EVM rail on a bank asset into its source omnibus', async () => {
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    const usd: AssetConfig = {
+      assetId: 'usd',
+      symbol: 'USD',
+      depositKind: 'bank',
+      depositSources: [
+        { kind: 'bank' },
+        {
+          kind: 'evm', contract: USDC, depositAddressMode: 'per-user',
+          label: 'USDC (Ethereum)', custodyAddress: OMNIBUS,
+        },
+      ],
+      externalDecimals: 6,
+      l1Decimals: 6,
+      maxSupplyRaw: 10n ** 18n,
+      maxMintRaw: 10n ** 12n,
+      enabled: true,
+    };
+    await store.putDepositAddress({
+      assetId: 'usd',
+      account: 'l1-usd',
+      address: deriveDepositAddress(XPUB, '', 5).toLowerCase(),
+      addressIndex: 5,
+      chain: 'ethereum',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const result = await run({ assets: [usd], assetId: 'usd' });
+    expect(result.assets).toHaveLength(1);
+    expect(result.assets[0]).toMatchObject({ assetId: 'usd', contract: USDC, omnibus: OMNIBUS });
+    expect(result.assets[0]!.jobs).toHaveLength(1);
+    const balanceCall = bodies.find((b) => b.method === 'eth_call');
+    expect((balanceCall?.params[0] as { to?: string } | undefined)?.to).toBe(USDC);
+  });
 });

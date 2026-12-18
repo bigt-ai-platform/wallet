@@ -18,7 +18,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { AssetConfig } from './config.js';
+import { evmDepositSources, type AssetConfig } from './config.js';
 import { isFinalized, isEvmTransactionHash, fromL1Amount, type ExternalPayoutStatus, type Operation } from './domain.js';
 import {
   ScanBudgetExceededError,
@@ -40,6 +40,8 @@ export interface DepositAddressEntry {
 /** One `eth_getLogs` unit in the ordered watch plan. */
 interface DepositBatchUnit {
   asset: AssetConfig;
+  /** Pinned ERC-20 contract this unit scans (one per EVM deposit source). */
+  contract?: string;
   byAddress: Map<string, string>;
   addresses: string[];
 }
@@ -220,10 +222,11 @@ export class EvmChainClient implements ChainClient {
         continue;
       }
       checkBudget();
-      const { asset, byAddress, addresses: batch } = units[index]!;
+      const { asset, contract, byAddress, addresses: batch } = units[index]!;
+      if (!contract) continue;
       const topic = batch.length === 1 ? padAddress(batch[0]!) : batch.map((address) => padAddress(address));
       const logs = await this.rpc<RawLog[] | null>('eth_getLogs', [{
-        address: asset.contract,
+        address: contract,
         fromBlock: toHex(fromBlock),
         toBlock: toHex(end),
         topics: [TRANSFER_TOPIC, null, topic],
@@ -237,7 +240,7 @@ export class EvmChainClient implements ChainClient {
       }
       const batchObservations: DepositObservation[] = [];
       for (const log of logs) {
-        const observation = this.toObservation(asset, log, byAddress);
+        const observation = this.toObservation(asset, log, byAddress, contract);
         if (observation) batchObservations.push(observation);
       }
       if (options.onObservations) await options.onObservations(batchObservations);
@@ -255,24 +258,31 @@ export class EvmChainClient implements ChainClient {
   private async buildUnits(checkBudget: () => void): Promise<DepositBatchUnit[]> {
     const units: DepositBatchUnit[] = [];
     for (const asset of this.assets) {
-      checkBudget();
-      if (!asset.enabled || !asset.contract) continue;
+      if (!asset.enabled) continue;
+      for (const source of evmDepositSources(asset)) {
+        checkBudget();
+        // Attribution: a per-user address maps to its L1 account; the shared
+        // custody address (if configured) falls back to `mapAccount(from)`.
+        const allocated = await this.depositAddresses(asset);
+        checkBudget();
+        const byAddress = new Map<string, string>();
+        for (const entry of allocated) byAddress.set(entry.address.toLowerCase(), entry.account);
 
-      // Attribution: a per-user address maps to its L1 account; the shared
-      // custody address (if configured) falls back to `mapAccount(from)`.
-      const allocated = await this.depositAddresses(asset);
-      checkBudget();
-      const byAddress = new Map<string, string>();
-      for (const entry of allocated) byAddress.set(entry.address.toLowerCase(), entry.account);
+        const watch = new Set<string>(byAddress.keys());
+        if (source.custodyAddress) watch.add(source.custodyAddress.toLowerCase());
+        if (source.depositAddress) watch.add(source.depositAddress.toLowerCase());
+        if (watch.size === 0) continue;
 
-      const watch = new Set<string>(byAddress.keys());
-      if (asset.custodyAddress) watch.add(asset.custodyAddress.toLowerCase());
-      if (watch.size === 0) continue;
-
-      // Stable order keeps the plan deterministic within a window.
-      const addresses = [...watch].sort();
-      for (let offset = 0; offset < addresses.length; offset += this.addressBatch) {
-        units.push({ asset, byAddress, addresses: addresses.slice(offset, offset + this.addressBatch) });
+        // Stable order keeps the plan deterministic within a window.
+        const addresses = [...watch].sort();
+        for (let offset = 0; offset < addresses.length; offset += this.addressBatch) {
+          units.push({
+            asset,
+            contract: source.contract,
+            byAddress,
+            addresses: addresses.slice(offset, offset + this.addressBatch),
+          });
+        }
       }
     }
     return units;
@@ -285,7 +295,7 @@ export class EvmChainClient implements ChainClient {
   private mergeNewUnits(base: DepositBatchUnit[], current: DepositBatchUnit[]): DepositBatchUnit[] {
     const known = new Set<string>();
     const key = (unit: DepositBatchUnit, address: string) =>
-      `${unit.asset.assetId}:${(unit.asset.contract ?? '').toLowerCase()}:${address}`;
+      `${unit.asset.assetId}:${(unit.contract ?? '').toLowerCase()}:${address}`;
     for (const unit of base) {
       for (const address of unit.addresses) known.add(key(unit, address));
     }
@@ -294,7 +304,7 @@ export class EvmChainClient implements ChainClient {
       const fresh = unit.addresses.filter((address) => !known.has(key(unit, address)));
       if (fresh.length === 0) continue;
       for (const address of fresh) known.add(key(unit, address));
-      appended.push({ asset: unit.asset, byAddress: unit.byAddress, addresses: fresh });
+      appended.push({ asset: unit.asset, contract: unit.contract, byAddress: unit.byAddress, addresses: fresh });
     }
     return appended.length > 0 ? [...base, ...appended] : base;
   }
@@ -305,7 +315,7 @@ export class EvmChainClient implements ChainClient {
       version: 1,
       units: units.map((unit) => ({
         assetId: unit.asset.assetId,
-        contract: unit.asset.contract ?? null,
+        contract: unit.contract ?? null,
         entries: unit.addresses.map((address) => [address, unit.byAddress.get(address) ?? null]),
       })),
     };
@@ -324,7 +334,9 @@ export class EvmChainClient implements ChainClient {
         }
         const contract = typeof stored.contract === 'string' ? stored.contract : undefined;
         const asset = this.assets.find((candidate) => candidate.assetId === stored.assetId
-          && (candidate.contract ?? '').toLowerCase() === (contract ?? '').toLowerCase())
+          && evmDepositSources(candidate).some((source) => (
+            source.contract.toLowerCase() === (contract ?? '').toLowerCase()
+          )))
           ?? {
             assetId: stored.assetId,
             symbol: stored.assetId.toUpperCase(),
@@ -344,7 +356,7 @@ export class EvmChainClient implements ChainClient {
           addresses.push(address);
           if (typeof entry[1] === 'string') byAddress.set(address, entry[1]);
         }
-        if (addresses.length > 0) units.push({ asset, byAddress, addresses });
+        if (addresses.length > 0) units.push({ asset, contract, byAddress, addresses });
       }
       return units;
     } catch {
@@ -359,7 +371,7 @@ export class EvmChainClient implements ChainClient {
       addressBatch: this.addressBatch,
       units: units.map((unit) => ({
         assetId: unit.asset.assetId,
-        contract: unit.asset.contract ?? null,
+        contract: unit.contract ?? null,
         addresses: unit.addresses,
       })),
     })).digest('hex');
@@ -377,8 +389,9 @@ export class EvmChainClient implements ChainClient {
    * block must be finalized.
    */
   async verifyDeposit(operation: Operation, asset: AssetConfig): Promise<boolean> {
-    if (!operation.ref || !asset.contract) return false;
-    if (operation.ref.chain !== this.chain) return false;
+    if (!operation.ref || operation.ref.chain !== this.chain) return false;
+    const sources = evmDepositSources(asset);
+    if (sources.length === 0) return false;
 
     const receipt = await this.rpc<RawReceipt | null>('eth_getTransactionReceipt', [operation.ref.txHash]);
     if (!receipt || receipt.status !== '0x1' || !receipt.blockNumber) return false;
@@ -386,28 +399,32 @@ export class EvmChainClient implements ChainClient {
     const blockNumber = Number.parseInt(receipt.blockNumber, 16);
     if (!isFinalized(await this.finalizedBlock(this.chain), blockNumber)) return false;
 
-    const log = (receipt.logs ?? []).find((candidate) => (
-      candidate.address?.toLowerCase() === asset.contract!.toLowerCase()
-      && candidate.topics?.[0]?.toLowerCase() === TRANSFER_TOPIC
-      && Number.parseInt(candidate.logIndex, 16) === operation.ref!.logIndex
-    ));
-    if (!log || !log.topics || log.topics.length < 3) return false;
-
-    const from = unpadAddress(log.topics[1]!);
-    const to = unpadAddress(log.topics[2]!);
-    if (!from || !to) return false;
-    // A bridge wrap mints the ERC-20 to an address that may itself be a
-    // per-user deposit address. A mint is not an unwrap deposit: counting it
-    // would pay the same value out on L1 a second time.
-    if (asset.bridge && from === ZERO_ADDRESS) return false;
-    if (BigInt(log.data).toString() !== operation.amountRaw) return false;
-
     const byAddress = new Map<string, string>();
     for (const entry of await this.depositAddresses(asset)) {
       byAddress.set(entry.address.toLowerCase(), entry.account);
     }
-    const account = byAddress.get(to.toLowerCase()) ?? this.mapAccount(from, asset);
-    return account === operation.account;
+
+    for (const source of sources) {
+      const log = (receipt.logs ?? []).find((candidate) => (
+        candidate.address?.toLowerCase() === source.contract.toLowerCase()
+        && candidate.topics?.[0]?.toLowerCase() === TRANSFER_TOPIC
+        && Number.parseInt(candidate.logIndex, 16) === operation.ref!.logIndex
+      ));
+      if (!log || !log.topics || log.topics.length < 3) continue;
+
+      const from = unpadAddress(log.topics[1]!);
+      const to = unpadAddress(log.topics[2]!);
+      if (!from || !to) return false;
+      // A bridge wrap mints the ERC-20 to an address that may itself be a
+      // per-user deposit address. A mint is not an unwrap deposit: counting it
+      // would pay the same value out on L1 a second time.
+      if (asset.bridge && from === ZERO_ADDRESS) return false;
+      if (BigInt(log.data).toString() !== operation.amountRaw) return false;
+
+      const account = byAddress.get(to.toLowerCase()) ?? this.mapAccount(from, asset);
+      return account === operation.account;
+    }
+    return false;
   }
 
   /**
@@ -465,9 +482,11 @@ export class EvmChainClient implements ChainClient {
     asset: AssetConfig,
     log: RawLog,
     byAddress: Map<string, string>,
+    contract?: string,
   ): DepositObservation | undefined {
     if (!log.topics || log.topics.length < 3) return undefined;
     if (log.topics[0]!.toLowerCase() !== TRANSFER_TOPIC) return undefined;
+    if (contract && log.address?.toLowerCase() !== contract.toLowerCase()) return undefined;
     const from = unpadAddress(log.topics[1]!);
     const to = unpadAddress(log.topics[2]!);
     if (!from || !to) return undefined;

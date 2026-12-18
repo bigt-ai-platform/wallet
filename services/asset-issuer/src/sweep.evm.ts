@@ -11,7 +11,7 @@
  * leaves a lower balance, and the next run plans only what remains.
  */
 
-import type { AssetConfig } from './config.js';
+import { evmDepositSources, type AssetConfig } from './config.js';
 import type { Store } from './store.js';
 import {
   bytesToHex,
@@ -61,6 +61,8 @@ export interface SweepFailureView {
 
 export interface SweepAssetResult {
   assetId: string;
+  /** Pinned ERC-20 contract that was swept (one result per EVM source). */
+  contract?: string;
   omnibus: string;
   maxFeePerGasWei: string;
   jobs: SweepJobView[];
@@ -126,8 +128,9 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
   }
 
   const selected = options.assets
-    .filter((asset) => asset.enabled && asset.depositAddressMode === 'per-user' && !!asset.contract)
-    .filter((asset) => !asset.bridge)
+    .filter((asset) => asset.enabled && !asset.bridge)
+    .filter((asset) => evmDepositSources(asset)
+      .some((source) => source.depositAddressMode === 'per-user'))
     .filter((asset) => !options.assetId || asset.assetId.toLowerCase() === options.assetId.toLowerCase());
 
   if (options.assetId && selected.length === 0) {
@@ -152,13 +155,18 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
   const results: SweepAssetResult[] = [];
 
   for (const asset of selected) {
-    const omnibus = asset.custodyAddress;
+    const sources = evmDepositSources(asset)
+      .filter((source) => source.depositAddressMode === 'per-user');
+    for (const source of sources) {
+    const omnibus = source.custodyAddress ?? asset.custodyAddress;
     if (!omnibus) throw new Error(`asset ${asset.assetId} has no custodyAddress to sweep into`);
+    const contract = source.contract;
 
     const allocations = await options.store.listDepositAddresses(asset.assetId);
     if (allocations.length === 0) {
       results.push({
         assetId: asset.assetId,
+        contract,
         omnibus,
         maxFeePerGasWei: maxFeePerGas.toString(),
         jobs: [],
@@ -176,7 +184,7 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
     for (const allocation of allocations) {
       try {
         const tokenBalanceRaw = hexToBigInt(await rpc.call<string>('eth_call', [{
-          to: asset.contract,
+          to: contract,
           data: balanceOfData(allocation.address),
         }, 'latest']));
         const nativeBalanceWei = hexToBigInt(await rpc.call<string>('eth_getBalance', [allocation.address, 'latest']));
@@ -185,7 +193,7 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
         try {
           const estimated = hexToBigInt(await rpc.call<string>('eth_estimateGas', [{
             from: allocation.address,
-            to: asset.contract,
+            to: contract,
             data: bytesToHex(erc20TransferData(omnibus, tokenBalanceRaw > 0n ? tokenBalanceRaw : 1n)),
           }]));
           // 20% headroom, like the wallet's transfer builder.
@@ -233,7 +241,7 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
             maxPriorityFeePerGas: tip.toString(),
             maxFeePerGas: maxFeePerGas.toString(),
             gasLimit: job.gasLimit.toString(),
-            to: asset.contract as string,
+            to: contract,
             data: bytesToHex(erc20TransferData(omnibus, job.amountRaw)),
           });
           if (signed.signer.toLowerCase() !== job.address.toLowerCase()) {
@@ -256,6 +264,7 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
 
     results.push({
       assetId: asset.assetId,
+      contract,
       omnibus,
       maxFeePerGasWei: maxFeePerGas.toString(),
       jobs: plan.jobs.map((job) => ({
@@ -268,6 +277,7 @@ export async function runSweep(options: SweepRunOptions): Promise<SweepRunResult
       sent,
       failed,
     });
+    }
   }
 
   return { live: options.live, assets: results };

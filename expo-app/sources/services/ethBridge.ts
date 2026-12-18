@@ -78,6 +78,12 @@ export interface DepositAddress {
   address: string;
   /** Present only when the issuer uses a shared address + memo. */
   memo?: string;
+  /** ERC-20 contract the issuer watches for this rail (optional, per-user rails). */
+  contract?: string;
+  /** Chain label the issuer attributes the rail to (e.g. `ethereum`). */
+  chain?: string;
+  /** Human label of the issuer rail (e.g. `USDC (Ethereum)`). */
+  label?: string;
   /** Where the address came from, for the UI hint. */
   source: 'api' | 'static';
 }
@@ -188,7 +194,9 @@ export async function getDepositAddress(
       }
       throw new IssuerHttpError(res.status, detail || `Deposit address API HTTP ${res.status}`);
     }
-    const body = (await res.json()) as { address?: string; memo?: string };
+    const body = (await res.json()) as {
+      address?: string; memo?: string; contract?: string; chain?: string; label?: string;
+    };
     if (body.address) {
       // Validate (and normalize to EIP-55) before the caller can render it as
       // a QR/copy target. A poisoned or malformed allocation must fail here,
@@ -199,7 +207,22 @@ export async function getDepositAddress(
       } catch {
         throw new IssuerResponseError('Deposit address API returned an invalid address');
       }
-      return { address, memo: body.memo || undefined, source: 'api' };
+      let contract: string | undefined;
+      if (body.contract !== undefined) {
+        try {
+          contract = requireAddress(body.contract);
+        } catch {
+          throw new IssuerResponseError('Deposit address API returned an invalid token contract');
+        }
+      }
+      return {
+        address,
+        memo: body.memo || undefined,
+        ...(contract ? { contract } : {}),
+        ...(typeof body.chain === 'string' && body.chain ? { chain: body.chain } : {}),
+        ...(typeof body.label === 'string' && body.label ? { label: body.label } : {}),
+        source: 'api',
+      };
     }
     return null;
   }
