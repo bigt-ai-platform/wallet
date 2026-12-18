@@ -40,7 +40,6 @@ interface AssetSpec {
 }
 
 const ASSETS: AssetSpec[] = [
-  { symbol: "HKD", seed: 0x30, tokentype: TokenType.currency, assetClass: "stablecoin" },
   { symbol: "USD", seed: 0x31, tokentype: TokenType.currency, assetClass: "stablecoin" },
   { symbol: "GOLD", seed: 0x32, tokentype: TokenType.token, assetClass: "commodity" },
   { symbol: "ETH", seed: 0x33, tokentype: TokenType.token, assetClass: "wrapped" },
@@ -159,7 +158,7 @@ class ExternalAssetsChainTests extends RemoteTest {
    */
   async reissueAndVerify(): Promise<void> {
     const seed = 0x60 + (Date.now() % 0x1f);
-    const spec: AssetSpec = { symbol: "HKD", seed, tokentype: TokenType.currency, assetClass: "stablecoin" };
+    const spec: AssetSpec = { symbol: "USD", seed, tokentype: TokenType.currency, assetClass: "stablecoin" };
     const tokenid = this.keyFor(seed).getPublicKeyAsHex();
 
     await this.issue(spec, MINT_RAW);
@@ -207,7 +206,7 @@ describe.skipIf(!hasChain)("ExternalAssetsChain", () => {
     await tests.setUp();
   });
 
-  test("issues HKD/USD/GOLD/ETH on L1-order with 6 decimals", async () => {
+  test("issues USD/GOLD/ETH on L1-order with 6 decimals", async () => {
     await tests.issueAllAndVerify();
   }, 900000);
 

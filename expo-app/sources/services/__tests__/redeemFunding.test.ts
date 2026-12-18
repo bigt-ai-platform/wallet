@@ -50,7 +50,7 @@ describe('redemption funding memo', () => {
     expect(matchingPendingRedemptionFunding(ACCOUNT, 'usdt', '7000000', 'Mainnet')?.txHash).toBe('0xsecond');
     // A different account, asset, amount or network must send a fresh payment.
     expect(matchingPendingRedemptionFunding('someone-else', 'usdt', '5000000', 'Mainnet')).toBeNull();
-    expect(matchingPendingRedemptionFunding(ACCOUNT, 'hkd', '5000000', 'Mainnet')).toBeNull();
+    expect(matchingPendingRedemptionFunding(ACCOUNT, 'usd', '5000000', 'Mainnet')).toBeNull();
     expect(matchingPendingRedemptionFunding(ACCOUNT, 'usdt', '4000000', 'Mainnet')).toBeNull();
     expect(matchingPendingRedemptionFunding(ACCOUNT, 'usdt', '5000000', 'Test')).toBeNull();
 

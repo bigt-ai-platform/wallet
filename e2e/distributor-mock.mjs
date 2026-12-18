@@ -35,10 +35,9 @@ const arg = (name, fallback) => {
 
 const PORT = Number(arg('port', '8791'));
 const START_BALANCE = BigInt(arg('balance', '1000000000')); // 1000.000000
-const ASSETS = ['hkd', 'usd', 'gold', 'eth'];
+const ASSETS = ['usd', 'gold', 'eth'];
 // Funding rails travel with the listing, like the real service (`/assets`).
 const ASSET_META = {
-  hkd: { depositKind: 'bank', depositInstructions: 'Bank: 012-345-678 (segregated HKD reserve)', referencePrefix: 'HKD' },
   usd: { depositKind: 'bank', depositInstructions: 'Bank: 987-654-321 (segregated USD reserve)', referencePrefix: 'USD' },
   gold: { depositKind: 'vault', depositInstructions: 'Allocated-bar allocation at the vault', referencePrefix: 'GOLD' },
   eth: { depositKind: 'evm', depositAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },

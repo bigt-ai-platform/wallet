@@ -54,12 +54,12 @@ test.describe('external assets over the wire', () => {
     await page.goto('/');
     await gotoExternalAssets(page);
 
-    // 1000.000000 HKD seeded by the harness, rendered from the real query.
-    await expect(page.getByTestId('ext-balance-hkd')).toContainText('1,000', { timeout: 15000 });
+    // 1000.000000 USD seeded by the harness, rendered from the real query.
+    await expect(page.getByTestId('ext-balance-usd')).toContainText('1,000', { timeout: 15000 });
 
     // Rails come from the service config, not the bundle.
     await expect(page.getByTestId('ext-deposit')).toContainText('Bank transfer');
-    await expect(page.getByTestId('ext-deposit-ref')).toContainText('HKD-');
+    await expect(page.getByTestId('ext-deposit-ref')).toContainText('USD-');
 
     await page.getByTestId('ext-to').fill('wire-recipient');
     await page.getByTestId('ext-amount').fill('1.5');
@@ -69,7 +69,7 @@ test.describe('external assets over the wire', () => {
     // The real store persisted one operation and the statement was re-read.
     await expect(page.locator('[data-testid^="ext-row-"]')).toHaveCount(1);
     // The transfer debited the seeded balance.
-    await expect(page.getByTestId('ext-balance-hkd')).toContainText('998.5');
+    await expect(page.getByTestId('ext-balance-usd')).toContainText('998.5');
   });
 
   test('serves a solvency-clean health endpoint', async ({ request }) => {

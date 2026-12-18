@@ -24,7 +24,7 @@ const options = () => ({
 });
 
 const deposit = (over: Record<string, unknown> = {}) => ({
-  assetId: 'hkd',
+  assetId: 'usd',
   account: 'w1',
   externalRaw: '1500000',
   chain: 'ethereum',
@@ -51,10 +51,10 @@ describe('deposit watcher', () => {
     const op = await store.findOperationByKey('ethereum:0xabc:2');
     expect(op?.kind).toBe('deposit');
     expect(op?.status).toBe('pending');
-    // hkd is 6dp on both sides: 1.5 HKD
+    // usd is 6dp on both sides: 1.5 USD
     expect(op?.l1AmountRaw).toBe('1500000');
 
-    const reserve = await store.getReserve('hkd');
+    const reserve = await store.getReserve('usd');
     expect(reserve?.reserveRaw).toBe(1_500_000n);
     // no supply until the executor mints
     expect(reserve?.supplyRaw).toBe(0n);
@@ -63,7 +63,7 @@ describe('deposit watcher', () => {
   it('defers anything above the finalized block', async () => {
     deposits = [deposit({ blockNumber: 101 })];
     expect(await scanDeposits(options())).toEqual({ recorded: 0, skipped: 0, deferred: 1 });
-    expect(await store.getReserve('hkd')).toBeUndefined();
+    expect(await store.getReserve('usd')).toBeUndefined();
   });
 
   it('is idempotent on (chain, txHash, logIndex)', async () => {
@@ -71,7 +71,7 @@ describe('deposit watcher', () => {
     await scanDeposits(options());
     const second = await scanDeposits(options());
     expect(second).toEqual({ recorded: 0, skipped: 1, deferred: 0 });
-    expect((await store.getReserve('hkd'))?.reserveRaw).toBe(1_500_000n);
+    expect((await store.getReserve('usd'))?.reserveRaw).toBe(1_500_000n);
   });
 
   it('tracks dust when the external asset is finer than 6 decimals', async () => {

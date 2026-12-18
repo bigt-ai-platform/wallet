@@ -43,7 +43,7 @@ Actions:
            repo sync -> compose up -> Caddy vhost. Idempotent.
   p2p      P2P settlement engine: image -> secrets -> compose up ->
            /healthz -> Caddy /p2p/* route. Idempotent.
-  issuer   Asset issuer (USDT/HKD/GOLD): image -> secrets + schema ->
+  issuer   Asset issuer (USDT/USD/GOLD): image -> secrets + schema ->
            compose up -> /health -> Caddy /issuer/* route. Idempotent.
   caddy    (Re)write the Caddy vhost for the region only.
   status   Container (compose ps) + listening ports.

@@ -40,7 +40,7 @@ import {
 import { trackExternalOperation } from '@/services/externalOps';
 
 /**
- * External assets (HKDAP first) — tokens issued on another chain and held
+ * External assets (USD, GOLD, ETH, HKDAP) — tokens issued on another chain and held
  * through an authorised distributor.
  *
  * Deliberately **not** part of the L0↔L1 vault peg: there is no wrapped token,

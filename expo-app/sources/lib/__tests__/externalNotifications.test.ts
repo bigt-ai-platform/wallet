@@ -10,8 +10,8 @@ import {
 
 const op = (over: Partial<TrackedExternalOp> = {}): TrackedExternalOp => ({
   id: 'op1',
-  assetId: 'hkd',
-  symbol: 'HKD',
+  assetId: 'usd',
+  symbol: 'USD',
   amount: '10',
   status: 'pending',
   createdAt: 1000,

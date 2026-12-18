@@ -2,7 +2,7 @@
  * Order-book markets for the tradable external assets.
  *
  * The chain calls the quote token `orderBaseToken`. In this codebase that is
- * the **quote** (the right-hand side of `GOLD/HKD`), so `quote` below always
+ * the **quote** (the right-hand side of `GOLD/USD`), so `quote` below always
  * means "the base token the order is priced in".
  *
  * `NetworkParameters.getOrderPriceShift` returns **0** when the quote is `bc`
@@ -12,17 +12,18 @@
  * field is an unsigned 256-bit value (`1 .. 2^256-1`); helpers below make that
  * ceiling explicit instead of letting it overflow at runtime.
  *
- * Launch set: five fiat-quoted pairs plus the `bc` pairs (design §4.1). Depth
- * beats breadth — do not grow this by cartesian product.
+ * Launch set: the USD-quoted pairs plus the `bc` pairs (design §4.1). Depth
+ * beats breadth — do not grow this by cartesian product. HKD-X was dropped, so
+ * `usd` is the only fiat quote.
  */
 
 import { ORDER_MAX_RAW, orderPriceShift } from './tokenformat';
 
 /** Quote ids are external-asset ids, or `bc` for the native token. */
-export type QuoteId = 'hkd' | 'usd' | 'bc';
+export type QuoteId = 'usd' | 'bc';
 
 export interface MarketDefinition {
-  /** Stable key, e.g. `GOLDHKD`. */
+  /** Stable key, e.g. `GOLDUSD`. */
   id: string;
   /** External asset id being offered (`lib/externalAssets`). */
   asset: string;
@@ -37,14 +38,10 @@ export interface MarketDefinition {
 }
 
 export const MARKETS: MarketDefinition[] = [
-  { id: 'ETHHKD', asset: 'eth', quote: 'hkd', label: 'ETH/HKD', tick: '0.01', maxOrder: '1000' },
   { id: 'ETHUSD', asset: 'eth', quote: 'usd', label: 'ETH/USD', tick: '0.01', maxOrder: '1000' },
-  { id: 'GOLDHKD', asset: 'gold', quote: 'hkd', label: 'GOLD/HKD', tick: '0.01', maxOrder: '1000' },
   { id: 'GOLDUSD', asset: 'gold', quote: 'usd', label: 'GOLD/USD', tick: '0.01', maxOrder: '1000' },
-  { id: 'HKDUSD', asset: 'hkd', quote: 'usd', label: 'HKD/USD', tick: '0.000001', maxOrder: '1000000' },
   { id: 'ETHBC', asset: 'eth', quote: 'bc', label: 'ETH/BC', tick: '0.000001', maxOrder: '1000' },
   { id: 'GOLDBC', asset: 'gold', quote: 'bc', label: 'GOLD/BC', tick: '0.000001', maxOrder: '1000' },
-  { id: 'HKDBC', asset: 'hkd', quote: 'bc', label: 'HKD/BC', tick: '0.000001', maxOrder: '1000000' },
 ];
 
 /**

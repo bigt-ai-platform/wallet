@@ -17,13 +17,13 @@ describe('market definitions', () => {
   it('lists the launch set once, without duplicates', () => {
     const ids = MARKETS.map((m) => m.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toEqual(['ETHHKD', 'ETHUSD', 'GOLDHKD', 'GOLDUSD', 'HKDUSD', 'ETHBC', 'GOLDBC', 'HKDBC']);
+    expect(ids).toEqual(['ETHUSD', 'GOLDUSD', 'ETHBC', 'GOLDBC']);
   });
 
   it('only trades registered external assets', () => {
     for (const market of MARKETS) {
       expect(market.asset).toBe(market.asset.toLowerCase());
-      expect(['hkd', 'usd', 'bc']).toContain(market.quote);
+      expect(['usd', 'bc']).toContain(market.quote);
       expect(market.label).toContain('/');
     }
   });
@@ -35,16 +35,16 @@ describe('market definitions', () => {
   });
 
   it('resolves markets by id and by asset', () => {
-    expect(findMarket('goldhkd')?.label).toBe('GOLD/HKD');
+    expect(findMarket('goldusd')?.label).toBe('GOLD/USD');
     expect(findMarket('nope')).toBeUndefined();
-    expect(marketsFor('gold').map((m) => m.quote)).toEqual(['hkd', 'usd', 'bc']);
-    expect(defaultMarketFor('eth')?.id).toBe('ETHHKD');
+    expect(marketsFor('gold').map((m) => m.quote)).toEqual(['usd', 'bc']);
+    expect(defaultMarketFor('eth')?.id).toBe('ETHUSD');
     expect(defaultMarketFor('hkdap')).toBeUndefined();
   });
 
-  it('offers HKD and USD plus the legacy quotes for discovery', () => {
+  it('offers USD plus the legacy quotes for discovery', () => {
     const symbols = quoteSymbols();
-    expect(symbols).toContain('HKD');
+    expect(symbols).not.toContain('HKD');
     expect(symbols).toContain('USD');
     expect(symbols).toContain('USDT');
     expect(symbols).toContain('CNY');
@@ -56,7 +56,6 @@ describe('market definitions', () => {
 describe('order ceilings', () => {
   it('uses shift 0 for bc and 6 for every token quote', () => {
     expect(orderPriceDecimals(6, 'bc')).toBe(6);
-    expect(orderPriceDecimals(6, 'hkd')).toBe(12);
     expect(orderPriceDecimals(6, 'usd')).toBe(12);
   });
 
@@ -69,10 +68,10 @@ describe('order ceilings', () => {
     expect(maxDisplayAmount(6)).toBeGreaterThan(9_000_000_000_000n);
   });
 
-  it('keeps the price ceiling above a realistic ETH/HKD quote', () => {
-    const ceiling = maxDisplayPrice(6, 'hkd');
+  it('keeps the price ceiling above a realistic ETH/USD quote', () => {
+    const ceiling = maxDisplayPrice(6, 'usd');
     expect(ceiling).toBe(MAX_ORDER_RAW / 10n ** 12n);
-    expect(ceiling).toBeGreaterThan(30_000n); // ETH ~30k HKD is representable
+    expect(ceiling).toBeGreaterThan(30_000n); // ETH ~30k USD is representable
   });
 
   it('rejects raw values outside 1 .. 2^256-1', () => {

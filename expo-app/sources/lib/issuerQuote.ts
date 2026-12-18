@@ -27,7 +27,7 @@ export interface QuoteTokenRef {
  * not even when the issuer is unreachable, because that is exactly when an
  * impostor would look like the real thing.
  */
-export const ISSUER_BACKED_SYMBOLS = ['USDT', 'USD', 'HKD', 'GOLD'] as const;
+export const ISSUER_BACKED_SYMBOLS = ['USDT', 'USD', 'GOLD'] as const;
 
 export function isIssuerBackedSymbol(symbol: string, extra: readonly string[] = []): boolean {
   const want = symbol.trim().toUpperCase();

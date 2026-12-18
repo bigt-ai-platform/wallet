@@ -3,8 +3,9 @@
 **Status: implemented** — registry, distributor API adapter, screen, 12-locale
 strings and unit tests. No chain-side work, no bridge.
 
-> **Updated 2026-11-19.** The registry now carries the four tradable assets
-> (`HKD`, `USD`, `GOLD`, `ETH`) alongside HKDAP, which stays rail-only. Market
+> **Updated 2026-12-18.** The registry carries three tradable assets (`USD`,
+> `GOLD`, `ETH`) alongside HKDAP, which stays rail-only. HKD-X was dropped;
+> HKD is at most a bank funding rail converted to USD-X. Market
 > definitions live in `expo-app/sources/lib/markets.ts`, the issuer service in
 > `services/asset-issuer`. See
 > [`external-assets-order-trade.md`](./external-assets-order-trade.md) for the
@@ -126,12 +127,13 @@ a real distributor yet; when one exists, add a mock like
 - Direct-Ethereum custody for HKDAP (`plan/hkd.md` §7.2 "Direct Ethereum"),
   which would reuse `lib/eth` and add `custody: 'self'` + a contract address.
 - RedCoin (Track C, PSP API) — same registry shape, different adapter.
-- Native HKD on `L1-order` (Track B) — issued by us, not an external asset.
+- Native HKD on `L1-order` (Track B) — dropped; HKD is at most a bank rail
+  converted to USD-X. Not an external asset and not a token.
 
 ---
 
 **See also:** [`ethereum.md`](./ethereum.md) (self-custody ETH/ERC-20, EC keys),
 [`external-assets-order-trade.md`](./external-assets-order-trade.md) (plan:
-HKD, gold and ETH as tradable L1-order assets),
+USD, GOLD and ETH as tradable L1-order assets),
 [`external-assets-operations.md`](./external-assets-operations.md) (runbook)
 and [`assets-deposit-withdraw.md`](./assets-deposit-withdraw.md).

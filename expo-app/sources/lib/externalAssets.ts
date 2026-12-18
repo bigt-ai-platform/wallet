@@ -5,13 +5,16 @@
  * Two distinct roles, deliberately kept apart (design §1.1):
  *
  * - **Tradable** (`orderTrading.enabled`): a token on `L1-order` that the order
- *   book can escrow. Four of them — HKD, USD, GOLD and the custodial ETH token —
+ *   book can escrow. Three of them — USD, GOLD and the custodial ETH token —
  *   each backed 1:1 by its own reserve and all at **6 decimals** (one constant,
  *   shared by every market so a raw price has a single scale).
  * - **Rail only** (`orderTrading.enabled === false`): an external instrument we
  *   integrate but never wrap. HKDAP/PAXG/USDC live here — deposit/convert into
- *   one of the four, never an L1 token of their own. Wrapping a third-party
+ *   one of the three, never an L1 token of their own. Wrapping a third-party
  *   token would leave our supply unbacked the moment its issuer freezes us.
+ *
+ * HKD-X was dropped from the tradable set: USD is the single stablecoin quote,
+ * and HKD remains at most a bank funding rail converted into USD-X.
  *
  * Adding a tradable asset is a registry change plus an issuance ceremony; the
  * order book needs no code change (`getOrderPriceShift` already returns 6 for
@@ -103,31 +106,6 @@ const FIAT_COMPLIANCE: ExternalAssetCompliance = {
   mintRedeem: true,
 };
 
-/**
- * HKD-X — our HKD stablecoin on `L1-order`.
- *
- * Native issuance, 1:1 bank reserve, allowlist + pause. **Not HKDAP** and must
- * never be described as HKDAP-backed (design §3.1).
- */
-export const HKD: ExternalAsset = {
-  id: 'hkd',
-  symbol: 'HKD',
-  depositKind: 'bank',
-  name: 'HKD Stablecoin',
-  decimals: SIX_DECIMALS,
-  network: 'L1-order',
-  canonicalChain: 'l1-order',
-  issuer: 'Bigt-Ai (licensed entity)',
-  jurisdiction: 'HK',
-  custody: 'issuer',
-  destination: 'l1-address',
-  settlementFinality: 'l1-finalized',
-  wrapModel: 'native-issue',
-  compliance: FIAT_COMPLIANCE,
-  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'bc' },
-  note: 'Issued by us against a segregated HKD reserve. Not a token of any third party.',
-};
-
 /** USD-X — our USD stablecoin on `L1-order` (design §3.1). */
 export const USD: ExternalAsset = {
   id: 'usd',
@@ -144,7 +122,7 @@ export const USD: ExternalAsset = {
   settlementFinality: 'l1-finalized',
   wrapModel: 'native-issue',
   compliance: FIAT_COMPLIANCE,
-  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'hkd' },
+  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'bc' },
   note: 'A liability of this issuer, not USDC and not Tether.',
 };
 
@@ -175,7 +153,7 @@ export const GOLD: ExternalAsset = {
     freezeable: true,
     mintRedeem: true,
   },
-  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'hkd' },
+  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'usd' },
   note: '1 unit = 1 microgram of allocated gold. Physical redemption has a minimum.',
 };
 
@@ -210,7 +188,7 @@ export const ETH_TOKEN: ExternalAsset = {
     freezeable: true,
     mintRedeem: true,
   },
-  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'hkd' },
+  orderTrading: { enabled: true, decimals: SIX_DECIMALS, defaultQuote: 'usd' },
   note: 'Custodial claim on ETH held by the issuer. Redeemable only through the issuer.',
 };
 
@@ -243,18 +221,18 @@ export const HKDAP: ExternalAsset = {
     freezeable: true,
     mintRedeem: true,
   },
-  orderTrading: { enabled: false, decimals: SIX_DECIMALS, defaultQuote: 'hkd' },
+  orderTrading: { enabled: false, decimals: SIX_DECIMALS, defaultQuote: 'usd' },
   note: 'Institution-only. Not a token issued by this wallet and not the native HKD token.',
 };
 
 /** Every external asset the wallet can show. Tradable first. */
-export const EXTERNAL_ASSETS: ExternalAsset[] = [HKD, USD, GOLD, ETH_TOKEN, HKDAP];
+export const EXTERNAL_ASSETS: ExternalAsset[] = [USD, GOLD, ETH_TOKEN, HKDAP];
 
 export function listExternalAssets(): ExternalAsset[] {
   return EXTERNAL_ASSETS.slice();
 }
 
-/** The four assets that can be escrowed by the order book. */
+/** The three assets that can be escrowed by the order book. */
 export function tradableExternalAssets(): ExternalAsset[] {
   return EXTERNAL_ASSETS.filter((a) => a.orderTrading.enabled);
 }

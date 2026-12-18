@@ -1,4 +1,4 @@
-# Asset issuer stack — the service half of HKD/USD/GOLD/ETH issuance
+# Asset issuer stack — the service half of USD/GOLD/ETH issuance
 # (docs/external-assets-order-trade.md, docs/external-assets-operations.md).
 #
 # This stack owns its OWN Postgres. It must never point at a chain node's

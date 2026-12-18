@@ -77,13 +77,13 @@ curl -sf "http://127.0.0.1:${API_PORT}/health" >/dev/null 2>&1 || {
 }
 log "issuer healthy"
 
-info "seed holder balance (1,000 HKD) + reserve"
+info "seed holder balance (1,000 USD) + reserve"
 docker exec -i "$PG_NAME" psql -v ON_ERROR_STOP=1 -U asset_issuer -d asset_issuer >/dev/null <<SQL
 INSERT INTO holder_balances (asset_id, account, available_raw, pending_raw)
-VALUES ('hkd', '${ACCOUNT}', 1000000000, 0)
+VALUES ('usd', '${ACCOUNT}', 1000000000, 0)
 ON CONFLICT (asset_id, account) DO UPDATE SET available_raw = 1000000000, pending_raw = 0;
 INSERT INTO reserves (asset_id, reserve_raw, supply_raw, dust_raw)
-VALUES ('hkd', 1000000000, 1000000000, 0)
+VALUES ('usd', 1000000000, 1000000000, 0)
 ON CONFLICT (asset_id) DO UPDATE SET reserve_raw = 1000000000, supply_raw = 1000000000, dust_raw = 0;
 SQL
 curl -sf "http://127.0.0.1:${API_PORT}/balances?account=${ACCOUNT}" | grep -q 1000000000 \

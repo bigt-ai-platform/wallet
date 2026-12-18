@@ -76,7 +76,7 @@ wallet/
 ├── services/                 # standalone processes, never bundled into the app
 │   ├── p2p-engine/           #   P2P settlement engine (fastify + Postgres)
 │   ├── p2p-verify/           #   payment-verification worker (engine + device agent)
-│   └── asset-issuer/         #   HKD/USD/GOLD/ETH issuer: reserve ledger + distributor API
+│   └── asset-issuer/         #   USD/GOLD/ETH issuer: reserve ledger + distributor API
 ├── packages/bigt-ai-ts/    # TypeScript blockchain client (Java port)
 │   ├── src/                  # protocol, crypto (PQ/EC), wallet, scripts
 │   └── test/                 # core + remote integration tests

@@ -45,7 +45,7 @@ describe('account-bound HMAC', () => {
     path: '/transfers',
     account: 'wallet-1',
     timestamp: String(now),
-    body: { to: 'wallet-2', amount: '10', assetId: 'hkd', account: 'wallet-1' },
+    body: { to: 'wallet-2', amount: '10', assetId: 'usd', account: 'wallet-1' },
   };
 
   it('accepts a correctly signed request regardless of body key order', () => {
@@ -54,7 +54,7 @@ describe('account-bound HMAC', () => {
       account: 'wallet-1', timestamp: input.timestamp, signature,
     }, now)).not.toThrow();
 
-    const reordered = { body: { amount: '10', account: 'wallet-1', assetId: 'hkd', to: 'wallet-2' } };
+    const reordered = { body: { amount: '10', account: 'wallet-1', assetId: 'usd', to: 'wallet-2' } };
     expect(canonicalJson(reordered.body)).toBe(canonicalJson(input.body));
   });
 

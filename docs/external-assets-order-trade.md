@@ -1,10 +1,11 @@
-# Plan — HKD, USD, Gold and ETH as tradable assets on `L1-order`
+# Plan — USD, Gold and ETH as tradable assets on `L1-order`
 
-**Status: proposal.** No code yet beyond the external-asset framework in
-[`external-assets.md`](./external-assets.md).
+**Status: proposal, updated 2026-12-18.** HKD-X is dropped: USD-X is the single
+stablecoin on the book, and HKD remains at most a bank funding rail converted
+into USD-X (no HKD token, reserve ledger, licence or market pair).
 
-Goal: four assets that users can **deposit, withdraw and trade on the
-`L1-order` book** — HKD, USD, gold and ETH — without adding a bridge to L0 and
+Goal: three assets that users can **deposit, withdraw and trade on the
+`L1-order` book** — USD, gold and ETH — without adding a bridge to L0 and
 without touching L0 deployment behaviour.
 
 ---
@@ -23,13 +24,12 @@ question is not "how do we bridge Ethereum", it is:
 (`BaseDispatcherController:584-590`). Production `Layer0Params` removed that
 type, so **L0 cannot issue, L1 can**. That is the lever this plan uses.
 
-**Four** representations follow, all on `L1-order`, none on L0. This is a
-deliberate cap: four "fat" tokens, each our own liability, each with its own
+**Three** representations follow, all on `L1-order`, none on L0. This is a
+deliberate cap: three "fat" tokens, each our own liability, each with its own
 reserve ledger.
 
 | Asset | External source | On-`L1-order` representation | Who mints | Backing |
 |---|---|---|---|---|
-| **HKD** | HKD in a segregated bank account | `HKD-X`, native `TOKEN_CREATION`, 6 decimals | Us (issuer, M-of-N) | 1:1 HKD bank reserve + attestation |
 | **USD** | USD in a segregated bank account | `USD-X`, native `TOKEN_CREATION`, 6 decimals | Us (issuer, M-of-N) | 1:1 USD bank reserve + attestation |
 | **Gold** | Allocated gold at a vault/custodian | `GOLD`, native `TOKEN_CREATION`, 6 decimals | Us (issuer, M-of-N) | 1:1 allocated bars + audit |
 | **ETH** | ETH on Ethereum | `ETH` (custodial), **issuer-credited**, 6 decimals | Us (custodian, M-of-N) | 1:1 custodied ETH + proof of reserves |
@@ -39,10 +39,10 @@ reserve ledger.
 
 The simplification is this split, not "one token per instrument":
 
-- **Tradable set = the four tokens above.** Every market quotes against these,
+- **Tradable set = the three tokens above.** Every market quotes against these,
   and nothing else is listed. Deep books, one decimals constant, one formatter,
   one set of long/price-ceiling tests.
-- **Deposit rails = as many as we need.** A user can fund with bank HKD/USD,
+- **Deposit rails = as many as we need.** A user can fund with bank USD/HKD,
   ETH, allocated gold, or later USDC/PAXG/HKDAP. The rail converts into the
   matching tradable token at the treasury layer. Nothing is wrapped, so a
   third-party freeze can never strand an L1 token.
@@ -50,10 +50,12 @@ The simplification is this split, not "one token per instrument":
 This is the exchange model: one asset, many networks. It is what makes "add
 USDC" a config row instead of a token, a listing, a market and an app release.
 
-**No cross-backing.** HKD is backed by HKD, USD by USD, ETH by ETH, gold by
-allocated bars. Backing HKD with USD or gold would create FX/market risk,
-mismatched redemption expectations and likely a regulated activity. Four
-independent 1:1 ledgers is the only defensible structure.
+**No cross-backing.** USD is backed by USD, ETH by ETH, gold by allocated bars.
+Backing USD with gold would create FX/market risk, mismatched redemption
+expectations and likely a regulated activity. Independent 1:1 ledgers are the
+only defensible structure. HKD-X was dropped for the same simplicity: a bank
+HKD deposit converts to USD-X at the treasury, with no HKD token or second
+reserve ledger.
 
 `HKDAP` deliberately stays un-wrapped, and this is a **decided** point (see
 §9): it is not our asset, our `StablecoinPolicy` cannot control it, and a
@@ -84,15 +86,13 @@ Common: `tokenid` = the issuer public key (per `plan/hkd.md` §2.2),
 `signnumber` = M-of-N threshold, `tokenstop=false` while minting is open,
 metadata in `TokenKeyValues`.
 
-### 3.1 HKD-X (`HKD`) and USD-X (`USD`) — the two fiat tokens
-
-Identical shape, one reserve ledger each:
+### 3.1 USD-X (`USD`) — the fiat token
 
 ```text
 tokentype   currency
-decimals    6          (uniform across all four tokens — see below)
-keyvalues   asset.class=stablecoin, asset.currency=<HKD|USD>,
-            asset.jurisdiction=<HK|issuing entity>, asset.issuer=<licensed entity>,
+decimals    6          (uniform across all three tokens — see below)
+keyvalues   asset.class=stablecoin, asset.currency=USD,
+            asset.jurisdiction=<issuing entity>, asset.issuer=<licensed entity>,
             asset.decimals=6, asset.reserveAttestation=<latest>,
             asset.policyHash=<signed policy>
 policy      StablecoinPolicy: mode=ALLOWLIST, paused=false,
@@ -102,20 +102,22 @@ policy      StablecoinPolicy: mode=ALLOWLIST, paused=false,
 Mint = reissuance (`tokenindex=n+1`) on confirmed bank credit; redeem = burn +
 bank payout.
 
-**Why uniform 6 decimals.** One constant for all four tokens means one
+**Why uniform 6 decimals.** One constant for all three tokens means one
 formatter, one set of price-ceiling tests, and no per-asset rounding bugs. The
 `long` price ceiling is `9.22e18 / 10^(6+6)` ≈ 9.2M quote units per whole
 token, which covers ETH (~30k) and gold (~600/g) with room to spare, and the
-order-size ceiling is 9.2e12 units. Earlier drafts used 2 decimals for HKD;
-uniform 6 is simpler and avoids confusing HKD-X with HKDAP's 6.
+order-size ceiling is 9.2e12 units. Earlier drafts used 2 decimals for fiat;
+uniform 6 is simpler.
 
 **Naming.** `USD` bare is the same hazard as `ETH` (§3.3): our token is a
 liability of our entity, not USDC and not Tether. Display `USD · L1-order`,
-never just `USD`, and disclose the issuer. `HKD` carries the same rule for
-HKDAP — see §1.
+never just `USD`, and disclose the issuer.
 
-**Reserve independence.** Each token has its own bank account and attestation.
-No basket, no cross-collateralization (§1.1).
+**HKD.** There is no HKD token. A bank HKD deposit is a funding rail converted
+to USD-X; `HKDAP` stays rail-only (see §1).
+
+**Reserve independence.** USD, GOLD and ETH each have their own reserve account
+or custody, and its own attestation. No basket, no cross-collateralization (§1.1).
 
 ### 3.2 GOLD (`GOLD`) — our issuance, allocated backing
 
@@ -143,7 +145,7 @@ policy      StablecoinPolicy: mode=DENYLIST, pause on audit/insurance failure
   small bar at a spread); below it, cash settlement. Minimum, fee and settlement
   window are ours to set.
 - **Liquidity**: an order book with no quotes is a dead product — launch needs a
-  treasury desk quoting GOLD/HKD around spot or a signed market maker. This is a
+  treasury desk quoting GOLD/USD around spot or a signed market maker. This is a
   business commitment, not code.
 
 **Why our GOLD instead of a PAXG rail on the book.** The order book needs an L1
@@ -157,7 +159,7 @@ matters for credibility, not for order mechanics.
 **Recommended synthesis:** GOLD is the on-book asset; PAXG is an optional
 **deposit rail later** (user sends PAXG → we redeem with Paxos, allocate bars,
 mint GOLD). That gives PAXG holders an on-ramp without wrapping a third-party
-token and keeps a single HKD–gold order book.
+token and keeps a single USD–gold order book.
 
 ### 3.3 ETH token (`ETH`) — custodial, not native
 
@@ -238,7 +240,7 @@ One issuer config row per listing, one L1 token per listing:
 
 **Decimals rule.** `maxPrice = 9.22e18 / 10^(l1Decimals + 6)` (the `long`
 ceiling, §4.2). Default `l1Decimals = 6` → ~9.2M quote units per whole token,
-which covers WBTC (~600k HKD) but **not** an 8-decimal BTC at that price. Raise
+which covers WBTC (~600k USD) but **not** an 8-decimal BTC at that price. Raise
 to 8 only for low-priced assets that need sub-1e-6 precision. Converting 18 → 6
 leaves dust: the reserve ledger must track it and the redemption math must
 disclose the rounding.
@@ -287,23 +289,16 @@ pair), not a config change.
 returns **0 for `bc`** and **6 for every other base token**. So any new base
 token already works without a core change.
 
-Planned markets — **six at launch**, because depth beats breadth:
+Planned markets — **four at launch**, because depth beats breadth:
 
 | Pair | Base (quote) | Offer |
 |---|---|---|
-| ETH/HKD | HKD-X | ETH |
 | ETH/USD | USD-X | ETH |
-| GOLD/HKD | HKD-X | GOLD |
 | GOLD/USD | USD-X | GOLD |
-| HKD/USD | USD-X | HKD-X |
-| ETH/BC, GOLD/BC, HKD/BC | `bc` | respective token |
+| ETH/BC, GOLD/BC | `bc` | respective token |
 
-HKD/USD is an FX market, not a workaround: it lets a user move between the two
-quote currencies without leaving the chain, and it is the pair regulators will
-look at first.
-
-Legacy `USDT` and `CNY` quotes keep working untouched; they are not extended to
-new listings.
+HKD-X and the HKD markets were dropped; legacy `USDT` and `CNY` quotes keep
+working untouched, they are not extended to new listings.
 
 ### 4.2 The `long` ceiling — this dictates decimals
 
@@ -311,10 +306,10 @@ new listings.
 (`OrderOpenInfo`). Two ceilings:
 
 - **Order size** = `9.22e18 / 10^decimals`. At 18 decimals that is **9.22 ETH
-  per order** — unusable. At 6 decimals it is 9.2 million ETH. Hence all four
+  per order** — unusable. At 6 decimals it is 9.2 million ETH. Hence all three
   tokens at **6** (§3.1).
 - **Price** = `9.22e18 / 10^(offerDecimals + priceShift)`. At 6+6 = 12 the
-  ceiling is ~9.2 million quote units per token — comfortable for HKD quotes.
+  ceiling is ~9.2 million quote units per token — comfortable for USD quotes.
 
 Acceptance: a unit test with boundary vectors per pair (max amount, max price,
 overflow rejection) in both the wallet and a Java L1 test. Enforce caps in the
@@ -345,7 +340,7 @@ exists.
 1. Issuer tool: **done** — `helper/prod/assets/AssetIssueTool.java` +
    `helper/prod/asset-issue.sh` (create / sign / policy / show / preflight).
 2. Publish the initial `StablecoinPolicy` block per asset.
-3. Java test: create → sell → buy → match for `GOLD/HKD` and `ETH/HKD`,
+3. Java test: create → sell → buy → match for `GOLD/USD` and `ETH/USD`,
    asserting payouts and the price-shift vectors.
 4. **No changes to L0, `bigt-ai-bridge`, or `ServiceBaseOrder`.**
 
@@ -359,7 +354,7 @@ requires an L1-key signature **and** the L1 return (`l1TxHash`), see
 [`redeem-intent.md`](./redeem-intent.md).
 
 - **Deposit watchers**: Ethereum (`/ethindex` + `getIncomingDeposits`, wait for
-  `finalized`); bank/reserve confirmations for HKD and gold (manual or API).
+  `finalized`); bank/reserve confirmations for USD and gold (manual or API).
 - **Mint**: reissuance signed by the M-of-N issuance keys, idempotent on
   `(chain, txHash, logIndex)`.
 - **Redeem**: detect the L1 burn, release the external leg, same idempotency.
@@ -371,27 +366,27 @@ requires an L1-key signature **and** the L1 return (`l1TxHash`), see
 ### C. Wallet — `../wallet/expo-app`
 
 1. Extend `ExternalAsset` with an `orderTrading` block (`enabled`, `l1TokenId`,
-   `decimals`, `defaultQuote`, `wrapModel`) and add `HKD`, `USD`, `GOLD`, `ETH`
+   `decimals`, `defaultQuote`, `wrapModel`) and add `USD`, `GOLD`, `ETH`
    entries; keep `HKDAP` (and every future external instrument) as
    `orderTrading.enabled=false` — it is a deposit rail, not a tradable asset.
-2. `QUOTE_SYMBOLS` in `app/trade.tsx` gains `HKD`, `USD`, `GOLD`, `ETH` —
+2. `QUOTE_SYMBOLS` in `app/trade.tsx` gains `USD`, `GOLD`, `ETH` —
    discovery already tolerates a missing token, so this is safe before issuance.
-3. `lib/depositAssets.ts`: add HKD/USD (bank rails) and gold (vault rail)
+3. `lib/depositAssets.ts`: add USD (bank rail) and gold (vault rail)
    networks; ETH already exists. These are rails, not listings.
 4. Deposit/withdraw: route the ETH token through the issuer credit flow;
-   HKD/USD/gold through the bank/vault instructions with reference codes.
+   USD/gold through the bank/vault instructions with reference codes.
 5. Market surfacing: one `lib/markets.ts` registry (pair, base, tick size,
    max order, display decimals) consumed by `trade.tsx` and `TokenOrderScreen`.
-   Six launch pairs (§4.1), not a cartesian product.
+   Four launch pairs (§4.1), not a cartesian product.
 6. Clarify custody in the UI: self-custody ETH ≠ the tradable ETH token, and
    every fiat/gold surface shows the `L1-order` network badge.
 7. i18n in all 12 locales (the `i18n.test.ts` parity guard enforces it).
 
 ### D. Compliance / legal (parallel, gating)
 
-- HKD issuance licence position, reserve attestation cadence, allowlist/KYC,
-  travel rule; **never brand HKD-X as HKDAP**.
-- USD: the most regulated of the four (e-money / stablecoin regime, possibly
+- USD issuance licence position, reserve attestation cadence, allowlist/KYC,
+  travel rule. There is no HKD token; a HKD bank rail converts to USD-X.
+- USD: the most regulated of the assets (e-money / stablecoin regime, possibly
   two jurisdictions). Do not ship it under a bare `USD` ticker; disclose the
   issuer and the reserve account.
 - Gold: custody agreement (allocated, bankruptcy-remote), bar-list audit,
@@ -422,7 +417,7 @@ after its legal gate.
   and payout arithmetic.
 - **Issuer**: deposit→mint idempotency, double-credit, replay, Ethereum
   reorg-before-finality, L1 reorg-before-finality, supply invariant fuzz.
-- **e2e**: deposit HKD/gold/ETH → place sell and buy → match → withdraw;
+- **e2e**: deposit USD/gold/ETH → place sell and buy → match → withdraw;
   RPC/issuer-down degradation.
 - **Existing guards**: `npx tsc --noEmit`, `vitest run sources`, i18n parity.
 
@@ -434,16 +429,18 @@ after its legal gate.
 | Custodial ETH token is not trustless | Explicit UI wording, proof of reserves + published addresses, HSM/MPC, segregated wallets, no rehypothecation, mint caps |
 | Issuer key compromise | M-of-N issuance, vault-free L1 keys, freeze via `StablecoinPolicy` |
 | Reserve/supply drift | Ledger invariant + attestation hash on chain, alerting |
-| Gold/HKD legal classification | Legal gate before launch; no marketing until cleared |
+| Gold/USD legal classification | Legal gate before launch; no marketing until cleared |
 | Empty GOLD book at launch | Treasury desk quoting around spot or a signed market maker; seed inventory before P4 |
 | Allocated-gold custody gap (insurance limit, bar loss) | Bankruptcy-remote structure, insured custody, bar-list audit, pause on any discrepancy |
-| Mixing HKD-X and HKDAP in copy | Separate registry ids, separate screens, review checklist |
+| Mixing HKDAP with any HKD fiat rail in copy | Separate registry ids, separate screens, review checklist |
 
 ## 9. Open decisions
 
 1. ~~HKD: native `HKD-X` only, or also a custodial wrap of HKDAP?~~ **Decided:
-   `HKD-X` only. No `wHKDAP`. HKDAP stays `orderTrading.enabled=false` and is
-   traded, if ever, through a distributor RFQ/escrow flow.**
+   no HKD token at all (2026-12-18).** USD-X is the single stablecoin on the
+   book; HKD is at most a bank funding rail converted to USD-X. HKDAP stays
+   `orderTrading.enabled=false` and is traded, if ever, through a distributor
+   RFQ/escrow flow.
 2. ~~Gold: our GOLD vs a PAXG distributor rail for the external leg?~~ **Decided:
    our GOLD with allocated, bankruptcy-remote backing. PAXG is at most a later
    deposit rail (PAXG → redeem → allocate → mint GOLD), never an on-book
@@ -453,9 +450,9 @@ after its legal gate.
    representation. Self-custody ETH stays a funding rail (sign a transfer to the
    issuer), never collateral — keeping it on Ethereum would require a relayer,
    an HTLC or key-share custody, and non-atomic liquidation.**
-4. ~~Decimals 2 / 6 / 6~~ **Decided: uniform 6** across HKD-X, USD-X, GOLD and
+4. ~~Decimals 2 / 6 / 6~~ **Decided: uniform 6** across USD-X, GOLD and
    the ETH token — one constant, one formatter, one price-ceiling test.
-5. Primary quote: HKD or `bc` for the first markets? *(Recommend: HKD for gold
+5. Primary quote: USD or `bc` for the first markets? *(Recommend: USD for gold
    and ETH, `bc` kept for BIG pairs.)*
 6. ~~L1 ticker for custodial ETH~~ **Decided: `ETH`**, with the network badge,
    `0x`-recipient rejection and issuer-only redemption that make the name safe

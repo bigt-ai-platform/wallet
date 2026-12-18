@@ -1,4 +1,4 @@
-# Operations plan — run HKD, USD, Gold (GOLD) and ETH/ERC-20
+# Operations plan — run USD, Gold (GOLD) and ETH/ERC-20
 
 **Status: runbook draft.** Companion to
 [`external-assets-order-trade.md`](./external-assets-order-trade.md) (design) and
@@ -13,8 +13,8 @@ Audience: whoever is on call for the order chain and the issuer service.
 
 1. **L0 is read-only for this work.** Nothing here changes L0 consensus,
    storage, schema or deployment. If a step seems to need an L0 change, stop.
-2. **Four tradable tokens, many deposit rails.** Never mint a token per external
-   instrument. Rails convert into the four; nothing is wrapped.
+2. **Three tradable tokens, many deposit rails.** Never mint a token per external
+   instrument. Rails convert into the three; nothing is wrapped.
 3. **Pinned images only.** `IMAGE_TAG` is required by `prod-order.sh`; `latest`
    is refused for a reason. Same for the issuer service.
 4. **One decimals constant: 6.** Any asset that cannot be represented at 6 is
@@ -68,12 +68,12 @@ npx vitest run sources
 | L0 vault pubkey | exported `BRIDGE_VAULT_PUBKEY` at deploy | peg-in/peg-out | vault ceremony |
 | `SERVER_APIKEY` | `issuance-order.env` | guards mutating PoS/API calls | quarterly |
 | Postgres creds | host-local | each node | on host rebuild |
-| **Token issuer keys** (HKD/USD/GOLD/ETH) **[P1]** | HSM/MPC, M-of-N | token creation + reissuance | never hot; ceremony only |
+| **Token issuer keys** (USD/GOLD/ETH) **[P1]** | HSM/MPC, M-of-N | token creation + reissuance | never hot; ceremony only |
 | **ETH custody** hot/cold keys | HSM/MPC; hot wallet limited balance | deposit sweep, withdrawal release | hot key rotated on schedule |
 | Bank + vault operator credentials | secrets manager | reserve ledger, mint/redeem ops | per provider policy |
 | Issuer API bearer tokens | `services/distributor.ts` device KV (user) / server-side (ops) | wallet ↔ issuer | rotate on staff change |
 
-Rule: the four **token issuer keys are not validator keys and not custody
+Rule: the three **token issuer keys are not validator keys and not custody
 keys.** Separate custody domains, separate ceremonies.
 
 ---
@@ -111,7 +111,7 @@ Funding and staking (order genesis mints no BIG):
 
 ---
 
-## 4. Phase 1 — issue the four tokens
+## 4. Phase 1 — issue the three tokens
 
 Tooling: `helper/prod/assets/AssetIssueTool.java` driven by
 `helper/prod/asset-issue.sh`. It runs single-file Java against the unpacked
@@ -127,8 +127,8 @@ export ISSUER_SIGNERS=<pubkey1>,<pubkey2>,<pubkey3>
 export ISSUER_M=2
 
 helper/prod/asset-issue.sh preflight          # fail-closed gate, moves nothing
-ALLOW_MAINNET=1 helper/prod/asset-issue.sh create HKD "HKD Stablecoin" 6 0 currency \
-  "asset.class=stablecoin,asset.currency=HKD,asset.jurisdiction=HK"
+ALLOW_MAINNET=1 helper/prod/asset-issue.sh create USD "USD Stablecoin" 6 0 currency \
+  "asset.class=stablecoin,asset.currency=USD,asset.jurisdiction=HK"
 ALLOW_MAINNET=1 helper/prod/asset-issue.sh sign <tokenid>   # once per custodian
 ALLOW_MAINNET=1 helper/prod/asset-issue.sh mint <tokenid> 1000000
 ALLOW_MAINNET=1 helper/prod/asset-issue.sh policy <tokenid> ALLOWLIST 1 addresses.txt
@@ -157,8 +157,7 @@ Per asset, in this order — ETH last, because it needs the custody rail first:
 
 | Token | `tokenid` | Decimals | Initial supply | Policy |
 |---|---|---|---|---|
-| `HKD` | issuer pubkey | 6 | 0 (mint on bank credit) | allowlist + pause |
-| `USD` | issuer pubkey | 6 | 0 | allowlist + pause |
+| `USD` | issuer pubkey | 6 | 0 (mint on bank credit) | allowlist + pause |
 | `GOLD` | issuer pubkey | 6 | 0 | denylist + pause-on-audit |
 | ETH token | issuer pubkey | 6 | 0 | denylist |
 
@@ -172,7 +171,7 @@ Steps per token:
 5. Record in the asset register: tokenid, txid, policy hash, attestation hash,
    issuer, decimals, date.
 
-**Acceptance:** all four are queryable with `show`, decimals are 6, supply is 0,
+**Acceptance:** all three are queryable with `show`, decimals are 6, supply is 0,
 and a 1-unit reissuance to a staging address succeeds and is reversible by burn.
 
 **Hard checks:**
@@ -343,17 +342,17 @@ cleanly.
 
 ## 7. Phase 4 — wallet and markets **[P3]**
 
-1. Registry entries for `HKD`, `USD`, `GOLD`, ETH token with
+1. Registry entries for `USD`, `GOLD`, ETH token with
    `orderTrading.enabled=true`; every external instrument stays `false`.
-2. `QUOTE_SYMBOLS` in `app/trade.tsx` gains `HKD`, `USD`, `GOLD`, ETH ticker.
-3. `lib/markets.ts`: six launch pairs (design §4.1), tick size, max order.
+2. `QUOTE_SYMBOLS` in `app/trade.tsx` gains `USD`, `GOLD`, ETH ticker.
+3. `lib/markets.ts`: four launch pairs (design §4.1), tick size, max order.
 4. Deposit/withdraw: bank/vault instructions for fiat and gold; issuer credit
    for the ETH token; network badge everywhere.
 5. Deploy web (`deploy/deploy.sh`) and Android (`deploy.apk.sh`); confirm the
    `/eth` proxy on each region.
 
 **Acceptance:** a staging user can deposit, see balance, place and cancel an
-order, match against a seeded counter-order, and withdraw — on all six pairs.
+order, match against a seeded counter-order, and withdraw — on all four pairs.
 
 ---
 
@@ -361,14 +360,14 @@ order, match against a seeded counter-order, and withdraw — on all six pairs.
 
 Each asset launches independently. A gate is not "code merged"; it is:
 
-| Gate | HKD | USD | GOLD | ETH token |
-|---|---|---|---|---|
-| Legal sign-off | required | required (heaviest) | required | required |
-| Reserve account/vault live + first attestation | required | required | required (bar list) | required (PoR) |
-| Issuer key ceremony (M-of-N) | required | required | required | required |
-| Market maker / seeded quotes | required | required | required | required |
-| Canary limits (per-user and global) | 7 days | 7 days | 7 days | 7 days |
-| Incident runbooks rehearsed (§9) | required | required | required | required |
+| Gate | USD | GOLD | ETH token |
+|---|---|---|---|
+| Legal sign-off | required (heaviest) | required | required |
+| Reserve account/vault live + first attestation | required | required (bar list) | required (PoR) |
+| Issuer key ceremony (M-of-N) | required | required | required |
+| Market maker / seeded quotes | required | required | required |
+| Canary limits (per-user and global) | 7 days | 7 days | 7 days |
+| Incident runbooks rehearsed (§9) | required | required | required |
 
 Canary means small caps that are raised only after a clean week with zero
 reconciliation breaches.

@@ -1,6 +1,8 @@
-# Backlog — wallet and issuer work for HKD, USD, GOLD and ETH
+# Backlog — wallet and issuer work for USD, GOLD and ETH
 
-**Status: audit, 2026-11-19.** Derived from the code in `../wallet`, not from the
+**Status: audit, 2026-11-19; updated 2026-12-18.** HKD-X is dropped: USD-X is
+the only stablecoin (HKD stays at most a bank funding rail converted to USD-X).
+Derived from the code in `../wallet`, not from the
 plan. Design: [`external-assets-order-trade.md`](./external-assets-order-trade.md).
 Runbook: [`external-assets-operations.md`](./external-assets-operations.md).
 
@@ -8,8 +10,8 @@ Runbook: [`external-assets-operations.md`](./external-assets-operations.md).
 
 | File | State |
 |---|---|
-| `expo-app/sources/lib/externalAssets.ts` | registry — **HKD, USD, GOLD, ETH tradable** (+ HKDAP rail-only), `orderTrading` metadata, `findExternalAssetByTokenId` |
-| `expo-app/sources/lib/markets.ts` | **new** — 8 launch pairs, quote resolution, `long` ceilings and bounds guard |
+| `expo-app/sources/lib/externalAssets.ts` | registry — **USD, GOLD, ETH tradable** (+ HKDAP rail-only), `orderTrading` metadata, `findExternalAssetByTokenId` |
+| `expo-app/sources/lib/markets.ts` | **new** — four launch pairs, quote resolution, `long` ceilings and bounds guard |
 | `expo-app/sources/services/distributor.ts` | balances, statement, transfer, mint/redeem, poll, **`GET /assets` catalog merge** |
 | `expo-app/sources/app/trade.tsx` | quote symbols come from `lib/markets` (no local const) |
 | `screens/trade/TokenOrderScreen.tsx` | takes the pair's quote instead of hardcoded `bc` |
@@ -26,7 +28,7 @@ Verified: `npx tsc --noEmit` clean (app, service, spec); **398 wallet tests, 0 f
 
 | # | Item | Why | Size | State |
 |---|---|---|---|---|
-| W1 | `orderTrading` + four tradable entries | the registry could not express a tradable asset | S | **done** |
+| W1 | `orderTrading` + three tradable entries | the registry could not express a tradable asset | S | **done** |
 | W2 | `lib/markets.ts` — pairs, tick, ceilings | pairs were scattered; `TokenOrderScreen` hardcoded `bc` | M | **done** |
 | W3 | `trade.tsx` quotes from the registry | one source of truth | S | **done** |
 | W4 | `TokenOrderScreen` takes the pair's quote | non-`bc` markets were priced wrong | S | **done** |
@@ -62,7 +64,7 @@ Issuer remaining: **treasury/custody release** (HSM/MPC adapter + approval flow)
 |---|---|---|
 | `e2e/playwright/tests/external-asset.spec.ts` | wallet UI vs the contract mock | **4/4** |
 | `e2e/issuer-wire.sh` + `external-asset-wire.spec.ts` | wallet UI vs the **real issuer** (Fastify + Postgres, seeded balance) | **2/2** |
-| `packages/bigt-ai-ts/test/testintegration/externalAssetsChain.test.ts` | the four tokens on the **real L1-order chain** (`e2e/infra.sh up`) | **2/2**, including reissuance (mint) |
+| `packages/bigt-ai-ts/test/testintegration/externalAssetsChain.test.ts` | the three tokens on the **real L1-order chain** (`e2e/infra.sh up`) | **2/2**, including reissuance (mint) |
 
 What the real-chain run found (and fixed):
 
@@ -101,8 +103,8 @@ the operator's custody.
 
 ## 5. Suggested order
 
-1. W1 + W2 + W3 + W4 — makes the four assets expressible and tradable.
-2. I1 + I2 + I3 + I6 on Test — one asset (HKD) end-to-end.
+1. W1 + W2 + W3 + W4 — makes the three assets expressible and tradable.
+2. I1 + I2 + I3 + I6 on Test — one asset (USD) end-to-end.
 3. ~~W5~~ **done**; W6 (notifications) remains.
 4. W7 + W8 + W10, then W9.
 5. Repeat I4 + I5 for redeem, then the remaining assets.

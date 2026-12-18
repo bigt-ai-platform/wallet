@@ -29,7 +29,7 @@ const options = (): ExecutorOptions => ({
 const op = (over: Partial<Operation> = {}): Operation => ({
   id: 'op1',
   kind: 'deposit',
-  assetId: 'hkd',
+  assetId: 'usd',
   account: 'w1',
   amountRaw: '1000',
   l1AmountRaw: '1000',
@@ -53,7 +53,7 @@ beforeEach(() => {
 
 describe('mint execution', () => {
   it('retains a late payout hash without reviving the expired claim', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
     pay.mockImplementation(async () => {
       const future = new Date(Date.now() + 600_000).toISOString();
@@ -69,7 +69,7 @@ describe('mint execution', () => {
     expect(await store.unresolvedFailures()).toBe(0);
   });
   it('cannot overwrite the next worker’s generation after a slow verifier resumes', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
     let enter!: () => void, resume!: () => void;
     const entered = new Promise<void>((r) => { enter = r; });
@@ -87,24 +87,24 @@ describe('mint execution', () => {
     expect(await store.getOperation('op1')).toMatchObject({ status: 'completed', attempts: 2 });
   });
   it('mints against the reserve, then credits supply and the holder', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     const result = await runOnce(options());
     expect(result).toEqual({ completed: 1, failed: 0, skipped: 0 });
-    expect(issue).toHaveBeenCalledWith('hkd', '1000', { operationId: 'op1' });
-    expect(pay).toHaveBeenCalledWith('hkd', 'w1', '1000', { operationId: 'op1' });
+    expect(issue).toHaveBeenCalledWith('usd', '1000', { operationId: 'op1' });
+    expect(pay).toHaveBeenCalledWith('usd', 'w1', '1000', { operationId: 'op1' });
 
-    const reserve = await store.getReserve('hkd');
+    const reserve = await store.getReserve('usd');
     expect(reserve?.supplyRaw).toBe(1000n);
-    const balance = await store.getHolderBalance('hkd', 'w1');
+    const balance = await store.getHolderBalance('usd', 'w1');
     expect(balance?.availableRaw).toBe(1000n);
     expect((await store.getOperation('op1'))?.status).toBe('completed');
   });
 
   it('re-checks the invariant at execution time and fails an over-mint', async () => {
     // The HTTP check passed on an older snapshot; the reserve has since shrunk.
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 500n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 500n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     const result = await runOnce(options());
@@ -117,19 +117,19 @@ describe('mint execution', () => {
 
   it('fails the operation when the signer errors, and does not credit anything', async () => {
     issue.mockRejectedValueOnce(new Error('hsm unavailable'));
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     const result = await runOnce(options());
     expect(result.failed).toBe(1);
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(0n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(0n);
     expect((await store.getOperation('op1'))?.error).toBe('hsm unavailable');
     // The signer started without a reference: the outcome is ambiguous.
     expect((await store.getOperation('op1'))?.issuanceRef).toBe('attempted');
   });
 
   it('keeps capacity and refuses an ordinary requeue after an ambiguous issuance', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     issue.mockRejectedValueOnce(new Error('hsm down'));
     await store.saveOperation(op({ id: 'op1', amountRaw: '1000', l1AmountRaw: '1000' }));
 
@@ -144,7 +144,7 @@ describe('mint execution', () => {
     expect((await runOnce(options())).failed).toBe(1);
     expect(issue).toHaveBeenCalledTimes(1);
     expect((await store.getOperation('op2'))?.error).toContain('reserve');
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(0n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(0n);
 
     // An ordinary requeue must not risk a second issuance.
     await expect(requeue(store, 'op1', () => '2026-01-04T00:00:00.000Z'))
@@ -154,11 +154,11 @@ describe('mint execution', () => {
     await requeue(store, 'op1', () => '2026-01-04T00:00:00.000Z', { force: true });
     const retried = await runOnce(options());
     expect(retried.completed).toBe(1);
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(1000n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(1000n);
   });
 
   it('refuses an ordinary requeue when the payout signer started without a reference', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     // The local signer broadcasts before it can return a hash, so a timeout
     // leaves the payment's outcome unknown.
     pay.mockRejectedValueOnce(new Error('timeout after broadcast'));
@@ -178,11 +178,11 @@ describe('mint execution', () => {
     await requeue(store, 'op1', () => '2026-01-04T00:00:00.000Z', { force: true });
     expect((await runOnce(options())).completed).toBe(1);
     expect(pay).toHaveBeenCalledTimes(2);
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(1000n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(1000n);
   });
 
   it('never credits an unusable payout receipt', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     // A signer that reports punctuation instead of a hash: the receipt is not
     // evidence, so it must not complete the operation or touch the ledger.
     pay.mockResolvedValueOnce({ txHash: '---' });
@@ -196,15 +196,15 @@ describe('mint execution', () => {
     expect(failed?.error).toMatch(/could not record payout/);
 
     // No supply and no holder credit: the only allowed next step is review.
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(0n);
-    expect((await store.getHolderBalance('hkd', 'w1'))?.availableRaw ?? 0n).toBe(0n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(0n);
+    expect((await store.getHolderBalance('usd', 'w1'))?.availableRaw ?? 0n).toBe(0n);
     await expect(requeue(store, 'op1', () => '2026-01-04T00:00:00.000Z'))
       .rejects.toThrow(/payout outcome is ambiguous/);
     expect(pay).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a deposit the chain does not confirm at finality', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     const result = await runOnce({ ...options(), verifyDeposit: async () => false });
@@ -215,7 +215,7 @@ describe('mint execution', () => {
 
   it('fails closed when deposit verification is not configured', async () => {
     const { verifyDeposit: _omit, ...withoutVerifier } = options();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     const result = await runOnce(withoutVerifier);
@@ -225,7 +225,7 @@ describe('mint execution', () => {
   });
 
   it('fails closed when a deposit has no chain reference', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op({ ref: undefined }));
 
     const result = await runOnce(options());
@@ -234,7 +234,7 @@ describe('mint execution', () => {
   });
 
   it('never re-processes a completed operation', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op({ status: 'completed' }));
     expect(await runOnce(options())).toEqual({ completed: 0, failed: 0, skipped: 0 });
     expect(issue).not.toHaveBeenCalled();
@@ -248,7 +248,7 @@ describe('mint execution', () => {
       }
     }
     const lost = new LostLeaseStore();
-    await lost.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await lost.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await lost.saveOperation(op());
 
     const result = await runOnce({ ...options(), store: lost });
@@ -263,7 +263,7 @@ describe('mint execution', () => {
   });
 
   it('settles a recorded mint payout even when every signer is disabled', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     // Recovered after the payment was broadcast and its hash persisted.
     await store.saveOperation(op({ payoutRef: '0xpaid', payoutAttemptedAt: 't' }));
     const { verifyDeposit: _noVerify, transfers: _noTransfers, ...rest } = options();
@@ -273,16 +273,16 @@ describe('mint execution', () => {
     expect(result.completed).toBe(1);
     expect(issue).not.toHaveBeenCalled();
     expect(pay).not.toHaveBeenCalled();
-    expect((await store.getHolderBalance('hkd', 'w1'))?.availableRaw).toBe(1000n);
+    expect((await store.getHolderBalance('usd', 'w1'))?.availableRaw).toBe(1000n);
   });
 
   it('settles a paid transfer without a distributor executor', async () => {
-    await store.putHolderBalance({ assetId: 'hkd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
+    await store.putHolderBalance({ assetId: 'usd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
     await store.saveOperation(op({ kind: 'transfer', externalRef: 'w2', payoutRef: EVM_PAYOUT }));
     const { transfers: _noDistributor, ...rest } = options();
     expect((await runOnce(rest)).completed).toBe(1);
     expect(transfer).not.toHaveBeenCalled();
-    expect((await store.getHolderBalance('hkd', 'w1'))?.pendingRaw).toBe(0n);
+    expect((await store.getHolderBalance('usd', 'w1'))?.pendingRaw).toBe(0n);
   });
 
   it('settles a paid release for an asset that is no longer configured', async () => {
@@ -315,7 +315,7 @@ describe('mint execution', () => {
       }
     }
     const loose = new LooseClaimStore();
-    await loose.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await loose.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await loose.saveOperation(op());
     const result = await runOnce({ ...options(), store: loose, mintingEnabled: false });
     expect(result).toEqual({ completed: 0, failed: 0, skipped: 1 });
@@ -331,7 +331,7 @@ describe('mint execution', () => {
     // trap — falsy, but still a reference.
     for (const payoutRef of ['', ' ', '\t', '\n']) {
       const isolated = new MemoryStore();
-      await isolated.putReserve({ assetId: 'hkd', reserveRaw: 2n, supplyRaw: 0n, dustRaw: 0n });
+      await isolated.putReserve({ assetId: 'usd', reserveRaw: 2n, supplyRaw: 0n, dustRaw: 0n });
       const issueLocal = vi.fn(async () => ({ txHash: 'x' }));
       const payLocal = vi.fn(async () => ({ txHash: 'y' }));
       await isolated.saveOperation(op({
@@ -349,12 +349,12 @@ describe('mint execution', () => {
       expect(row?.status).toBe('failed');
       expect(row?.payoutAttemptedAt).toBeTruthy();
       expect(row?.error).toMatch(/blank payout/);
-      expect((await isolated.getHolderBalance('hkd', 'holder'))?.availableRaw ?? 0n).toBe(0n);
+      expect((await isolated.getHolderBalance('usd', 'holder'))?.availableRaw ?? 0n).toBe(0n);
     }
   });
 
   it('leaves an unpaid deposit queued while the scanner is down', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
     const result = await runOnce({ ...options(), deferDeposits: true });
     // Excluded at claim time, so it is neither claimed nor failed.
@@ -362,11 +362,11 @@ describe('mint execution', () => {
     expect(issue).not.toHaveBeenCalled();
     // Still available for the next pass, not failed by the outage.
     expect((await store.getOperation('op1'))?.status).toBe('pending');
-    expect((await store.getReserve('hkd'))?.supplyRaw).toBe(0n);
+    expect((await store.getReserve('usd'))?.supplyRaw).toBe(0n);
   });
 
   it('does not let deferred deposits starve a recorded payout', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     // Older unpaid deposits fill the batch; a newer paid row sits behind them.
     for (let i = 0; i < 4; i += 1) {
       await store.saveOperation(op({
@@ -402,7 +402,7 @@ describe('mint execution', () => {
   });
 
   it('leaves mint work queued when signing is disabled', async () => {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation(op());
 
     // A report-only deployment must not claim (and therefore fail) the work: it
@@ -682,9 +682,9 @@ describe('release execution', () => {
   it('refuses an L1 amount that is not representable at the external scale', async () => {    // eth is 18dp external; a 1-unit L1 amount is representable, so use a
     // synthetic asset whose external scale is coarser than L1.
     const assets = DEFAULT_ASSETS.map((a) =>
-      a.assetId === 'hkd' ? { ...a, externalDecimals: 2, l1Decimals: 6 } : a);
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 2_000_000n, supplyRaw: 1_000_000n, dustRaw: 0n });
-    await store.saveOperation(op({ kind: 'redeem', assetId: 'hkd', amountRaw: '1500001', l1AmountRaw: '1500001' }));
+      a.assetId === 'usd' ? { ...a, externalDecimals: 2, l1Decimals: 6 } : a);
+    await store.putReserve({ assetId: 'usd', reserveRaw: 2_000_000n, supplyRaw: 1_000_000n, dustRaw: 0n });
+    await store.saveOperation(op({ kind: 'redeem', assetId: 'usd', amountRaw: '1500001', l1AmountRaw: '1500001' }));
 
     const result = await runOnce({ ...options(), assets });
     expect(result.failed).toBe(1);
@@ -695,24 +695,24 @@ describe('release execution', () => {
 
 describe('transfer execution', () => {
   it('calls the distributor and settles pending', async () => {
-    await store.putHolderBalance({ assetId: 'hkd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
+    await store.putHolderBalance({ assetId: 'usd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
     await store.saveOperation(op({ kind: 'transfer', externalRef: 'w2' }));
     expect((await runOnce(options())).completed).toBe(1);
-    expect(transfer).toHaveBeenCalledWith('hkd', 'w1', 'w2', '1000');
-    expect((await store.getHolderBalance('hkd', 'w1'))?.pendingRaw).toBe(0n);
+    expect(transfer).toHaveBeenCalledWith('usd', 'w1', 'w2', '1000');
+    expect((await store.getHolderBalance('usd', 'w1'))?.pendingRaw).toBe(0n);
   });
 
   it('settles a transfer with a recorded payout without paying it again', async () => {
-    await store.putHolderBalance({ assetId: 'hkd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
+    await store.putHolderBalance({ assetId: 'usd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
     // Recovered after a crash: the distributor already reported its hash.
     await store.saveOperation(op({ kind: 'transfer', externalRef: 'w2', payoutRef: EVM_PAYOUT }));
     expect((await runOnce(options())).completed).toBe(1);
     expect(transfer).not.toHaveBeenCalled();
-    expect((await store.getHolderBalance('hkd', 'w1'))?.pendingRaw).toBe(0n);
+    expect((await store.getHolderBalance('usd', 'w1'))?.pendingRaw).toBe(0n);
   });
 
   it('leaves transfers queued when no distributor executor is wired', async () => {
-    await store.putHolderBalance({ assetId: 'hkd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
+    await store.putHolderBalance({ assetId: 'usd', account: 'w1', availableRaw: 0n, pendingRaw: 1000n });
     await store.saveOperation(op({ kind: 'transfer', externalRef: 'w2' }));
     const { transfers: _omit, ...withoutTransfers } = options();
     expect(await runOnce(withoutTransfers)).toEqual({ completed: 0, failed: 0, skipped: 0 });

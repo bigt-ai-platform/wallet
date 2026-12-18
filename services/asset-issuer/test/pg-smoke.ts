@@ -31,7 +31,7 @@ async function main() {
   const op = {
     id: `smoke_${Date.now()}`,
     kind: 'deposit' as const,
-    assetId: 'hkd',
+    assetId: 'usd',
     account: 'w1',
     amountRaw: '1500000',
     l1AmountRaw: '1500000',
@@ -64,33 +64,33 @@ async function main() {
   }
   check('completed is terminal (DB trigger refuses a rewrite)', refused);
 
-  await store.putReserve({ assetId: 'hkd', reserveRaw: 5_000_000n, supplyRaw: 1_500_000n, dustRaw: 0n });
-  const reserve = await store.getReserve('hkd');
+  await store.putReserve({ assetId: 'usd', reserveRaw: 5_000_000n, supplyRaw: 1_500_000n, dustRaw: 0n });
+  const reserve = await store.getReserve('usd');
   check('reserve round-trips as BigInt', reserve?.reserveRaw === 5_000_000n && reserve?.dustRaw === 0n);
 
   let overIssueRefused = false;
   try {
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1n, supplyRaw: 2n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1n, supplyRaw: 2n, dustRaw: 0n });
   } catch (error) {
     overIssueRefused = String(error).includes('reserve_covers_supply');
   }
   check('DB refuses supply > reserve', overIssueRefused);
 
-  await store.putHolderBalance({ assetId: 'hkd', account: 'w1', availableRaw: 10n, pendingRaw: 2n });
+  await store.putHolderBalance({ assetId: 'usd', account: 'w1', availableRaw: 10n, pendingRaw: 2n });
   check('holder balance round-trips',
-    (await store.getHolderBalance('hkd', 'w1'))?.pendingRaw === 2n);
+    (await store.getHolderBalance('usd', 'w1'))?.pendingRaw === 2n);
 
   await store.putAttestation({
-    assetId: 'hkd', version: 1, reserveRaw: 5_000_000n, supplyRaw: 1_500_000n,
+    assetId: 'usd', version: 1, reserveRaw: 5_000_000n, supplyRaw: 1_500_000n,
     documentHash: 'sha256:abc', publishedAt: now(),
   });
-  check('attestation version 1', (await store.latestAttestation('hkd'))?.version === 1);
+  check('attestation version 1', (await store.latestAttestation('usd'))?.version === 1);
 
   await store.putAttestation({
-    assetId: 'hkd', version: 2, reserveRaw: 6_000_000n, supplyRaw: 1_500_000n,
+    assetId: 'usd', version: 2, reserveRaw: 6_000_000n, supplyRaw: 1_500_000n,
     documentHash: 'sha256:def', publishedAt: now(),
   });
-  const latest = await store.latestAttestation('hkd');
+  const latest = await store.latestAttestation('usd');
   check('latest attestation is the highest version', latest?.version === 2 && latest.documentHash === 'sha256:def');
 
   check('listOperationsByStatus ordering', (await store.listOperationsByStatus('completed', 10)).length >= 1);
@@ -103,12 +103,12 @@ async function main() {
     idempotencyKey: 'smoke-dep',
   };
   check('deposit credit applies once', await store.creditDeposit(
-    { assetId: 'hkd', reserveDeltaRaw: 100n, dustDeltaRaw: 0n }, deposit,
+    { assetId: 'usd', reserveDeltaRaw: 100n, dustDeltaRaw: 0n }, deposit,
   ));
   check('deposit credit is idempotent on the chain ref', !(await store.creditDeposit(
-    { assetId: 'hkd', reserveDeltaRaw: 100n, dustDeltaRaw: 0n }, deposit,
+    { assetId: 'usd', reserveDeltaRaw: 100n, dustDeltaRaw: 0n }, deposit,
   )));
-  check('reserve was credited exactly once', (await store.getReserve('hkd'))?.reserveRaw === 5_000_100n);
+  check('reserve was credited exactly once', (await store.getReserve('usd'))?.reserveRaw === 5_000_100n);
 
   // Atomic redemption reservation: nonce, L1 ref, operation and debit together.
   const redeem = {
@@ -122,7 +122,7 @@ async function main() {
     destination: '0x2222222222222222222222222222222222222222',
   };
   const intent = {
-    assetId: 'hkd', account: 'w1', nonce: 'smoke-nonce', intentHash: 'smoke-hash',
+    assetId: 'usd', account: 'w1', nonce: 'smoke-nonce', intentHash: 'smoke-hash',
     destination: redeem.destination, amountRaw: '5', expiry: Date.now() + 60_000,
     operationId: redeem.id, createdAt: now(),
   };
@@ -142,8 +142,8 @@ async function main() {
     { kind: 'release', amountRaw: 5n },
   )));
   check('release retired supply and released pending',
-    (await store.getReserve('hkd'))?.supplyRaw === 1_499_995n
-    && (await store.getHolderBalance('hkd', 'w1'))?.pendingRaw === 2n);
+    (await store.getReserve('usd'))?.supplyRaw === 1_499_995n
+    && (await store.getHolderBalance('usd', 'w1'))?.pendingRaw === 2n);
   check('payout ref is stored', (await store.getOperation('smoke_redeem'))?.payoutRef === '0xpaid');
 
   // A wrap credits the reserve in the same transaction as the intent/operation.
@@ -164,12 +164,12 @@ async function main() {
     amountRaw: '1000',
     operationId: wrap.id,
   };
-  const beforeWrap = (await store.getReserve('hkd'))?.reserveRaw;
-  const availableBeforeWrap = (await store.getHolderBalance('hkd', 'w1'))?.availableRaw;
+  const beforeWrap = (await store.getReserve('usd'))?.reserveRaw;
+  const availableBeforeWrap = (await store.getHolderBalance('usd', 'w1'))?.availableRaw;
   check('wrap request reserves the intent and credits the reserve atomically',
     (await store.putRedeemRequest(wrapIntent, wrap, 0n, { reserveDeltaRaw: 1000n })).ok);
   check('wrap credits the reserve exactly once',
-    (await store.getReserve('hkd'))?.reserveRaw === (beforeWrap ?? 0n) + 1000n);
+    (await store.getReserve('usd'))?.reserveRaw === (beforeWrap ?? 0n) + 1000n);
   check('wrap replay is refused', !(await store.putRedeemRequest(
     { ...wrapIntent, nonce: 'smoke-wrap-nonce-2', intentHash: 'smoke-wrap-hash-2' },
     { ...wrap, id: 'smoke_wrap_2' },
@@ -177,19 +177,19 @@ async function main() {
     { reserveDeltaRaw: 1000n },
   )).ok);
   check('a refused wrap replay does not credit again',
-    (await store.getReserve('hkd'))?.reserveRaw === (beforeWrap ?? 0n) + 1000n);
+    (await store.getReserve('usd'))?.reserveRaw === (beforeWrap ?? 0n) + 1000n);
   check('wrap settles as a bridge mint (supply follows the credited reserve)', await store.settleOperation(
     { ...wrap, status: 'completed', payoutRef: `0x${'a1'.repeat(32)}` },
     { kind: 'wrap', amountRaw: 1000n },
   ));
   check('wrap does not credit an L1 holder balance',
-    (await store.getHolderBalance('hkd', 'w1'))?.availableRaw === availableBeforeWrap);
+    (await store.getHolderBalance('usd', 'w1'))?.availableRaw === availableBeforeWrap);
   check('wrap listed as a deposit history row',
-    (await store.listDeposits('w1', 'hkd', 50)).some((row) => row.id === 'smoke_wrap'));
+    (await store.listDeposits('w1', 'usd', 50)).some((row) => row.id === 'smoke_wrap'));
 
   // Admission must count admitted-but-unminted wraps, not only mints that
   // already have a payout reference, and must serialize the cumulative cap.
-  const admittedBase = await store.sumAdmittedBridgeMints('hkd');
+  const admittedBase = await store.sumAdmittedBridgeMints('usd');
   const capWrap = (id: string, nonce: string, amount: string) => ({
     intent: { ...wrapIntent, nonce, intentHash: `hash-${nonce}`, amountRaw: amount, operationId: id },
     op: {
@@ -207,7 +207,7 @@ async function main() {
   check('admission counts an unminted wrap against the cumulative cap',
     (await store.putRedeemRequest(first.intent, first.op, 0n, { reserveDeltaRaw: 1000n, admission })).ok);
   check('admitted-but-unminted wraps are summed',
-    (await store.sumAdmittedBridgeMints('hkd')) === admittedBase + 1000n);
+    (await store.sumAdmittedBridgeMints('usd')) === admittedBase + 1000n);
   const secondResult = await store.putRedeemRequest(
     second.intent, second.op, 0n, { reserveDeltaRaw: 1000n, admission },
   );
@@ -219,8 +219,8 @@ async function main() {
   // A failed mint with a recorded payout is not healthy in-flight supply, but
   // its capacity cannot be handed to a newer wrap: the retry will mint again.
   // `/bridge/status` headroom and admission both use this cap-reserving sum.
-  const admittedBeforeFailed = await store.sumAdmittedBridgeMints('hkd');
-  const pendingBeforeFailed = await store.sumPendingBridgeMints('hkd');
+  const admittedBeforeFailed = await store.sumAdmittedBridgeMints('usd');
+  const pendingBeforeFailed = await store.sumPendingBridgeMints('usd');
   await store.saveOperation({
     ...op,
     id: 'smoke_failed_wrap',
@@ -234,11 +234,11 @@ async function main() {
     error: 'receipt did not match',
   });
   check('a failed wrap is not in-flight supply',
-    (await store.sumPendingBridgeMints('hkd')) === pendingBeforeFailed);
+    (await store.sumPendingBridgeMints('usd')) === pendingBeforeFailed);
   check('a failed wrap is not admitted-but-unminted work',
-    (await store.sumAdmittedBridgeMints('hkd')) === admittedBeforeFailed);
+    (await store.sumAdmittedBridgeMints('usd')) === admittedBeforeFailed);
   check('a failed wrap still reserves cap capacity',
-    (await store.sumCapReservingBridgeMints('hkd')) === admittedBeforeFailed + 1000n);
+    (await store.sumCapReservingBridgeMints('usd')) === admittedBeforeFailed + 1000n);
   const afterFailed = capWrap('smoke_admit_3', 'smoke-admit-nonce-3', '1000');
   const failedCap = await store.putRedeemRequest(
     afterFailed.intent,
@@ -262,16 +262,16 @@ async function main() {
   };
   await store.saveOperation(unwrapRow);
   check('an in-flight unwrap is summed for the invariant',
-    (await store.sumPendingBridgeUnwraps('hkd')) === 700n);
+    (await store.sumPendingBridgeUnwraps('usd')) === 700n);
   check('an unpaid unwrap is not subtracted from custody cover',
-    (await store.sumPaidBridgeUnwraps('hkd')) === 0n);
+    (await store.sumPaidBridgeUnwraps('usd')) === 0n);
   check('recorded unwraps are the ERC-20 custody total',
-    (await store.sumBridgeUnwraps('hkd')) === 700n);
+    (await store.sumBridgeUnwraps('usd')) === 700n);
   await store.saveOperation({ ...unwrapRow, payoutRef: 'l1-payout-smoke' });
   check('a broadcast payout is summed once for custody cover',
-    (await store.sumPaidBridgeUnwraps('hkd')) === 700n);
+    (await store.sumPaidBridgeUnwraps('usd')) === 700n);
   check('a settled payout stays in recorded custody (no burn)',
-    (await store.sumBridgeUnwraps('hkd')) === 700n);
+    (await store.sumBridgeUnwraps('usd')) === 700n);
 
   const refundRow = {
     ...unwrapRow,
@@ -287,9 +287,9 @@ async function main() {
   check('a refunded unwrap is never claimed for a payout',
     (await store.claimPending(50, { kinds: ['unwrap'] })).every((row) => row.id !== 'smoke_refund'));
   check('a refunded unwrap is no longer in-flight',
-    (await store.sumPendingBridgeUnwraps('hkd')) === 700n);
+    (await store.sumPendingBridgeUnwraps('usd')) === 700n);
   check('a refunded unwrap is no longer custody',
-    (await store.sumBridgeUnwraps('hkd')) === 700n);
+    (await store.sumBridgeUnwraps('usd')) === 700n);
   check('a refund cannot run twice',
     (await store.refundOperation('smoke_refund', new Date().toISOString())) === undefined);
 

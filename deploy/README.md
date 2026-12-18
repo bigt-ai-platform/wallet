@@ -264,7 +264,7 @@ confidential store — never the chain (it is public and append-only).
 ## Asset issuer
 
 The issuance stack (`services/asset-issuer`, `docs/usdt-issuer-deposit-withdraw.md`)
-is a **second, independent service**: USDT (and HKD/USD/GOLD) deposit addresses,
+is a **second, independent service**: USDT (and USD/GOLD) deposit addresses,
 the mint/redeem executor and the reserve ledger. It is **not** part of the web
 image and it is **not** merged with the P2P engine, because it holds
 non-rebuildable state and custody-adjacent keys while the engine holds a

@@ -18,7 +18,7 @@ describe('cli parsing', () => {
     expect(options.intervalMs).toBe(60000);
     expect(options.live).toBe(false);
     expect(options.staleClaimMs).toBe(600_000);
-    expect(options.assets.map((a) => a.assetId)).toEqual(['hkd', 'usd', 'gold', 'eth']);
+    expect(options.assets.map((a) => a.assetId)).toEqual(['usd', 'gold', 'eth']);
   });
 
   it('reads the adapters and the live switch', () => {
@@ -255,12 +255,12 @@ describe('one pass', () => {
   it('recovers a claim abandoned by a dead worker, then executes it', async () => {
     const base = pipeline();
     const store = base.store as MemoryStore;
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     // Claimed by a worker that died before the signer ran: nothing was spent.
     await store.saveOperation({
       id: 'op-stale',
       kind: 'deposit',
-      assetId: 'hkd',
+      assetId: 'usd',
       account: 'w1',
       amountRaw: '1000',
       l1AmountRaw: '1000',
@@ -288,12 +288,12 @@ describe('one pass', () => {
   it('flags a stale claim that may already have paid instead of retrying it', async () => {
     const base = pipeline();
     const store = base.store as MemoryStore;
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     const pay = vi.fn(async () => ({ txHash: '0xpay' }));
     await store.saveOperation({
       id: 'op-stale',
       kind: 'deposit',
-      assetId: 'hkd',
+      assetId: 'usd',
       account: 'w1',
       amountRaw: '1000',
       l1AmountRaw: '1000',
@@ -320,11 +320,11 @@ describe('one pass', () => {
   });
 
   it('publishes attestations for each reserve on the pass', async () => {    const p = pipeline();
-    await p.store.putReserve({ assetId: 'hkd', reserveRaw: 10n, supplyRaw: 10n, dustRaw: 0n });
+    await p.store.putReserve({ assetId: 'usd', reserveRaw: 10n, supplyRaw: 10n, dustRaw: 0n });
     const summary = await runPass(p);
     expect(summary.attestations).toBe(1);
     expect(summary.breaches).toBe(0);
-    expect((await p.store.latestAttestation('hkd'))?.version).toBe(1);
+    expect((await p.store.latestAttestation('usd'))?.version).toBe(1);
   });
 
   it('reports a solvency breach without hiding which asset', async () => {
@@ -384,7 +384,7 @@ describe('deposit scan cursor', () => {
       deposits: async (from, to) => rows
         .filter((row) => row.blockNumber >= from && row.blockNumber <= (to ?? Number.MAX_SAFE_INTEGER))
         .map((row) => ({
-          assetId: 'hkd',
+          assetId: 'usd',
           account: 'w1',
           externalRaw: row.externalRaw ?? '1000000',
           chain: 'ethereum',
@@ -465,7 +465,7 @@ describe('deposit scan cursor', () => {
         // The next pass must trust the plan's own restart index.
         expect(options.startBatch).toBe(0);
         await options.onObservations?.([{
-          assetId: 'hkd', account: 'w1', externalRaw: '1000000', chain: 'ethereum',
+          assetId: 'usd', account: 'w1', externalRaw: '1000000', chain: 'ethereum',
           txHash: '0xRESTART', logIndex: 0, blockNumber: 0,
         }]);
         await options.onBatch?.(1, 'a'.repeat(64));
@@ -497,7 +497,7 @@ describe('deposit scan cursor', () => {
       // per-observation read hits a lagging replica.
       finalizedBlock: async () => (calls++ === 0 ? 10 : 5),
       deposits: async () => [{
-        assetId: 'hkd', account: 'w1', externalRaw: '1000000', chain: 'ethereum',
+        assetId: 'usd', account: 'w1', externalRaw: '1000000', chain: 'ethereum',
         txHash: '0xLAG', logIndex: 0, blockNumber: 8,
       }],
       redemptions: async () => [],
@@ -523,11 +523,11 @@ describe('deposit scan cursor', () => {
   });
 
   it('still settles a recorded payout while the scanner is down', async () => {    const store = new MemoryStore();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation({
       id: 'op-paid',
       kind: 'deposit',
-      assetId: 'hkd',
+      assetId: 'usd',
       account: 'w1',
       amountRaw: '1000',
       l1AmountRaw: '1000',
@@ -546,7 +546,7 @@ describe('deposit scan cursor', () => {
     const summary = await runPass({ ...pipelineFor(store, chain), mintingEnabled: false });
     expect(summary.scanError).toMatch('rpc down');
     expect(summary.executed?.completed).toBe(1);
-    expect((await store.getHolderBalance('hkd', 'w1'))?.availableRaw).toBe(1000n);
+    expect((await store.getHolderBalance('usd', 'w1'))?.availableRaw).toBe(1000n);
     // ...and the outage is still visible to the worker healthcheck.
     const health = nextLoopHealth(
       { ok: true, unresolvedSince: null, failed: 0, breaches: 0 }, summary, '2026-01-01T00:00:00.000Z',
@@ -557,18 +557,18 @@ describe('deposit scan cursor', () => {
 
   it('defers unpaid deposits (but not recorded payouts) during a scan outage', async () => {
     const store = new MemoryStore();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 5000n, supplyRaw: 0n, dustRaw: 0n });
     const at = '2026-01-01T00:00:00.000Z';
     // An unpaid deposit that depends on the same RPC for verification.
     await store.saveOperation({
-      id: 'op-unpaid', kind: 'deposit', assetId: 'hkd', account: 'w2',
+      id: 'op-unpaid', kind: 'deposit', assetId: 'usd', account: 'w2',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xunpaid', logIndex: 0 },
       attempts: 0, createdAt: at, updatedAt: at,
     });
     // A payout whose hash is already recorded: ledger-only work.
     await store.saveOperation({
-      id: 'op-paid', kind: 'deposit', assetId: 'hkd', account: 'w1',
+      id: 'op-paid', kind: 'deposit', assetId: 'usd', account: 'w1',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xpaid', logIndex: 0 },
       payoutRef: '0xmint', attempts: 0, createdAt: at, updatedAt: at,
@@ -588,9 +588,9 @@ describe('deposit scan cursor', () => {
 
   it('bounds scan time so a slow provider cannot starve settlement', async () => {
     const store = new MemoryStore();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation({
-      id: 'op-paid', kind: 'deposit', assetId: 'hkd', account: 'w1',
+      id: 'op-paid', kind: 'deposit', assetId: 'usd', account: 'w1',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xpaid', logIndex: 0 },
       payoutRef: '0xmint', attempts: 0,
@@ -619,11 +619,11 @@ describe('deposit scan cursor', () => {
 
   it('leaves the cursor alone when a window hits the budget mid-scan and settles anyway', async () => {
     const store = new MemoryStore();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     // A payout whose hash is recorded only needs the ledger write, so a slow
     // window must yield to it rather than holding the pass open.
     await store.saveOperation({
-      id: 'op-paid', kind: 'deposit', assetId: 'hkd', account: 'w1',
+      id: 'op-paid', kind: 'deposit', assetId: 'usd', account: 'w1',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xpaid', logIndex: 0 },
       payoutRef: '0xmint', attempts: 0,
@@ -676,7 +676,7 @@ describe('deposit scan cursor', () => {
       account: `w${n}`,
     }));
     const asset: AssetConfig = {
-      assetId: 'hkd', symbol: 'HKD', depositKind: 'evm', depositAddressMode: 'per-user',
+      assetId: 'usd', symbol: 'USD', depositKind: 'evm', depositAddressMode: 'per-user',
       contract, externalDecimals: 6, l1Decimals: 6,
       maxSupplyRaw: 10n ** 18n, maxMintRaw: 10n ** 12n, enabled: true,
     };
@@ -761,8 +761,8 @@ describe('deposit scan cursor', () => {
       expect(await store.getScanProgress('ethereum')).toBeUndefined();
       expect(await store.findOperationByKey(`ethereum:${depositTx.toLowerCase()}:0`))
         .toMatchObject({ account: 'w3', amountRaw: '1000000', status: 'completed' });
-      expect((await store.getReserve('hkd'))?.reserveRaw).toBe(1_000_000n);
-      expect((await store.getHolderBalance('hkd', 'w3'))?.availableRaw).toBe(1_000_000n);
+      expect((await store.getReserve('usd'))?.reserveRaw).toBe(1_000_000n);
+      expect((await store.getHolderBalance('usd', 'w3'))?.availableRaw).toBe(1_000_000n);
     } finally {
       nowSpy.mockRestore();
     }
@@ -886,7 +886,7 @@ describe('deposit scan cursor', () => {
     ];
     const depositTx = `0x${'ce'.repeat(32)}`;
     const asset: AssetConfig = {
-      assetId: 'hkd', symbol: 'HKD', depositKind: 'evm', depositAddressMode: 'per-user',
+      assetId: 'usd', symbol: 'USD', depositKind: 'evm', depositAddressMode: 'per-user',
       contract, externalDecimals: 6, l1Decimals: 6,
       maxSupplyRaw: 10n ** 18n, maxMintRaw: 10n ** 12n, enabled: true,
     };
@@ -968,8 +968,8 @@ describe('deposit scan cursor', () => {
       await runPass(p);
       expect(await store.findOperationByKey(`ethereum:${depositTx.toLowerCase()}:0`))
         .toMatchObject({ account: 'w3', status: 'completed' });
-      expect((await store.getHolderBalance('hkd', 'w3'))?.availableRaw).toBe(1_000_000n);
-      expect((await store.getReserve('hkd'))?.reserveRaw).toBe(1_000_000n);
+      expect((await store.getHolderBalance('usd', 'w3'))?.availableRaw).toBe(1_000_000n);
+      expect((await store.getReserve('usd'))?.reserveRaw).toBe(1_000_000n);
     } finally {
       nowSpy.mockRestore();
     }
@@ -977,9 +977,9 @@ describe('deposit scan cursor', () => {
 
   it('stops a stalled finalized-head read at the scan budget and settles a recorded payout', async () => {
     const store = new MemoryStore();
-    await store.putReserve({ assetId: 'hkd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
+    await store.putReserve({ assetId: 'usd', reserveRaw: 1000n, supplyRaw: 0n, dustRaw: 0n });
     await store.saveOperation({
-      id: 'op-paid', kind: 'deposit', assetId: 'hkd', account: 'w1',
+      id: 'op-paid', kind: 'deposit', assetId: 'usd', account: 'w1',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xpaid', logIndex: 0 },
       payoutRef: '0xmint', attempts: 0,
@@ -988,7 +988,7 @@ describe('deposit scan cursor', () => {
     // An unpaid deposit depends on the same RPC for receipt verification; a
     // head timeout says nothing about it, so it must stay queued.
     await store.saveOperation({
-      id: 'op-unpaid', kind: 'deposit', assetId: 'hkd', account: 'w2',
+      id: 'op-unpaid', kind: 'deposit', assetId: 'usd', account: 'w2',
       amountRaw: '1000', l1AmountRaw: '1000', status: 'pending',
       ref: { chain: 'ethereum', txHash: '0xunpaid', logIndex: 0 },
       attempts: 0,

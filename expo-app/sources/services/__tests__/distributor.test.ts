@@ -133,26 +133,26 @@ describe('distributor reads', () => {
   it('serves a catalog merged over the bundled registry, dropping unknown ids', async () => {
     const calls = mockFetch(() => ({
       items: [
-        { assetId: 'hkd' },
+        { assetId: 'usd' },
         { id: 'GOLD' },
-        { assetId: 'hkd' },
+        { assetId: 'usd' },
         { assetId: 'fake-coin' },
         { assetId: 'hkdap' },
         null,
       ],
     }));
-    // hkd, xau and hkdap all resolve; duplicates and unknown ids do not.
-    expect(await getExternalCatalog()).toEqual(['hkd', 'gold', 'hkdap']);
+    // usd, gold and hkdap all resolve; duplicates and unknown ids do not.
+    expect(await getExternalCatalog()).toEqual(['usd', 'gold', 'hkdap']);
     expect(calls[0].url).toBe('https://dist.example/api/assets');
     const listed = await getListedExternalAssets();
-    expect(listed.map((a) => a.symbol)).toEqual(['HKD', 'GOLD', 'HKDAP']);
+    expect(listed.map((a) => a.symbol)).toEqual(['USD', 'GOLD', 'HKDAP']);
   });
 
   it('carries funding instructions and falls back to the bundled rail', async () => {
     const calls = mockFetch(() => ({
       items: [
         {
-          assetId: 'hkd', depositKind: 'bank', referencePrefix: 'HKD',
+          assetId: 'usd', depositKind: 'bank', referencePrefix: 'USD',
           depositInstructions: 'Bank: 012-345-678',
         },
         { assetId: 'eth', depositKind: 'evm', depositAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
@@ -162,7 +162,7 @@ describe('distributor reads', () => {
     const entries = await getExternalCatalogEntries();
     expect(calls[0].url).toBe('https://dist.example/api/assets');
     expect(entries).toEqual([
-      { assetId: 'hkd', depositKind: 'bank', depositInstructions: 'Bank: 012-345-678', referencePrefix: 'HKD' },
+      { assetId: 'usd', depositKind: 'bank', depositInstructions: 'Bank: 012-345-678', referencePrefix: 'USD' },
       { assetId: 'eth', depositKind: 'evm', depositAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
       // unknown rail falls back to the registry, never to the server's string
       { assetId: 'gold', depositKind: 'vault' },

@@ -13,7 +13,7 @@ import {
 } from '../src/l1.js';
 
 const ASSET = {
-  ...DEFAULT_ASSETS.find((a) => a.assetId === 'hkd')!,
+  ...DEFAULT_ASSETS.find((a) => a.assetId === 'usd')!,
   l1TokenId: 'aa11',
   redemptionAddress: 'REDEEM-ADDR',
   signers: ['pub1', 'pub2'],
@@ -36,13 +36,13 @@ describe('L1 minter', () => {
     const w = wallet({ pendingSigns: vi.fn(async () => 1) });
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: true,
       signaturePollMs: 60_000, signerTimeoutMs: 30 });
-    await expect(minter.pay('hkd', 'holder', '100')).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(minter.pay('usd', 'holder', '100')).rejects.toMatchObject({ name: 'AbortError' });
     expect(w.pay).not.toHaveBeenCalled();
   });
   it('refuses to sign unless explicitly enabled', async () => {
     const w = wallet();
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: false });
-    await expect(minter.issue('hkd', '100')).rejects.toThrow(/disabled/);
+    await expect(minter.issue('usd', '100')).rejects.toThrow(/disabled/);
     expect(w.reissue).not.toHaveBeenCalled();
   });
 
@@ -50,7 +50,7 @@ describe('L1 minter', () => {
     const minter = new BigtAiL1Minter({
       wallet: wallet(), assets: [{ ...ASSET, l1TokenId: undefined }], live: true,
     });
-    await expect(minter.issue('hkd', '100')).rejects.toThrow(/l1TokenId/);
+    await expect(minter.issue('usd', '100')).rejects.toThrow(/l1TokenId/);
   });
 
   it('reissues, then multi-signs and pays the holder — in that order', async () => {
@@ -63,9 +63,9 @@ describe('L1 minter', () => {
       pay: vi.fn(async () => { calls.push('pay'); return { txHash: 't1' }; }),
     });
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: true, signaturePollMs: 0 });
-    expect(await minter.issue('hkd', '100')).toEqual({ txHash: 'b1' });
+    expect(await minter.issue('usd', '100')).toEqual({ txHash: 'b1' });
     expect(calls).toEqual(['reissue']);
-    expect(await minter.pay('hkd', 'holder', '100')).toEqual({ txHash: 't1' });
+    expect(await minter.pay('usd', 'holder', '100')).toEqual({ txHash: 't1' });
     expect(calls).toEqual(['reissue', 'multiSign', 'pay']);
     expect(w.pay).toHaveBeenCalledWith('aa11', 'holder', '100');
   });
@@ -79,21 +79,21 @@ describe('L1 minter', () => {
       pay: vi.fn(async () => { calls.push('pay'); return { txHash: 't1' }; }),
     });
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: true, signaturePollMs: 0 });
-    expect(await minter.pay('hkd', 'holder', '100')).toEqual({ txHash: 't1' });
+    expect(await minter.pay('usd', 'holder', '100')).toEqual({ txHash: 't1' });
     expect(calls).toEqual(['multiSign', 'pay']);
   });
 
   it('fails loudly when a token block never collects its signatures', async () => {
     const w = wallet({ pendingSigns: vi.fn(async () => 2) });
     const minter = new BigtAiL1Minter({ wallet: w, assets: [ASSET], live: true, signaturePollMs: 0 });
-    await expect(minter.pay('hkd', 'holder', '100')).rejects.toThrow(/signature/);
+    await expect(minter.pay('usd', 'holder', '100')).rejects.toThrow(/signature/);
     expect(w.pay).not.toHaveBeenCalled();
   });
 
   it('rejects a zero amount and an empty holder', async () => {
     const minter = new BigtAiL1Minter({ wallet: wallet(), assets: [ASSET], live: true });
-    await expect(minter.issue('hkd', '0')).rejects.toThrow(/amount/);
-    await expect(minter.pay('hkd', '', '1')).rejects.toThrow(/account/);
+    await expect(minter.issue('usd', '0')).rejects.toThrow(/amount/);
+    await expect(minter.pay('usd', '', '1')).rejects.toThrow(/account/);
   });
 });
 
@@ -102,7 +102,7 @@ describe('L1 redemption source', () => {
     blockHash: 'bh', txHash: 'th', index: 0, valueRaw: 500n,
     tokenId: 'aa11', address: 'REDEEM-ADDR', confirmed: true,
     spent: false, spendPending: false,
-    memo: redemptionMemo('hkd', '500', 'w1'),
+    memo: redemptionMemo('usd', '500', 'w1'),
     ...over,
   });
 
@@ -119,7 +119,7 @@ describe('L1 redemption source', () => {
     const source = new BigtAiRedemptionSource(w, [ASSET]);
     const rows = await source.redemptions(0);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ assetId: 'hkd', txHash: 'th', l1Raw: '500', chain: 'l1-order', logIndex: 0 });
+    expect(rows[0]).toMatchObject({ assetId: 'usd', txHash: 'th', l1Raw: '500', chain: 'l1-order', logIndex: 0 });
   });
 
   it('does nothing for an asset with no redemption address', async () => {
@@ -135,14 +135,14 @@ describe('redemption verifier', () => {
     blockHash: 'bh', txHash: 'th', index: 0, valueRaw: 500n,
     tokenId: 'aa11', address: 'REDEEM-ADDR', confirmed: true,
     spent: false, spendPending: false,
-    memo: redemptionMemo('hkd', '500', 'w1'),
+    memo: redemptionMemo('usd', '500', 'w1'),
     ...over,
   });
 
   const op = (over: Partial<Operation> = {}): Operation => ({
     id: 'op1',
     kind: 'redeem',
-    assetId: 'hkd',
+    assetId: 'usd',
     account: 'w1',
     amountRaw: '500',
     l1AmountRaw: '500',
@@ -210,7 +210,7 @@ describe('redemption verifier', () => {
       output({ tokenId: 'other' }),
       output({ txHash: 'other-tx' }),
       // Same token/amount/address, but not bound to this account.
-      output({ memo: redemptionMemo('hkd', '500', 'someone-else') }),
+      output({ memo: redemptionMemo('usd', '500', 'someone-else') }),
       output({ memo: '' }),
     ];
     for (const candidate of cases) {
@@ -250,7 +250,7 @@ describe('redemption verifier', () => {
 
 describe('treasury guard', () => {
   it('fails loudly instead of half-releasing', async () => {
-    await expect(new RefusingTreasury().release('hkd', 'w', '1')).rejects.toThrow(/HSM\/MPC/);
+    await expect(new RefusingTreasury().release('usd', 'w', '1')).rejects.toThrow(/HSM\/MPC/);
   });
 });
 

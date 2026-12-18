@@ -60,12 +60,12 @@ describe('discovery endpoints', () => {
     const body = res.json() as {
       items: Array<{ assetId: string; decimals: number; depositKind: string; depositInstructions?: string; referencePrefix?: string }>;
     };
-    expect(body.items.map((i) => i.assetId)).toEqual(['hkd', 'usd', 'gold', 'eth']);
+    expect(body.items.map((i) => i.assetId)).toEqual(['usd', 'gold', 'eth']);
     expect(body.items.every((i) => i.decimals === 6)).toBe(true);
     // the funding rail travels with the listing so the wallet never hardcodes it
-    expect(body.items.map((i) => i.depositKind)).toEqual(['bank', 'bank', 'vault', 'evm']);
+    expect(body.items.map((i) => i.depositKind)).toEqual(['bank', 'vault', 'evm']);
     expect(body.items[0].depositInstructions).toBeTruthy();
-    expect(body.items[0].referencePrefix).toBe('HKD');
+    expect(body.items[0].referencePrefix).toBe('USD');
   });
 
   it('requires an account for balances and treats unknown assets as zero', async () => {
@@ -75,7 +75,7 @@ describe('discovery endpoints', () => {
     const res = await app.inject({ method: 'GET', url: `/balances?account=${ACCOUNT}` });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { items: Array<{ available: string }> };
-    expect(body.items).toHaveLength(4);
+    expect(body.items).toHaveLength(3);
     expect(body.items.every((i) => i.available === '0')).toBe(true);
   });
 
@@ -96,7 +96,7 @@ describe('transfers', () => {
 
     const bad = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'x', amount: '1.5' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'x', amount: '1.5' },
     });
     expect(bad.statusCode).toBe(400);
   });
@@ -104,20 +104,20 @@ describe('transfers', () => {
   it('refuses a transfer without balance and moves the balance when there is one', async () => {
     const broke = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
     });
     expect(broke.statusCode).toBe(409);
 
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
     const ok = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
     });
     expect(ok.statusCode).toBe(200);
     const { id, status } = ok.json() as { id: string; status: string };
     expect(status).toBe('pending');
 
-    const balance = await store.getHolderBalance('hkd', ACCOUNT);
+    const balance = await store.getHolderBalance('usd', ACCOUNT);
     expect(balance?.availableRaw).toBe(90n);
     expect(balance?.pendingRaw).toBe(10n);
 
@@ -127,14 +127,14 @@ describe('transfers', () => {
   });
 
   it('is idempotent when the client supplies a key', async () => {
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
     const body = {
-      account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10', idempotencyKey: 'req-1',
+      account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10', idempotencyKey: 'req-1',
     };
     const first = await app.inject({ method: 'POST', url: '/transfers', payload: body });
     const second = await app.inject({ method: 'POST', url: '/transfers', payload: body });
     // The second call does not debit again.
-    const balance = await store.getHolderBalance('hkd', ACCOUNT);
+    const balance = await store.getHolderBalance('usd', ACCOUNT);
     expect(balance?.pendingRaw).toBe(10n);
     expect((first.json() as { id: string }).id).toBeDefined();
     expect((second.json() as { id: string }).id).toBe((first.json() as { id: string }).id);
@@ -150,13 +150,13 @@ describe('mint requests', () => {
   });
 
   it('refuses a mint with no reserve credited', async () => {
-    const res = await mint({ account: ACCOUNT, assetId: 'hkd', amount: '10' });
+    const res = await mint({ account: ACCOUNT, assetId: 'usd', amount: '10' });
     expect(res.statusCode).toBe(409);
   });
 
   it('refuses the wallet bearer without the operator mint credential', async () => {
-    await seedReserve('hkd', 100n, 0n);
-    const body = { account: ACCOUNT, assetId: 'hkd', amount: '10' };
+    await seedReserve('usd', 100n, 0n);
+    const body = { account: ACCOUNT, assetId: 'usd', amount: '10' };
     // The wallet's public bearer must not reach mint authority.
     const bearerOnly = await app.inject({
       method: 'POST', url: '/mint-requests', payload: body,
@@ -167,19 +167,19 @@ describe('mint requests', () => {
   });
 
   it('refuses a mint above the reserve and accepts one within it', async () => {
-    await seedReserve('hkd', 100n, 0n);
-    const tooMuch = await mint({ account: ACCOUNT, assetId: 'hkd', amount: '101' });
+    await seedReserve('usd', 100n, 0n);
+    const tooMuch = await mint({ account: ACCOUNT, assetId: 'usd', amount: '101' });
     expect(tooMuch.statusCode).toBe(409);
 
-    const ok = await mint({ account: ACCOUNT, assetId: 'hkd', amount: '100' });
+    const ok = await mint({ account: ACCOUNT, assetId: 'usd', amount: '100' });
     expect(ok.statusCode).toBe(200);
     expect((ok.json() as { status: string }).status).toBe('pending');
   });
 
   it('does not debit supply at request time — only the executor does', async () => {
-    await seedReserve('hkd', 100n, 0n);
-    await mint({ account: ACCOUNT, assetId: 'hkd', amount: '100' });
-    const reserve = await store.getReserve('hkd');
+    await seedReserve('usd', 100n, 0n);
+    await mint({ account: ACCOUNT, assetId: 'usd', amount: '100' });
+    const reserve = await store.getReserve('usd');
     expect(reserve?.supplyRaw).toBe(0n);
   });
 });
@@ -358,11 +358,11 @@ describe('transfers gate', () => {
     await rebuild({ store, auth: authFromEnv({}) });
     const res = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
     });
     // Accepting it would debit a balance that no worker can ever settle.
     expect(res.statusCode).toBe(501);
-    expect(await store.getHolderBalance('hkd', ACCOUNT)).toBeUndefined();
+    expect(await store.getHolderBalance('usd', ACCOUNT)).toBeUndefined();
   });
 
   it('refuses the shared bearer, which cannot prove account ownership', async () => {
@@ -371,24 +371,24 @@ describe('transfers gate', () => {
       auth: authFromEnv({ AUTH_MODE: 'bearer', API_TOKEN: 'bearer-secret' }),
       transfersEnabled: true,
     });
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
     const res = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
       headers: { authorization: 'Bearer bearer-secret' },
     });
     expect(res.statusCode).toBe(403);
     expect((res.json() as { error: string }).error).toMatch(/account ownership/);
-    expect((await store.getHolderBalance('hkd', ACCOUNT))?.availableRaw).toBe(100n);
+    expect((await store.getHolderBalance('usd', ACCOUNT))?.availableRaw).toBe(100n);
   });
 });
 
 describe('statement and health', () => {
   it('maps operations to in/out movements with the L1 amount', async () => {
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
     await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
     });
     const res = await app.inject({ method: 'GET', url: `/statement?account=${ACCOUNT}` });
     const body = res.json() as { items: Array<{ direction: string; amount: string; status: string }> };
@@ -416,7 +416,7 @@ describe('statement and health', () => {
   });
 
   it('reports unhealthy when supply exceeds reserve, per asset', async () => {
-    await seedReserve('hkd', 100n, 100n);
+    await seedReserve('usd', 100n, 100n);
     await seedReserve('usd', 100n, 101n);
     const res = await app.inject({ method: 'GET', url: '/health' });
     expect(res.statusCode).toBe(200);
@@ -651,11 +651,11 @@ describe('authentication', () => {
     await rebuild({ store, auth, transfersEnabled: true });
 
     const timestamp = String(Date.now());
-    const body = { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' };
+    const body = { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' };
     const signature = signRequest('hmac-secret', {
       method: 'POST', path: '/transfers', account: ACCOUNT, timestamp, body,
     });
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
 
     const denied = await app.inject({
       method: 'POST',
@@ -684,10 +684,10 @@ describe('authentication', () => {
 
 describe('executor transitions', () => {
   it('advances an operation and refuses to undo a completed one', async () => {
-    await seedBalance('hkd', 100n);
+    await seedBalance('usd', 100n);
     const created = await app.inject({
       method: 'POST', url: '/transfers',
-      payload: { account: ACCOUNT, assetId: 'hkd', to: 'wallet-2', amount: '10' },
+      payload: { account: ACCOUNT, assetId: 'usd', to: 'wallet-2', amount: '10' },
     });
     const { id } = created.json() as { id: string };
 

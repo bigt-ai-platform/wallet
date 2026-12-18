@@ -1,6 +1,6 @@
 # asset-issuer
 
-Issuer service for the four tradable `L1-order` assets — HKD, USD, XAU and the
+Issuer service for the three tradable `L1-order` assets — USD, GOLD and the
 custodial ETH token — implementing the API the wallet already speaks
 (`expo-app/sources/services/distributor.ts`).
 

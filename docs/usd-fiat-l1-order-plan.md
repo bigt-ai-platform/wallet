@@ -66,7 +66,7 @@ charged back, a bank wire cannot. Instant minting is therefore backed by a
 | Piece | State |
 |---|---|
 | `USD` registry entry | `expo-app/sources/lib/externalAssets.ts` — `orderTrading.enabled = true`, **no `l1TokenId`** |
-| USD markets | `expo-app/sources/lib/markets.ts` — `ETH/USD`, `GOLD/USD`, `HKD/USD` |
+| USD markets | `expo-app/sources/lib/markets.ts` — `ETH/USD`, `GOLD/USD` |
 | Issuer config | `services/asset-issuer/src/config.ts` — USD row with `depositKind: 'bank'`, 6 decimals, caps; **no token id, signers or policy** |
 | Issuer API | `/assets`, `/balances`, `/statement`, `/deposits`, `/mint-requests`, `/redeem-intents` |
 | Wallet deposit UI | `/deposit` is EVM/USDT-only; `/external-asset` shows bank instructions + a client-generated reference behind manual distributor settings |
@@ -92,7 +92,7 @@ charged back, a bank wire cannot. Instant minting is therefore backed by a
    coin → method → checkout flow.
 6. **Fake USD risk.** `expo-app/sources/lib/issuerQuote.ts` only requires
    canonical token ids for `USDT`. Once USD-X is tradable, a same-named impostor
-   could become the market quote unless USD/HKD/GOLD are added to the
+   could become the market quote unless USD/GOLD are added to the
    canonical-only set.
 7. **Policy friction.** The design says USD-X uses an on-chain
    `StablecoinPolicy` allowlist. If every depositor must be added before minting,
@@ -858,7 +858,7 @@ distributor adapter for non-issuer rails only.
   available/withdrawable) and show “Held for review” in the wallet. A hold is a
   risk control; the ledger rows are not silently rewritten.
 - `lib/issuerQuote.ts` / `trade.tsx`: require canonical token ids for `USD`,
-  `HKD` and `GOLD` once they are issuer-backed. An unreachable issuer must omit
+  `GOLD` once they are issuer-backed. An unreachable issuer must omit
   the USD market, never fall back to a same-named token.
 - `USD` in `externalAssets.ts` gets the issued `l1TokenId`; the order book
   already supports a non-`bc` quote (`getOrderPriceShift` returns 6).
@@ -1009,7 +1009,7 @@ wire can ship first; instant rails follow.
 | PCI / card data | Hosted checkout only; no card data in the wallet or issuer |
 | Regulatory (e-money/money transmission) | Legal gate; licensed provider if needed |
 | On-chain allowlist friction | Batch policy updates or use DENYLIST with off-chain KYC; decide in P0 |
-| Fake USD token | Canonical `l1TokenId` for USD/HKD/GOLD; no name fallback |
+| Fake USD token | Canonical `l1TokenId` for USD/GOLD; no name fallback |
 
 Open decisions:
 

@@ -67,12 +67,12 @@ test.describe('external assets', () => {
     await page.goto('/');
     await gotoExternalAssets(page);
 
-    // The mock reports 1000.000000 for every asset; HKD is the first row.
-    await expect(page.getByTestId('ext-balance-hkd')).toContainText('1,000');
+    // The mock reports 1000.000000 for every asset; USD is the first row.
+    await expect(page.getByTestId('ext-balance-usd')).toContainText('1,000');
 
-    // HKD is a bank rail: instructions + a reference, never an EVM address.
+    // USD is a bank rail: instructions + a reference, never an EVM address.
     await expect(page.getByTestId('ext-deposit')).toBeVisible();
-    await expect(page.getByTestId('ext-deposit-ref')).toContainText('HKD-');
+    await expect(page.getByTestId('ext-deposit-ref')).toContainText('USD-');
   });
 
   test('submits a transfer and reports it', async ({ page }) => {
@@ -94,8 +94,8 @@ test.describe('external assets', () => {
     await page.goto('/');
 
     await expect(page.getByTestId('home-external-assets')).toBeVisible();
-    await expect(page.getByTestId('home-external-hkd')).toContainText('HKD');
-    await expect(page.getByTestId('home-external-hkd')).toContainText('1,000');
+    await expect(page.getByTestId('home-external-usd')).toContainText('USD');
+    await expect(page.getByTestId('home-external-usd')).toContainText('1,000');
   });
 
   test('stays hidden without a distributor', async ({ page }) => {

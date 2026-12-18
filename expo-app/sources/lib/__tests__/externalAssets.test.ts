@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   EXTERNAL_ASSETS,
   buildDepositReference,
-  HKD,
   HKDAP,
   ETH_TOKEN,
   USD,
@@ -20,9 +19,9 @@ import {
 } from '../externalAssets';
 
 describe('external asset registry', () => {
-  it('ships the four tradable assets at 6 decimals', () => {
+  it('ships the three tradable assets at 6 decimals', () => {
     const tradable = tradableExternalAssets();
-    expect(tradable.map((a) => a.id).sort()).toEqual(['eth', 'gold', 'hkd', 'usd']);
+    expect(tradable.map((a) => a.id).sort()).toEqual(['eth', 'gold', 'usd']);
     for (const asset of tradable) {
       expect(asset.decimals).toBe(6);
       expect(asset.orderTrading.decimals).toBe(6);
@@ -51,8 +50,8 @@ describe('external asset registry', () => {
     expect(JSON.stringify(EXTERNAL_ASSETS)).not.toMatch(/0x[0-9a-fA-F]{40}/);
   });
 
-  it('declares the permissioned controls on the fiat tokens', () => {
-    for (const asset of [HKD, USD]) {
+  it('declares the permissioned controls on the fiat token', () => {
+    for (const asset of [USD]) {
       expect(asset.compliance).toEqual({
         permissioned: true,
         allowlistRequired: true,
@@ -68,16 +67,18 @@ describe('external asset registry', () => {
   });
 
   it('looks up by id or symbol, case-insensitively', () => {
-    expect(findExternalAsset('hkd')?.symbol).toBe('HKD');
-    expect(findExternalAsset('HKD')?.id).toBe('hkd');
+    expect(findExternalAsset('usd')?.symbol).toBe('USD');
+    expect(findExternalAsset('USD')?.id).toBe('usd');
     expect(findExternalAsset('  HkdAp ')?.id).toBe('hkdap');
+    // HKD-X is not a tradable asset (only HKDAP remains, rail-only).
+    expect(findExternalAsset('hkd')).toBeUndefined();
     expect(findExternalAsset('usdt')).toBeUndefined();
     expect(isExternalAsset('nope')).toBe(false);
   });
 
   it('maps an issued token id back to its asset once the ceremony has run', () => {
     expect(findExternalAssetByTokenId('deadbeef')).toBeUndefined();
-    const issued = { ...HKD, orderTrading: { ...HKD.orderTrading, l1TokenId: 'ABCDEF' } };
+    const issued = { ...USD, orderTrading: { ...USD.orderTrading, l1TokenId: 'ABCDEF' } };
     expect(issued.orderTrading.l1TokenId).toBe('ABCDEF');
     // The registry intentionally has no l1TokenId until issuance.
     expect(tradableExternalAssets().every((a) => a.orderTrading.l1TokenId === undefined)).toBe(true);
@@ -88,31 +89,30 @@ describe('external asset registry', () => {
   });
 
   it('parses and formats with the declared decimals (no floats)', () => {
-    expect(parseExternalAmount('1.5', HKD)).toBe(BigInt(1_500_000));
-    expect(parseExternalAmount('0.000001', HKD)).toBe(BigInt(1));
-    expect(formatExternalAmount(BigInt(1_500_000), HKD)).toBe('1.5');
-    expect(formatExternalAmount('1234567', HKD)).toBe('1.234567');
+    expect(parseExternalAmount('1.5', USD)).toBe(BigInt(1_500_000));
+    expect(parseExternalAmount('0.000001', USD)).toBe(BigInt(1));
+    expect(formatExternalAmount(BigInt(1_500_000), USD)).toBe('1.5');
+    expect(formatExternalAmount('1234567', USD)).toBe('1.234567');
   });
 
   it('rejects over-precision and junk amounts', () => {
-    expect(isValidExternalAmount('1.0000001', HKD)).toBe(false);
-    expect(isValidExternalAmount('abc', HKD)).toBe(false);
-    expect(isValidExternalAmount('', HKD)).toBe(false);
-    expect(() => parseExternalAmount('1.0000001', HKD)).toThrow();
+    expect(isValidExternalAmount('1.0000001', USD)).toBe(false);
+    expect(isValidExternalAmount('abc', USD)).toBe(false);
+    expect(isValidExternalAmount('', USD)).toBe(false);
+    expect(() => parseExternalAmount('1.0000001', USD)).toThrow();
   });
 
   it('declares a funding rail per asset', () => {
-    expect(HKD.depositKind).toBe('bank');
     expect(USD.depositKind).toBe('bank');
     expect(GOLD.depositKind).toBe('vault');
     expect(ETH_TOKEN.depositKind).toBe('evm');
   });
 
   it('builds a deterministic, bank-safe payment reference', () => {
-    const ref = buildDepositReference(HKD, '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', 'abc123');
-    expect(ref).toBe('HKD-ETTPYT-ABC123');
+    const ref = buildDepositReference(USD, '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', 'abc123');
+    expect(ref).toBe('USD-ETTPYT-ABC123');
     // same inputs, same reference
-    expect(buildDepositReference(HKD, '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', 'abc123')).toBe(ref);
+    expect(buildDepositReference(USD, '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', 'abc123')).toBe(ref);
     // bank reference fields reject anything outside A-Z0-9-
     expect(ref).toMatch(/^[A-Z0-9-]+$/);
     expect(ref.length).toBeLessThanOrEqual(32);
@@ -129,6 +129,6 @@ describe('external asset registry', () => {
   });
 
   it('lists every asset from one source', () => {
-    expect(listExternalAssets().map((a) => a.id)).toEqual(['hkd', 'usd', 'gold', 'eth', 'hkdap']);
+    expect(listExternalAssets().map((a) => a.id)).toEqual(['usd', 'gold', 'eth', 'hkdap']);
   });
 });

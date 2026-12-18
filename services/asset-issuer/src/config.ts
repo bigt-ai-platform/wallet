@@ -120,18 +120,6 @@ export interface AssetConfig {
 
 export const DEFAULT_ASSETS: AssetConfig[] = [
   {
-    assetId: 'hkd',
-    symbol: 'HKD',
-    depositKind: 'bank',
-    depositInstructions: 'Bank transfer to the segregated HKD reserve account (details issued out of band); include the reference below.',
-    referencePrefix: 'HKD',
-    externalDecimals: 6,
-    l1Decimals: 6,
-    maxSupplyRaw: 10n ** 18n,
-    maxMintRaw: 10n ** 12n,
-    enabled: true,
-  },
-  {
     assetId: 'usd',
     symbol: 'USD',
     depositKind: 'bank',

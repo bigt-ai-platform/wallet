@@ -15,7 +15,7 @@ describe('issuer quote tokens', () => {
       { assetId: 'usdt', symbol: 'USDT', l1TokenId: USDT_CANONICAL },
       // A second publisher must not override the first.
       { assetId: 'usdt2', symbol: 'USDT', l1TokenId: USDT_IMPOSTOR },
-      { assetId: 'hkd', symbol: 'HKD' },
+      { assetId: 'usd', symbol: 'USD' },
     ])).toEqual({ USDT: USDT_CANONICAL, USDT2: USDT_IMPOSTOR });
   });
 

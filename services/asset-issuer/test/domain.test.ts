@@ -18,7 +18,7 @@ import {
 const op = (over: Partial<Operation> = {}): Operation => ({
   id: 'op1',
   kind: 'deposit',
-  assetId: 'hkd',
+  assetId: 'usd',
   account: 'u1',
   amountRaw: '1000',
   l1AmountRaw: '1000',
@@ -30,7 +30,7 @@ const op = (over: Partial<Operation> = {}): Operation => ({
 });
 
 const entry = (over: Partial<ReserveEntry> = {}): ReserveEntry => ({
-  assetId: 'hkd',
+  assetId: 'usd',
   reserveRaw: 1000n,
   supplyRaw: 0n,
   dustRaw: 0n,
@@ -155,7 +155,7 @@ describe('reserve invariant', () => {
 
   it('reconciles per asset and reports the overflow, never a bare boolean', () => {
     const breaches = reconcile([
-      entry({ assetId: 'hkd', reserveRaw: 100n, supplyRaw: 100n }),
+      entry({ assetId: 'usd', reserveRaw: 100n, supplyRaw: 100n }),
       entry({ assetId: 'usd', reserveRaw: 100n, supplyRaw: 120n }),
       entry({ assetId: 'gold', reserveRaw: 0n, supplyRaw: 1n }),
     ]);
