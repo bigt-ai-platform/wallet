@@ -54,7 +54,6 @@ export default function PublicBalanceScreen() {
   // Rich list of the base token when no address is entered (null = address mode).
   const [top, setTop] = React.useState<HolderTotal[] | null>(null);
   const [topTokenName, setTopTokenName] = React.useState('BIG');
-  const [tokenDecimals, setTokenDecimals] = React.useState<Record<string, number>>({});
   const [loading, setLoading] = React.useState(false);
   const [searched, setSearched] = React.useState(false);
   const [error, setError] = React.useState('');
@@ -81,7 +80,10 @@ export default function PublicBalanceScreen() {
       setSearched(true);
       return;
     }
-    setTop(sumByAddress(res.data ?? [], TOP_HOLDERS_LIMIT));
+    const rows = res.data ?? [];
+    const tokenName = rows.find((o) => o.tokenname)?.tokenname;
+    if (tokenName) setTopTokenName(tokenName);
+    setTop(sumByAddress(rows, TOP_HOLDERS_LIMIT));
     setUtxos([]);
     setSearched(true);
   };
@@ -92,18 +94,6 @@ export default function PublicBalanceScreen() {
     setLoading(true);
     setExpandedKey(null);
     try {
-      // Best-effort per-token decimals from the public token list so amounts
-      // display in whole units (BIG = 6 decimals), like the Java page uses
-      // Token.getDecimals().
-      const tokens = await httpService.getTokensItemList().catch(() => ({ success: false, data: undefined }) as any);
-      const map: Record<string, number> = {};
-      (tokens?.data ?? []).forEach((tok: any) => {
-        if (tok && tok.tokenid && tok.decimals != null) map[tok.tokenid] = Number(tok.decimals);
-      });
-      setTokenDecimals(map);
-      const base = (tokens?.data ?? []).find((tok: any) => tok?.tokenid === BASE_TOKEN_ID);
-      setTopTokenName(base?.tokenname || 'BIG');
-
       // No address: show the 50 largest holder addresses of the base token.
       if (!addr) {
         await loadTop();
@@ -182,8 +172,9 @@ export default function PublicBalanceScreen() {
 
   // Java formats balances with the token's own metadata decimals; the base
   // token "bc" uses NetworkParameters.BIGT_AI_DECIMAL, other tokens
-  // default to 0 (Java Token default).
-  const decimalsOf = (tokenId: string): number => decimalsFor(tokenId, tokenDecimals[tokenId]);
+  // default to 0 (Java Token default). The public page has no token list
+  // loaded, so use the known convention instead of fetching all tokens.
+  const decimalsOf = (tokenId: string): number => decimalsFor(tokenId);
 
   // Visiting the page without an address lists the 50 largest holder addresses
   // of the base token instead of asking for one.
