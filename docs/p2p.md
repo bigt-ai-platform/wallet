@@ -457,6 +457,9 @@ and the buyer pays it directly. Selecting PayPal in the wallet switches the
 ad's currency to USD automatically (the CNY rails switch it back to CNY).
 PayPal is exclusive in the ad form: it cannot be combined with a CNY rail in
 one ad because the ad quotes a single currency.
+The WeChat and Alipay profile forms also accept a payment QR image (stored as
+an image data URL, capped at the engine's 700,000-character limit); it is
+frozen into the buyer's payment instructions and shown on the swap card.
 There is no device-read bridge for PayPal yet, so the buyer's “Verify with my
 phone” action is hidden and the evidence path stays manual confirm / dispute.
 `services/p2p-verify` still ships a PayPal REST client for operators —

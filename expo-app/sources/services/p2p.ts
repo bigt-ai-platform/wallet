@@ -592,7 +592,13 @@ export async function cosignEscrow(
 /** Seller: upsert a CNY collection profile. */
 export async function saveProfile(
   id: P2pIdentity,
-  input: { method: P2pCnyRail; accountName: string; account: string; bankName?: string },
+  input: {
+    method: P2pCnyRail;
+    accountName: string;
+    account: string;
+    bankName?: string;
+    qr?: string;
+  },
 ): Promise<{ ok: boolean; method: string }> {
   const body = signedBody(id.key, id.did, { ...input, requestPath: '/profiles' });
   return request('/profiles', body);

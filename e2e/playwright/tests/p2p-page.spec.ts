@@ -196,6 +196,54 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-profile-method-paypal')).toBeVisible();
   });
 
+  test('attaches a WeChat QR image to the profile and keeps it off PayPal', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({
+      json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] },
+    }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    let posted: Record<string, unknown> | null = null;
+    await page.route('**/profiles', (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posted = JSON.parse(route.request().postData() || '{}');
+      return route.fulfill({ json: { ok: true, method: posted.method } });
+    });
+    await createWallet(page, 'P2pFixturePassword123');
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+    await expect(page.getByTestId('p2p-profile-qr')).toBeVisible();
+
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByTestId('p2p-profile-qr-pick').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: 'wechat-qr.png', mimeType: 'image/png', buffer: png });
+    await expect(page.getByTestId('p2p-profile-qr-preview')).toBeVisible();
+    await page.getByTestId('p2p-profile-name').fill('Self');
+    await page.getByTestId('p2p-profile-account').fill('wxid_self');
+    await page.getByTestId('p2p-profile-save').click();
+    await expect(page.getByTestId('p2p-notice')).toContainText('Profile saved');
+    expect(posted?.method).toBe('wechat');
+    expect(String(posted?.qr)).toMatch(/^data:image\/png;base64,/);
+
+    // PayPal does not offer the QR uploader, and a later WeChat profile save
+    // can remove the image by clearing the preview before saving.
+    await page.getByTestId('p2p-profile-method-paypal').click();
+    await expect(page.getByTestId('p2p-profile-qr')).toHaveCount(0);
+    await page.getByTestId('p2p-profile-method-wechat').click();
+    const chooser2Promise = page.waitForEvent('filechooser');
+    await page.getByTestId('p2p-profile-qr-pick').click();
+    const chooser2 = await chooser2Promise;
+    await chooser2.setFiles({ name: 'wechat-qr.png', mimeType: 'image/png', buffer: png });
+    await expect(page.getByTestId('p2p-profile-qr-preview')).toBeVisible();
+    await page.getByTestId('p2p-profile-qr-remove').click();
+    await expect(page.getByTestId('p2p-profile-qr-preview')).toHaveCount(0);
+  });
+
   test('a late profile response cannot fill a different wallet', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));

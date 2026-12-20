@@ -56,7 +56,12 @@ function sweepTick(a: TestApp): Promise<void> {
 
 type TestApp = Awaited<ReturnType<typeof buildApp>>;
 
-async function saveProfile(a: TestApp, method = "wechat", account = "wxid_pay888") {
+async function saveProfile(
+  a: TestApp,
+  method = "wechat",
+  account = "wxid_pay888",
+  qr?: string,
+) {
   const r = await a.inject({
     method: "POST",
     url: "/profiles",
@@ -65,6 +70,7 @@ async function saveProfile(a: TestApp, method = "wechat", account = "wxid_pay888
       accountName: "Zhang San",
       account,
       ...(method === "bank" ? { bankName: "ICBC 1234" } : {}),
+      ...(qr ? { qr } : {}),
       requestMethod: "POST",
       requestPath: "/profiles",
     }),
@@ -157,6 +163,25 @@ describe("fiat rails (docs/p2p.md)", () => {
     expect(body.currency).toBe("USD");
     expect(body.account).toBe("seller@paypal.example");
     expect(body.amount).toBe("715");
+  });
+
+  it("freezes the seller's WeChat payment QR into the instructions", async () => {
+    const a = await app();
+    const qr = "data:image/png;base64,iVBORw0KGgo=";
+    await saveProfile(a, "wechat", "wxid_qr", qr);
+    const swapId = await toEscrowLocked(a, "wechat");
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const r = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(r.statusCode).toBe(201);
+    expect(r.json().qr).toBe(qr);
+    expect(r.json().method).toBe("wechat");
   });
 
   it("lets a seller fill a PayPal buy bid and shows the seller's PayPal details to the buyer", async () => {

@@ -1,9 +1,11 @@
 import * as React from 'react';
 import {
   View, Text, ScrollView, ActivityIndicator, TouchableOpacity,
-  TextInput, Image, Linking, AppState,
+  TextInput, Image, Linking, AppState, Platform,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { useTranslation } from 'react-i18next';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useWallet } from '@/state/wallet';
@@ -29,6 +31,7 @@ import { exceedsBalance, findBalance, amountToRaw, perUnitPrice, totalAmount, se
 import { checkP2pFill, filterP2pOrders } from '@/lib/p2pOrderBook';
 import { mergeSwaps } from '@/lib/p2pSwapMerge';
 import { railCurrency, railLabel, toggleRailSelection } from '@/lib/p2pRails';
+import { profileQrDataUrl, profileQrVerdict, railUsesQr } from '@/lib/p2pProfileQr';
 import { P2P_BIG_FEE, escrowDepositFee } from 'p2p-protocol';
 import { txFeeAmount, txFeeRaw } from '@/lib/txFee';
 import { formatTokenAmount } from '@/lib/tokenformat';
@@ -222,6 +225,7 @@ export default function P2pScreen() {
   const [profileName, setProfileName] = React.useState('');
   const [profileAccount, setProfileAccount] = React.useState('');
   const [profileBank, setProfileBank] = React.useState('');
+  const [profileQr, setProfileQr] = React.useState('');
 
   const keyHex = isUnlocked ? getUnlockedWallet()?.wallet.privateKey : undefined;
   const keyType = getUnlockedWallet()?.wallet.keyType;
@@ -275,6 +279,7 @@ export default function P2pScreen() {
     setProfileName('');
     setProfileAccount('');
     setProfileBank('');
+    setProfileQr('');
   }, [identity?.did]);
 
   const loadOrders = React.useCallback(async () => {
@@ -463,6 +468,7 @@ export default function P2pScreen() {
     setProfileName(saved?.accountName ?? '');
     setProfileAccount(saved?.account ?? '');
     setProfileBank(saved?.bankName ?? '');
+    setProfileQr(saved?.qr ?? '');
   }, [profileMethod, profiles]);
 
   const pickRail = (rail: string) => {
@@ -1274,6 +1280,7 @@ export default function P2pScreen() {
         accountName: profileName.trim(),
         account: profileAccount.trim(),
         ...(profileMethod === 'bank' && profileBank.trim() ? { bankName: profileBank.trim() } : {}),
+        ...(profileQr ? { qr: profileQr } : {}),
       });
       setNotice({ ok: true, text: t('p2p.profileSaved') });
       await loadProfiles();
@@ -1281,6 +1288,59 @@ export default function P2pScreen() {
       setNotice({ ok: false, text: e instanceof Error ? e.message : t('p2p.actionFailed') });
     } finally {
       setBusy(false);
+    }
+  };
+
+  /**
+   * Pick a seller QR image (WeChat/Alipay scan-to-pay) and keep it as a data
+   * URL on the profile. The engine freezes it into payment instructions when a
+   * swap is locked, so the buyer can scan it from the swap card.
+   */
+  const pickProfileQr = async () => {
+    const apply = (dataUrl: string | null) => {
+      if (!dataUrl) return;
+      const verdict = profileQrVerdict(dataUrl);
+      if (verdict !== 'ok') {
+        setNotice({
+          ok: false,
+          text: t(verdict === 'too-large' ? 'p2p.profileQrTooLarge' : 'p2p.actionFailed'),
+        });
+        return;
+      }
+      setProfileQr(dataUrl);
+    };
+    try {
+      if (Platform.OS === 'web') {
+        const picked = await new Promise<string | null>((resolve) => {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = 'image/*';
+          input.onchange = () => {
+            const file = input.files?.[0];
+            if (!file || !file.type.startsWith('image/')) { resolve(null); return; }
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(file);
+          };
+          input.addEventListener('cancel', () => resolve(null));
+          input.click();
+        });
+        apply(picked);
+        return;
+      }
+      const result = await DocumentPicker.getDocumentAsync({
+        type: 'image/*',
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const asset = result.assets[0];
+      const b64 = await FileSystem.readAsStringAsync(asset.uri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      apply(profileQrDataUrl(asset.mimeType, b64));
+    } catch {
+      setNotice({ ok: false, text: t('p2p.actionFailed') });
     }
   };
 
@@ -1750,6 +1810,40 @@ export default function P2pScreen() {
             />
             {profileMethod === 'bank' ? (
               <Field label={t('p2p.profileBank')} value={profileBank} onChange={setProfileBank} testID="p2p-profile-bank" />
+            ) : null}
+            {railUsesQr(profileMethod) ? (
+              <View style={s.field} testID="p2p-profile-qr">
+                <Text style={s.fieldLabel}>{t('p2p.profileQr')}</Text>
+                {profileQr ? (
+                  <>
+                    <Image
+                      source={{ uri: profileQr }}
+                      style={s.instrQr}
+                      testID="p2p-profile-qr-preview"
+                    />
+                    <TouchableOpacity
+                      style={[s.chip, { alignSelf: 'center', marginTop: 8 }]}
+                      onPress={() => setProfileQr('')}
+                      disabled={busy}
+                      testID="p2p-profile-qr-remove"
+                    >
+                      <Text style={[s.chipText, { color: theme.colors.accent.red }]}>
+                        {t('p2p.profileQrRemove')}
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                ) : null}
+                <TouchableOpacity
+                  style={[s.chip, { alignSelf: 'flex-start', marginTop: 8 }]}
+                  onPress={() => void pickProfileQr()}
+                  disabled={busy}
+                  testID="p2p-profile-qr-pick"
+                >
+                  <Text style={[s.chipText, { color: theme.colors.primary }]}>
+                    {t('qr.pickImage')}
+                  </Text>
+                </TouchableOpacity>
+              </View>
             ) : null}
             <TouchableOpacity style={[s.btn, { backgroundColor: theme.colors.primary }]} onPress={saveProfileForm} disabled={busy} testID="p2p-profile-save">
               <Text style={s.btnText}>{t('p2p.profileSave')}</Text>
