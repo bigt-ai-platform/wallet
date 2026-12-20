@@ -1,4 +1,4 @@
-# FIAT (fiat-currency) settlement — 2-of-3 PQ escrow, seller-confirmed release (CNY + PayPal USD rails)
+# FIAT (fiat-currency) settlement — 2-of-3 PQ escrow, seller-confirmed release (CNY + Stripe USD rails)
 
 **Status: the wallet UI and guide are built and shipped; the engine is in-repo
 but not yet live.** The happy path is **seller-confirmed, seller-released** and
@@ -175,16 +175,16 @@ The only *chain-level* work is a later phase, not required here:
 
 ## 4. The rails — the only difference is conflict evidence
 
-The WeChat / Alipay / bank / PayPal rails share the entire happy path (§8).
+The WeChat / Alipay / bank / Stripe rails share the entire happy path (§8).
 The *only* thing that differs is what evidence exists when a conflict goes to
 arbitration (§12):
 
-| | WeChat / Alipay | Bank transfer | PayPal (USD) |
+| | WeChat / Alipay | Bank transfer | Stripe (USD) |
 |---|---|---|---|
-| Where the seller sees the money | own WeChat / Alipay app statement | own bank statement memo | own PayPal activity / statement |
-| Machine-verifiable payment event | **none — and none is possible** (no collection API for personal accounts) | **none** | **none on the swap path** — the REST capture API covers business integrations only |
-| Arbitration evidence pack | transaction id + receipt sha256 + seller's own ledger + per-swap remark code | bank transaction id + receipt sha256 + seller's ledger + per-swap remark code | PayPal transaction id + receipt sha256 + seller's own activity + per-swap remark code |
-| Clawback by the sender | none — personal transfers are final | none — personal transfers are final | buyer protection can open a claim after receipt (treat as dispute evidence) |
+| Where the seller sees the money | own WeChat / Alipay app statement | own bank statement memo | own Stripe account / linked payment activity |
+| Machine-verifiable payment event | **none — and none is possible** (no collection API for personal accounts) | **none** | **none on the swap path** — P2P settlement is seller-confirmed; the issuer's hosted-checkout on-ramp is a separate flow |
+| Arbitration evidence pack | transaction id + receipt sha256 + seller's own ledger + per-swap remark code | bank transaction id + receipt sha256 + seller's ledger + per-swap remark code | Stripe payment reference + receipt sha256 + seller's own activity + per-swap remark code |
+| Clawback by the sender | none — personal transfers are final | none — personal transfers are final | card-network disputes/refunds can open a claim after receipt (treat as dispute evidence) |
 | Freeze (frozen account) risk | medium–high for crypto-pattern transfers — runbook in §16 | medium–high; prefer bank for large amounts | account limitation risk; keep a separate business account for P2P |
 
 Order, match, escrow lock, proof, confirm, release, refund, dispute and anchor
@@ -193,12 +193,12 @@ A swap picks its rail at match time (`wantRail`).
 
 ### Fiat rail properties
 
-| | WeChat Pay | Alipay | Bank transfer | PayPal |
+| | WeChat Pay | Alipay | Bank transfer | Stripe |
 |---|---|---|---|---|
 | Currency | CNY | CNY | CNY | **USD** |
 | Speed / hours | instant, 24/7 | instant, 24/7 | instant for small amounts (IBPS/online banking) 24/7; large via HVPS on banking hours | instant, 24/7 |
-| Transfer note (memo) | ✅ supported | ✅ supported | ✅ memo (length and charset vary by bank) | ✅ note / invoice id |
-| Receiver identity shown to sender | nickname + real-name surname | real-name account name | **full account name** — best for name-match | PayPal email or business name |
+| Transfer note (memo) | ✅ supported | ✅ supported | ✅ memo (length and charset vary by bank) | ✅ payment reference where supported |
+| Receiver identity shown to sender | nickname + real-name surname | real-name account name | **full account name** — best for name-match | Stripe account email or business name |
 | Typical use in P2P | small/medium, fast | small/medium, fast | large amounts, preferred when limits or freeze risk bite | cross-border USD, no Chinese bank account needed |
 
 Recommendations: offer every rail the seller actually accepts (the profile
@@ -442,7 +442,8 @@ Binance P2P asks for, minus the custody.
 There is no invoice, no webhook and no payout on the happy path, and for a
 personal fiat transfer there never will be: WeChat Pay and Alipay expose no
 collection API for personal accounts, a natural-person bank account cannot
-receive callbacks, and PayPal's capture API covers business integrations only. The buyer sends a direct transfer to the seller; the engine
+receive callbacks, and Stripe's P2P rail is a seller-confirmed payment rather than
+an automatic capture. The buyer sends a direct transfer to the seller; the engine
 never touches fiat, and only enforces the protocol.
 
 The fiat signal is therefore: **the seller attests that money is in their
@@ -451,24 +452,24 @@ their own balance) and the engine's job shrinks from *verifying* the rail to
 *enforcing the protocol*: confirm-then-release, dispute-then-arbitrate, always
 fail closed on the chain leg.
 
-**PayPal can quote USD or CNY and can be combined with CNY rails.** A
-PayPal-only ad defaults `wantCurrency` to USD; an ad that also selects a CNY
+**Stripe can quote USD or CNY and can be combined with CNY rails.** A
+Stripe-only ad defaults `wantCurrency` to USD; an ad that also selects a CNY
 rail (WeChat/Alipay/Bank) defaults to CNY, and the currency field remains
-editable so a PayPal-only ad can still quote CNY directly. The seller's PayPal
-profile stores a PayPal email and is required for every advertised rail when
-listing a sell ad, so a CNY ad advertising both WeChat and PayPal needs both
-profiles (WeChat QR and PayPal email). The buyer chooses the rail when taking
-the ad; a CNY PayPal rail pays the seller's PayPal account directly for the
-CNY amount. There is no automatic PayPal capture on the happy path.
+editable so a Stripe-only ad can still quote CNY directly. The seller's Stripe
+profile stores a Stripe account email (or payment link contact) and is required
+for every advertised rail when listing a sell ad, so a CNY ad advertising both
+WeChat and Stripe needs both profiles (WeChat QR and Stripe email). The buyer
+chooses the rail when taking the ad; a CNY Stripe rail pays the seller's Stripe
+account directly for the CNY amount. There is no automatic Stripe capture on
+the happy path.
 The WeChat and Alipay profile forms also accept a payment QR image (stored as
 an image data URL, capped at the engine's 700,000-character limit); it is
 frozen into the buyer's payment instructions and shown on the swap card.
-There is no device-read bridge for PayPal yet, so the buyer's “Verify with my
+There is no device-read bridge for Stripe yet, so the buyer's “Verify with my
 phone” action is hidden and the evidence path stays manual confirm / dispute.
-`services/p2p-verify` still ships a PayPal REST client for operators —
-`p2p-verify --paypal-capture <id> [--paypal-amount N --paypal-currency USD]`
-checks a capture against PayPal's API (needs `PAYPAL_CLIENT_ID` /
-`PAYPAL_SECRET`) — but no swap is ever settled through it.
+The P2P engine keeps read compatibility for already-anchored legacy PayPal
+records (new orders/profiles require the enabled rails), but the PayPal rail
+and its capture verification CLI have been removed.
 
 Seller's payment instructions and the per-swap remark code are delivered
 **only after `ESCROW_LOCKED`** and only to the matched buyer, through the same
@@ -483,7 +484,7 @@ whole-body signed, party-scoped reads as `POST /swaps/mine` / `/swaps/get`
 ```
   buyer                     p2p-engine                         seller
     │                            │                                │
-    │ 1. match (DID-signed, wantCurrency, wantRail∈{wechat,alipay,bank,paypal})
+    │ 1. match (DID-signed, wantCurrency, wantRail∈{wechat,alipay,bank,stripe})
     │───────────────────────────▶│                                │
     │                    2. fund 2-of-3 P2SH escrow on L0 ◀──────│
     │            3. getTransactionStatus → CONFIRMED + address + amount
@@ -787,7 +788,7 @@ SETTLEMENT_BLOB_DIR                     # blob mode: a directory (mounted volume
 SETTLEMENT_BLOB_KEY                     # blob mode: AES-256-GCM key for the objects at rest
 SETTLEMENT_ADMIN_TOKEN=…            # arbitration / admin routes
 SETTLEMENT_ENGINE_KEY / _PUBKEY     # engine key (scripts/p2p-engine-key.mjs)
-SETTLEMENT_FIAT_RAILS=wechat,alipay,bank,paypal  # enabled methods (empty = all)
+SETTLEMENT_FIAT_RAILS=wechat,alipay,bank,stripe  # enabled methods (empty = all)
 SETTLEMENT_CNY_RAILS=wechat,alipay,bank   # deprecated alias for SETTLEMENT_FIAT_RAILS
 SETTLEMENT_CNY_REMARK_TTL=900             # seconds the remark code is valid
 SETTLEMENT_CNY_CONFIRM_TIMEOUT=900        # claim → confirm deadline: past it the sweep opens a dispute (§12); 0 = never
@@ -942,7 +943,7 @@ The wallet app surfaces this only when it is useful: **"Verify with my phone"**
 is offered to the **buyer** on a rail with a payer-side read (**Alipay / bank**),
 once the seller is **30 minutes late** on the release (swap in
 `PAYMENT_CLAIMED`/`PAYMENT_VERIFIED`) or **while a dispute is open**. WeChat's
-bridge reads the **payee** notification, so a buyer cannot use it, and PayPal
+bridge reads the **payee** notification, so a buyer cannot use it, and Stripe
 has no bridge. The action pairs the phone once (endpoint + token → a DID-signed
 grant → `POST /pairings`), asks the engine to read
 (`POST /swaps/:id/device-read` — the caller's own pairing and own side only),

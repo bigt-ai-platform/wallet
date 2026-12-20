@@ -99,7 +99,7 @@ release so a failed deal can always return the tokens.
 Engine environment (`services/p2p-engine/src/server.ts`):
 
 ```bash
-SETTLEMENT_CNY_RAILS=wechat,alipay,bank  # unset → all three; "" → rail off
+SETTLEMENT_CNY_RAILS=wechat,alipay,bank  # unset → all rails (incl. stripe USD); "" → rail off
 SETTLEMENT_CNY_REMARK_TTL=900            # seconds → payBy deadline in instructions
 SETTLEMENT_ENGINE_DID=did:key:z446Gmp1… # ML-DSA-87 did:key (≈3.5 kB); only signer of release/complete
 SETTLEMENT_ENGINE_PUBKEY=050101010a20…  # prefixed ML-DSA pub (hex) → 2-of-3 escrow address derivation

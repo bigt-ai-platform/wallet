@@ -17,7 +17,7 @@
  *
  * Usage (after building/installing the demo APK):
  *   node e2e/capture-p2p-android-cny.mjs
- *   RAIL=paypal CURRENCY=USD PREFIX=p2p-paypal \
+ *   RAIL=stripe CURRENCY=USD PREFIX=p2p-stripe \
  *     SELLER_ACCOUNT=seller@example.com BUYER_ACCOUNT=buyer@example.com \
  *     node e2e/capture-p2p-android-cny.mjs
  */
@@ -45,7 +45,7 @@ const LANG = process.env.LANG_TAG || 'zh';
 const NOTICE_SAVED = LANG === 'en' ? 'Profile saved' : '已保存';
 const NOTICE_LISTED = LANG === 'en' ? 'Order listed' : '已发布';
 const PREFIX = process.env.PREFIX || `p2p-cny-${RAIL}`;
-// PayPal accounts are emails; the CNY rails use their own ids.
+// Stripe accounts are emails; the CNY rails use their own ids.
 const SELLER_NAME = process.env.SELLER_NAME || '张三';
 const BUYER_NAME = process.env.BUYER_NAME || '李四';
 const SELLER_ACCOUNT = process.env.SELLER_ACCOUNT || 'wxid_pay8888';

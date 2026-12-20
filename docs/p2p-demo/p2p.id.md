@@ -1,8 +1,8 @@
-# FIAT (mata uang fiat) — Tukar BIG lewat WeChat / Alipay / Bank atau PayPal
+# FIAT (mata uang fiat) — Tukar BIG lewat WeChat / Alipay / Bank atau Stripe
 
 **Istilah.** FIAT = mata uang fiat; CNY = yuan Tiongkok; USD = dolar AS; P2P = peer-to-peer.
 
-**Apa ini.** Di dompet Bigt-Ai, kamu menukar **BIG** langsung dengan mata uang fiat (WeChat Pay / Alipay / bank, atau **PayPal USD**). BIG milik penjual lebih dulu dimasukkan ke **alamat escrow** yang hanya dapat digunakan jika dua dari tiga pihak — penjual, pembeli, dan platform — menyetujuinya. Pembeli membayar uang langsung kepada penjual; setelah penjual mengonfirmasi di mutasi rekeningnya sendiri, BIG dilepas. Platform tidak menyimpan uangmu dan tidak menyentuh mata uang fiat.
+**Apa ini.** Di dompet Bigt-Ai, kamu menukar **BIG** langsung dengan mata uang fiat (WeChat Pay / Alipay / bank, atau **Stripe USD**). BIG milik penjual lebih dulu dimasukkan ke **alamat escrow** yang hanya dapat digunakan jika dua dari tiga pihak — penjual, pembeli, dan platform — menyetujuinya. Pembeli membayar uang langsung kepada penjual; setelah penjual mengonfirmasi di mutasi rekeningnya sendiri, BIG dilepas. Platform tidak menyimpan uangmu dan tidak menyentuh mata uang fiat.
 
 **Tentang tangkapan layar.** Tangkapan layar di bawah berasal dari lingkungan demo di perangkat sungguhan; nominal dan hash merupakan data demo, tanpa uang sungguhan.
 
@@ -19,13 +19,13 @@ Setiap langkah ditampilkan pada kartu transaksi di aplikasi; status hanya berger
 Jalur opsional: setelah pembayaran, jika kedua pihak berselisih, transaksi dapat dibekukan dan sengketa diajukan agar platform membantu memutuskan (melepas BIG ke pembeli atau mengembalikan dana ke penjual).
 
 
-**PayPal (dolar AS).** Jika memilih **PayPal**, mata uang fiat otomatis berganti ke **USD** dan rekening penerima menjadi alamat email PayPal; selebihnya alurnya sama persis. Demo lengkap ada di [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
+**Stripe (dolar AS).** Jika memilih **Stripe**, mata uang fiat otomatis berganti ke **USD** dan rekening penerima menjadi alamat email Stripe; selebihnya alurnya sama persis. Demo lengkap ada di [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
 
 ---
 
 ## 1. Penjual menyimpan profil pembayaran
 
-Penjual membuka **P2P → Transaksi saya**, memilih metode pembayaran (WeChat, Alipay, bank, atau PayPal), lalu mengisi nama pemilik rekening dan nomor rekening (untuk PayPal, alamat email). Informasi ini hanya ditampilkan kepada pembeli setelah transaksi cocok dan tidak muncul di buku order publik.
+Penjual membuka **P2P → Transaksi saya**, memilih metode pembayaran (WeChat, Alipay, bank, atau Stripe), lalu mengisi nama pemilik rekening dan nomor rekening (untuk Stripe, alamat email). Informasi ini hanya ditampilkan kepada pembeli setelah transaksi cocok dan tidak muncul di buku order publik.
 
 ![Penjual menyimpan profil WeChat Pay](assets/screenshots/p2p-cny-wechat-01-profile-id.png)
 
@@ -70,7 +70,7 @@ Penjual mengirim **10,000 BIG** ke alamat tersebut dan menempelkan hash transaks
 Pembeli mengetuk **Detail pembayaran** dan melihat:
 
 - nama pemilik rekening penjual
-- rekening penerima (rekening WeChat / Alipay / bank, atau email PayPal)
+- rekening penerima (rekening WeChat / Alipay / bank, atau email Stripe)
 - nominal tepat **100 CNY**
 - **kode catatan** yang khusus untuk transaksi ini
 - batas waktu pembayaran
@@ -145,7 +145,7 @@ Tidak ada pihak yang pernah memegang dana pihak lain.
 
 Ini bukan langkah wajib dalam penyelesaian normal. Pembeli hanya melihat **«Verifikasi dengan ponsel saya»** jika penjual menunda pelepasan (lebih dari **30 menit** setelah pembeli mengklaim pembayaran, atau sudah dikonfirmasi tetapi tidak segera dilepas) **atau** sengketa telah dibuka.
 
-Itu hanya ditampilkan untuk **Alipay / bank**, karena sisi pembeli dapat membaca catatan transfer; WeChat hanya memberi notifikasi kepada penerima, dan PayPal tidak menyediakan akses baca, sehingga keduanya tidak menampilkannya. Pembeli membaca sekali dengan ponsel yang sudah dipasangkan, dompet menandatangani hasilnya dan mengirimkannya; verifikasi tercatat dalam reputasi penjual, tetapi tidak dapat menggantikan pelepasan yang seharusnya segera dilakukan penjual.
+Itu hanya ditampilkan untuk **Alipay / bank**, karena sisi pembeli dapat membaca catatan transfer; WeChat hanya memberi notifikasi kepada penerima, dan Stripe tidak menyediakan akses baca, sehingga keduanya tidak menampilkannya. Pembeli membaca sekali dengan ponsel yang sudah dipasangkan, dompet menandatangani hasilnya dan mengirimkannya; verifikasi tercatat dalam reputasi penjual, tetapi tidak dapat menggantikan pelepasan yang seharusnya segera dilakukan penjual.
 
 ---
 

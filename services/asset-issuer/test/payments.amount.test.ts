@@ -29,7 +29,7 @@ describe('payment amount conversion', () => {
     expect(() => rawToCents(1n)).toThrow(AmountError);
   });
 
-  it('parses PayPal decimal strings and formats raw', () => {
+  it('parses provider decimal strings and formats raw', () => {
     expect(parseProviderDecimal('100.00')).toBe(100_000_000n);
     expect(formatUsd6(100_000_000n)).toBe('100');
     expect(formatUsd6(100_500_000n)).toBe('100.5');

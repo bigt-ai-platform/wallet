@@ -16,11 +16,17 @@ import type {
 export type { P2pSwapStatus };
 export type { PairingGrant, PaymentVerdict, VerifyEvidenceKind };
 
-/** Peer-to-peer fiat collection methods (PayPal USD + CNY rails). */
-export type PaymentRail = "wechat" | "alipay" | "bank" | "paypal";
+/** Peer-to-peer fiat collection methods (WeChat/Alipay/bank + Stripe USD). */
+export type PaymentRail = "wechat" | "alipay" | "bank" | "stripe";
 
-/** Fiat collection methods: CNY rails and PayPal (USD). */
-export const FIAT_RAILS = ["wechat", "alipay", "bank", "paypal"] as const;
+/**
+ * Fiat collection methods currently offered by the engine. `paypal` is a
+ * legacy read-only rail kept below so already-anchored ads/swaps remain
+ * viewable; new orders and profiles must use a rail in FIAT_RAILS.
+ */
+export const FIAT_RAILS = ["wechat", "alipay", "bank", "stripe"] as const;
+/** Retired rails accepted only when decoding existing records. */
+export const LEGACY_FIAT_RAILS = ["paypal"] as const;
 /** @deprecated use FIAT_RAILS — kept for existing callers/imports. */
 export const CNY_RAILS = FIAT_RAILS;
 export type FiatRail = (typeof FIAT_RAILS)[number];
@@ -28,7 +34,10 @@ export type FiatRail = (typeof FIAT_RAILS)[number];
 export type CnyRail = FiatRail;
 
 export function isFiatRail(rail: string | undefined): rail is FiatRail {
-  return (FIAT_RAILS as readonly string[]).includes(rail ?? "");
+  return (
+    (FIAT_RAILS as readonly string[]).includes(rail ?? "") ||
+    (LEGACY_FIAT_RAILS as readonly string[]).includes(rail ?? "")
+  );
 }
 /** @deprecated use isFiatRail. */
 export const isCnyRail = isFiatRail;

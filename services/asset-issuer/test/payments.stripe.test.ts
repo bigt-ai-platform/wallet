@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { paymentsConfigFromEnv } from '../src/payments/registry.js';
 import { StripeGateway } from '../src/payments/stripe.js';
 
 function response(body: unknown, status = 200): Response {
@@ -14,6 +15,19 @@ function response(body: unknown, status = 200): Response {
 const WEBHOOK_SECRET = 'whsec_test';
 
 describe('Stripe gateway', () => {
+  it('configures the Stripe methods including the generic Stripe option, with no PayPal', () => {
+    const config = paymentsConfigFromEnv({
+      PAYMENTS_LIVE: '1',
+      STRIPE_SECRET_KEY: 'sk_test',
+      STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    });
+    expect(config.gateways.map((gateway) => gateway.id)).toEqual(['stripe']);
+    expect(config.methods.map((entry) => entry.method)).toEqual([
+      'card', 'google_pay', 'apple_pay', 'stripe',
+    ]);
+    expect(config.methods.find((entry) => entry.method === 'stripe')?.provider).toBe('stripe');
+  });
+
   it('creates a hosted Checkout Session in cents with the issuer intent metadata', async () => {
     let captured: { url: string; init?: RequestInit } | undefined;
     const gateway = new StripeGateway(

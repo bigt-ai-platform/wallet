@@ -1,8 +1,8 @@
-# Liquidación FIAT (moneda fiduciaria) — Cambia BIG por WeChat / Alipay / banco o PayPal
+# Liquidación FIAT (moneda fiduciaria) — Cambia BIG por WeChat / Alipay / banco o Stripe
 
 **Terminología.** FIAT = moneda fiduciaria; CNY = yuan chino; USD = dólar estadounidense; P2P = entre particulares.
 
-**Qué es esto.** En la cartera Bigt-Ai puedes intercambiar **BIG** directamente por moneda fiduciaria (WeChat Pay / Alipay / banco, o **PayPal USD**). Los BIG del vendedor se depositan primero en una **dirección de depósito en garantía** que solo puede moverse cuando dos de las tres partes —vendedor, comprador y plataforma— están de acuerdo; el comprador paga el dinero directamente al vendedor; y el vendedor libera los BIG cuando ha confirmado el cobro en su propio extracto. La plataforma no custodia tu dinero ni toca la moneda fiduciaria.
+**Qué es esto.** En la cartera Bigt-Ai puedes intercambiar **BIG** directamente por moneda fiduciaria (WeChat Pay / Alipay / banco, o **Stripe USD**). Los BIG del vendedor se depositan primero en una **dirección de depósito en garantía** que solo puede moverse cuando dos de las tres partes —vendedor, comprador y plataforma— están de acuerdo; el comprador paga el dinero directamente al vendedor; y el vendedor libera los BIG cuando ha confirmado el cobro en su propio extracto. La plataforma no custodia tu dinero ni toca la moneda fiduciaria.
 
 **Sobre las capturas.** Las imágenes siguientes proceden del entorno de demostración en un dispositivo real; los importes y los hashes son datos de demostración y no implican dinero real.
 
@@ -19,7 +19,7 @@ Cada paso aparece en la tarjeta de la operación dentro de la aplicación; el es
 Ruta opcional: si después del pago las partes no se ponen de acuerdo, cualquiera de ellas puede congelar la operación y abrir una disputa, y la plataforma ayuda a resolverla (liberar los BIG al comprador o reembolsar al vendedor).
 
 
-**PayPal (dólares).** Al elegir **PayPal**, la moneda fiduciaria cambia automáticamente a **USD** y la cuenta de cobro pasa a ser un correo de PayPal; el resto del flujo es idéntico. Demostración completa en [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
+**Stripe (dólares).** Al elegir **Stripe**, la moneda fiduciaria cambia automáticamente a **USD** y la cuenta de cobro pasa a ser un correo de Stripe; el resto del flujo es idéntico. Demostración completa en [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
 
 
 
@@ -27,7 +27,7 @@ Ruta opcional: si después del pago las partes no se ponen de acuerdo, cualquier
 
 ## 1. El vendedor guarda un perfil de cobro
 
-El vendedor abre **P2P → Mis operaciones**, elige el método de cobro (WeChat, Alipay, banco o PayPal) y rellena el nombre del titular y el número de cuenta (en PayPal, el correo). Estos datos solo se muestran al comprador cuando la operación ya está cerrada y nunca aparecen en el libro público de ofertas.
+El vendedor abre **P2P → Mis operaciones**, elige el método de cobro (WeChat, Alipay, banco o Stripe) y rellena el nombre del titular y el número de cuenta (en Stripe, el correo). Estos datos solo se muestran al comprador cuando la operación ya está cerrada y nunca aparecen en el libro público de ofertas.
 
 ![El vendedor guarda el perfil de pago de WeChat](assets/screenshots/p2p-cny-wechat-01-profile-es.png)
 
@@ -72,7 +72,7 @@ El vendedor transfiere **10,000 BIG** a esa dirección y pega en la aplicación 
 El comprador pulsa **Detalles de pago** y ve:
 
 - El nombre del titular
-- La cuenta de cobro (WeChat / Alipay / banco, o el correo de PayPal)
+- La cuenta de cobro (WeChat / Alipay / banco, o el correo de Stripe)
 - El importe exacto **100 CNY**
 - El **código de concepto** exclusivo de esta operación
 - La fecha límite de pago
@@ -147,7 +147,7 @@ Ninguna de las partes retiene nunca el dinero de la otra.
 
 No es un paso necesario en una liquidación normal. El comprador solo ve **«Verificar con mi teléfono»** cuando el vendedor retrasa la liberación (más de **30 minutos** desde que el comprador declara el pago, o si el cobro ya está confirmado y aun así no libera) **o** cuando ya hay una disputa abierta.
 
-Solo aparece para **Alipay / banco**, porque el comprador puede leer los movimientos de su cuenta; WeChat solo notifica al receptor y PayPal no tiene puente de lectura, así que en esos dos casos no se muestra. El comprador hace una lectura con su propio teléfono emparejado, y la cartera firma y envía el resultado; la verificación queda registrada en la reputación del vendedor, pero no sustituye la liberación que el vendedor debe hacer cuanto antes.
+Solo aparece para **Alipay / banco**, porque el comprador puede leer los movimientos de su cuenta; WeChat solo notifica al receptor y Stripe no tiene puente de lectura, así que en esos dos casos no se muestra. El comprador hace una lectura con su propio teléfono emparejado, y la cartera firma y envía el resultado; la verificación queda registrada en la reputación del vendedor, pero no sustituye la liberación que el vendedor debe hacer cuanto antes.
 
 ---
 

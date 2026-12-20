@@ -180,26 +180,45 @@ describe("settlement server", () => {
     store.paymentProofs.clear();
     anchored.length = 0;
     const seeding = await app();
-    for (const method of ["wechat", "alipay", "bank", "paypal"]) {
+    for (const method of ["wechat", "alipay", "bank", "stripe"]) {
       await saveProfile(seeding, method);
     }
   });
 
-  it("reports the enabled fiat rails, including paypal", async () => {
+  it("reports the enabled fiat rails, including stripe", async () => {
     const a = await app();
     const caps = (
       await a.inject({ method: "GET", url: "/capabilities" })
     ).json();
-    expect(caps.rails).toEqual(["wechat", "alipay", "bank", "paypal"]);
-    expect(caps.paypal).toBeUndefined();
+    expect(caps.rails).toEqual(["wechat", "alipay", "bank", "stripe"]);
+    expect(caps.stripe).toBeUndefined();
   });
 
   it("restricts the rail list from SETTLEMENT_FIAT_RAILS", async () => {
-    const a = await app({ SETTLEMENT_FIAT_RAILS: "paypal" });
+    const a = await app({ SETTLEMENT_FIAT_RAILS: "stripe" });
     const caps = (
       await a.inject({ method: "GET", url: "/capabilities" })
     ).json();
-    expect(caps.rails).toEqual(["paypal"]);
+    expect(caps.rails).toEqual(["stripe"]);
+  });
+
+  it("maps the retired paypal env rail to stripe", async () => {
+    const a = await app({ SETTLEMENT_FIAT_RAILS: "wechat,paypal,stripe" });
+    const caps = (
+      await a.inject({ method: "GET", url: "/capabilities" })
+    ).json();
+    expect(caps.rails).toEqual(["wechat", "stripe"]);
+  });
+
+  it("keeps the legacy CNY rail alias when compose forwards an empty FIAT rail var", async () => {
+    const a = await app({
+      SETTLEMENT_FIAT_RAILS: "",
+      SETTLEMENT_CNY_RAILS: "wechat,alipay",
+    });
+    const caps = (
+      await a.inject({ method: "GET", url: "/capabilities" })
+    ).json();
+    expect(caps.rails).toEqual(["wechat", "alipay"]);
   });
 
   it("runs a full lifecycle through signed requests", async () => {
@@ -449,14 +468,14 @@ describe("settlement server", () => {
     expect(stranger.statusCode).toBe(403);
   });
 
-  it("has removed every PayPal route", async () => {
+  it("has removed every legacy PayPal route", async () => {
     const a = await app();
     const swapId = await toEscrowLocked(a);
     for (const url of [
       "/payments/send",
       `/swaps/${swapId}/invoice`,
       `/swaps/${swapId}/payout-sync`,
-      "/webhooks/paypal",
+      "/webhooks/paypal", "/webhooks/stripe",
     ]) {
       const gone = await a.inject({
         method: "POST",

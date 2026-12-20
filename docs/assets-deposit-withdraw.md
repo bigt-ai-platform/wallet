@@ -50,13 +50,13 @@ minimum deposit, minimum withdrawal, deposit fee (usually 0), withdrawal fee
 (fixed per network).
 
 Not copied: custody, KYC, exchange accounts, internal transfers, fiat ramps
-(the wallet already has the CNY P2P rail and PayPal rail for fiat).
+(the wallet already has the CNY P2P rails and Stripe USD rail for fiat).
 
 ## 2. What `../vmproject` does (and why we do not copy it)
 
 | vmproject artifact | What it really is |
 |---|---|
-| `shop/deposit.xhtml` + `DepositAction` | **fiat** (PayPal) shop credit, not a crypto deposit |
+| `shop/deposit.xhtml` + `DepositAction` | **fiat** shop credit (legacy external provider), not a crypto deposit |
 | `UserBinanceAction` / `UserHuobiAction` (`payBinance`, `checkBinanceWithdraw`) | **exchange-mediated** withdrawal: the platform's admin API key asks Binance/Huobi to pay the user, then polls the withdraw id — custodial, needs exchange secrets |
 | `EthBalanceAction` | read-only ETH + USDT balance; also BTC via a BlockCypher HTTP call |
 | `EthPublicBalanceAction` | public balance by address / EC public key |

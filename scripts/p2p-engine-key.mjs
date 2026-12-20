@@ -123,7 +123,7 @@ SETTLEMENT_L0_URL=https://eu1.bigt-ai.org
 SETTLEMENT_L1_SOCIAL_URLS=https://socialeu1.bigt-ai.org,https://socialeu2.bigt-ai.org
 SETTLEMENT_L1_SOCIAL_URL=https://socialeu1.bigt-ai.org
 
-# ── rails: CNY user-to-user only (PayPal is not an engine rail). ──
+# ── rails: CNY user-to-user (WeChat / Alipay / bank); add stripe for USD. ──
 SETTLEMENT_CNY_RAILS=wechat,alipay,bank
 
 # ── escrow settlement closure (docs/p2p.md): a presigned swap settles on its

@@ -1,8 +1,8 @@
-# Règlement FIAT (monnaie fiduciaire) — échanger des BIG avec WeChat / Alipay / virement bancaire ou PayPal
+# Règlement FIAT (monnaie fiduciaire) — échanger des BIG avec WeChat / Alipay / virement bancaire ou Stripe
 
 **Terminologie.** FIAT = monnaie fiduciaire ; CNY = yuan ; USD = dollar américain ; P2P = pair à pair.
 
-**De quoi s'agit-il.** Dans le portefeuille Bigt-Ai, échangez des **BIG** directement contre de la monnaie fiduciaire (WeChat Pay / Alipay / virement bancaire, ou **PayPal USD**). Les BIG du vendeur sont d'abord placés dans une **adresse de séquestre** qui ne peut être utilisée qu'avec l'accord de deux parties sur trois — vendeur, acheteur et plateforme ; l'acheteur paie l'argent directement au vendeur ; le vendeur confirme sur son propre relevé, puis libère les BIG. La plateforme ne conserve pas vos fonds et ne touche jamais à la monnaie fiduciaire.
+**De quoi s'agit-il.** Dans le portefeuille Bigt-Ai, échangez des **BIG** directement contre de la monnaie fiduciaire (WeChat Pay / Alipay / virement bancaire, ou **Stripe USD**). Les BIG du vendeur sont d'abord placés dans une **adresse de séquestre** qui ne peut être utilisée qu'avec l'accord de deux parties sur trois — vendeur, acheteur et plateforme ; l'acheteur paie l'argent directement au vendeur ; le vendeur confirme sur son propre relevé, puis libère les BIG. La plateforme ne conserve pas vos fonds et ne touche jamais à la monnaie fiduciaire.
 
 **À propos des captures d'écran.** Les captures ci-dessous proviennent d'un environnement de démonstration sur appareil réel ; les montants et les empreintes affichés sont des données de démonstration et n'impliquent aucun fonds réel.
 
@@ -19,7 +19,7 @@ Chaque étape s'affiche sur la carte de transaction dans l'application ; l'état
 Parcours facultatif : après le paiement, si les deux parties ne sont pas d'accord, la transaction peut être gelée et un litige soumis ; la plateforme aide alors à trancher (libération des fonds à l'acheteur ou remboursement au vendeur).
 
 
-**PayPal (dollars).** En choisissant **PayPal**, la monnaie fiduciaire passe automatiquement en **USD**, le compte de réception devient une adresse e-mail PayPal, et le reste du déroulement est identique. Démonstration complète : [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
+**Stripe (dollars).** En choisissant **Stripe**, la monnaie fiduciaire passe automatiquement en **USD**, le compte de réception devient une adresse e-mail Stripe, et le reste du déroulement est identique. Démonstration complète : [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
 
 
 
@@ -27,7 +27,7 @@ Parcours facultatif : après le paiement, si les deux parties ne sont pas d'acco
 
 ## 1. Le vendeur enregistre son profil de réception
 
-Le vendeur ouvre **P2P → Mes transactions**, choisit le mode de réception (WeChat, Alipay, banque ou PayPal) et saisit le nom du titulaire et le numéro de compte (une adresse e-mail pour PayPal). Ces informations ne sont montrées à l'acheteur qu'une fois la transaction conclue ; elles n'apparaissent jamais dans le carnet d'ordres public.
+Le vendeur ouvre **P2P → Mes transactions**, choisit le mode de réception (WeChat, Alipay, banque ou Stripe) et saisit le nom du titulaire et le numéro de compte (une adresse e-mail pour Stripe). Ces informations ne sont montrées à l'acheteur qu'une fois la transaction conclue ; elles n'apparaissent jamais dans le carnet d'ordres public.
 
 ![Le vendeur enregistre son profil WeChat Pay](assets/screenshots/p2p-cny-wechat-01-profile-fr.png)
 
@@ -72,7 +72,7 @@ Le vendeur transfère **10,000 BIG** à cette adresse, puis colle dans l'applica
 En appuyant sur **Détails du paiement**, l'acheteur voit :
 
 - le nom du titulaire
-- le compte de réception (numéro WeChat / Alipay / bancaire, ou adresse e-mail PayPal)
+- le compte de réception (numéro WeChat / Alipay / bancaire, ou adresse e-mail Stripe)
 - le montant exact **100 CNY**
 - un **code de référence** propre à cette transaction
 - la date limite de paiement
@@ -147,7 +147,7 @@ Aucune des parties ne détient jamais les fonds de l'autre.
 
 Cette étape n'est pas nécessaire pour un règlement normal. L'acheteur ne voit **« Vérifier avec mon téléphone »** que si le vendeur tarde à libérer (plus de **30 minutes** après la déclaration de paiement de l'acheteur, ou paiement confirmé mais toujours pas de libération) **ou** si un litige est ouvert.
 
-Cette option n'apparaît que pour **Alipay / virement bancaire**, car l'acheteur peut y consulter l'historique des virements ; WeChat n'envoie qu'une notification au bénéficiaire et PayPal n'offre aucun accès en lecture, donc elle n'y est pas proposée. L'acheteur effectue une seule lecture avec son téléphone appairé ; le portefeuille signe le résultat et le transmet. Cette vérification est enregistrée dans la réputation du vendeur, mais ne remplace pas la libération que le vendeur doit effectuer sans attendre.
+Cette option n'apparaît que pour **Alipay / virement bancaire**, car l'acheteur peut y consulter l'historique des virements ; WeChat n'envoie qu'une notification au bénéficiaire et Stripe n'offre aucun accès en lecture, donc elle n'y est pas proposée. L'acheteur effectue une seule lecture avec son téléphone appairé ; le portefeuille signe le résultat et le transmet. Cette vérification est enregistrée dans la réputation du vendeur, mais ne remplace pas la libération que le vendeur doit effectuer sans attendre.
 
 ---
 

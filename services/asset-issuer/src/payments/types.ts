@@ -10,10 +10,14 @@
  * decimal strings in the store) unless the provider's own unit is called out.
  */
 
-export type PaymentProviderId = 'stripe' | 'paypal';
+export type PaymentProviderId = 'stripe';
 
-/** UI/rail selected by the wallet. Google Pay/Apple Pay are Stripe wallets. */
-export type PaymentMethod = 'card' | 'google_pay' | 'apple_pay' | 'paypal';
+/**
+ * UI/rail selected by the wallet. Google Pay/Apple Pay are Stripe wallets;
+ * `stripe` is the generic hosted Checkout option, which can show any method
+ * enabled on the Stripe account (including WeChat Pay/Alipay).
+ */
+export type PaymentMethod = 'card' | 'google_pay' | 'apple_pay' | 'stripe';
 
 export type PaymentIntentStatus =
   | 'created'

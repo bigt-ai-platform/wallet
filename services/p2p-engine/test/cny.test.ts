@@ -82,7 +82,7 @@ async function saveProfile(
 async function toEscrowLocked(
   a: TestApp,
   wantRail = "wechat",
-  wantCurrency = wantRail === "paypal" ? "USD" : "CNY",
+  wantCurrency = wantRail === "stripe" ? "USD" : "CNY",
   wantRails?: string[],
   chosenRail?: string,
 ): Promise<string> {
@@ -147,10 +147,10 @@ describe("fiat rails (docs/p2p.md)", () => {
     anchored.length = 0;
   });
 
-  it("serves a PayPal USD order and its payment instructions", async () => {
-    const a = await app({ SETTLEMENT_FIAT_RAILS: "paypal" });
-    await saveProfile(a, "paypal", "seller@paypal.example");
-    const swapId = await toEscrowLocked(a, "paypal");
+  it("serves a Stripe USD order and its payment instructions", async () => {
+    const a = await app({ SETTLEMENT_FIAT_RAILS: "stripe" });
+    await saveProfile(a, "stripe", "seller@stripe.example");
+    const swapId = await toEscrowLocked(a, "stripe");
     const path = `/swaps/${swapId}/payment-instructions`;
     const r = await a.inject({
       method: "POST",
@@ -162,10 +162,10 @@ describe("fiat rails (docs/p2p.md)", () => {
     });
     expect(r.statusCode).toBe(201);
     const body = r.json();
-    expect(body.rail).toBe("paypal");
-    expect(body.method).toBe("paypal");
+    expect(body.rail).toBe("stripe");
+    expect(body.method).toBe("stripe");
     expect(body.currency).toBe("USD");
-    expect(body.account).toBe("seller@paypal.example");
+    expect(body.account).toBe("seller@stripe.example");
     expect(body.amount).toBe("715");
   });
 
@@ -188,16 +188,16 @@ describe("fiat rails (docs/p2p.md)", () => {
     expect(r.json().method).toBe("wechat");
   });
 
-  it("serves a CNY PayPal rail on a WeChat + PayPal ad", async () => {
+  it("serves a CNY Stripe rail on a WeChat + Stripe ad", async () => {
     const a = await app();
     await saveProfile(a, "wechat", "wxid_both");
-    await saveProfile(a, "paypal", "seller@paypal.example");
+    await saveProfile(a, "stripe", "seller@stripe.example");
     const swapId = await toEscrowLocked(
       a,
       "wechat",
       "CNY",
-      ["wechat", "paypal"],
-      "paypal",
+      ["wechat", "stripe"],
+      "stripe",
     );
     const path = `/swaps/${swapId}/payment-instructions`;
     const r = await a.inject({
@@ -209,14 +209,14 @@ describe("fiat rails (docs/p2p.md)", () => {
       }),
     });
     expect(r.statusCode).toBe(201);
-    expect(r.json().rail).toBe("paypal");
+    expect(r.json().rail).toBe("stripe");
     expect(r.json().currency).toBe("CNY");
-    expect(r.json().account).toBe("seller@paypal.example");
+    expect(r.json().account).toBe("seller@stripe.example");
     expect(r.json().amount).toBe("715");
   });
 
-  it("lets a seller fill a PayPal buy bid and shows the seller's PayPal details to the buyer", async () => {
-    const a = await app({ SETTLEMENT_FIAT_RAILS: "paypal" });
+  it("lets a seller fill a Stripe buy bid and shows the seller's Stripe details to the buyer", async () => {
+    const a = await app({ SETTLEMENT_FIAT_RAILS: "stripe" });
     // The poster is the buyer, so no profile is needed to list a buy bid.
     const created = await a.inject({
       method: "POST",
@@ -229,7 +229,7 @@ describe("fiat rails (docs/p2p.md)", () => {
         giveChain: "L0",
         wantCurrency: "USD",
         wantAmount: "100",
-        wantRail: "paypal",
+        wantRail: "stripe",
         receiveAddress: RECEIVE_ADDRESS,
         validUntil: Math.floor(clock / 1000) + 3600,
         requestMethod: "POST",
@@ -245,17 +245,17 @@ describe("fiat rails (docs/p2p.md)", () => {
       requestMethod: "POST",
       requestPath: `/orders/${orderId}/match`,
     });
-    // The taker is the seller who must collect USD through PayPal.
+    // The taker is the seller who must collect USD through Stripe.
     const noProfile = await a.inject({
       method: "POST",
       url: `/orders/${orderId}/match`,
       payload: matchPayload(),
     });
     expect(noProfile.statusCode).toBe(409);
-    expect(noProfile.json().error).toContain("paypal");
+    expect(noProfile.json().error).toContain("stripe");
     bump();
 
-    await saveProfile(a, "paypal", "seller@paypal.example");
+    await saveProfile(a, "stripe", "seller@stripe.example");
     const match = await a.inject({
       method: "POST",
       url: `/orders/${orderId}/match`,
@@ -264,7 +264,7 @@ describe("fiat rails (docs/p2p.md)", () => {
     expect(match.statusCode).toBe(201);
     const swapId = match.json().swapId as string;
     const swap = (await store.getSwap(swapId))!;
-    expect(swap.wantRail).toBe("paypal");
+    expect(swap.wantRail).toBe("stripe");
     expect(swap.wantCurrency).toBe("USD");
     expect(swap.sellerDid).toBe(sellerDid);
     expect(swap.buyerDid).toBe(buyerDid);
@@ -295,10 +295,10 @@ describe("fiat rails (docs/p2p.md)", () => {
     });
     expect(ins.statusCode).toBe(201);
     expect(ins.json()).toMatchObject({
-      rail: "paypal",
-      method: "paypal",
+      rail: "stripe",
+      method: "stripe",
       currency: "USD",
-      account: "seller@paypal.example",
+      account: "seller@stripe.example",
       amount: "100",
     });
   });
@@ -440,7 +440,7 @@ describe("CNY rails (docs/p2p.md)", () => {
     const a = await app();
     const swapId = await toEscrowLocked(a);
 
-    // buyer pulls instructions: seller profile + per-swap remark, no PayPal involved
+    // buyer pulls instructions: seller profile + per-swap remark, no Stripe involved
     const ins = await a.inject({
       method: "POST",
       url: `/swaps/${swapId}/payment-instructions`,
@@ -602,14 +602,14 @@ describe("CNY rails (docs/p2p.md)", () => {
     expect(claimAnchor.remark).toBe(ins.json().remark);
   });
 
-  it("matches a CNY order and rejects the removed PayPal routes", async () => {
+  it("matches a CNY order and rejects the removed legacy payout routes", async () => {
     const a = await app();
     await saveProfile(a, "alipay");
     const swapId = await toEscrowLocked(a, "alipay");
     const swap = (await store.getSwap(swapId))!;
     expect(swap.wantRail).toBe("alipay");
 
-    // the PayPal payment-hint route is gone
+    // the legacy PayPal payment-hint route stays gone
     const hint = await a.inject({
       method: "POST",
       url: "/payments/send",
@@ -622,7 +622,7 @@ describe("CNY rails (docs/p2p.md)", () => {
     });
     expect(hint.statusCode).toBe(404);
 
-    // and the PayPal payout action is no longer a known transition
+    // and the legacy PayPal payout action is no longer a known transition
     const payout = await a.inject({
       method: "POST",
       url: `/swaps/${swapId}/transitions`,
@@ -1742,7 +1742,7 @@ describe("CNY rails (docs/p2p.md)", () => {
     expect(list.json().swaps).toEqual([]);
   });
 
-  it("has no PayPal payout step — complete is the only terminal transition", async () => {
+  it("has no legacy payout step — complete is the only terminal transition", async () => {
     const a = await app();
     const swapId = await toEscrowLocked(a);
     // `payout` was the PayPal-only terminal action; it is no longer known.
@@ -1757,12 +1757,12 @@ describe("CNY rails (docs/p2p.md)", () => {
     });
     expect(payout.statusCode).toBe(400);
     expect(payout.json().error).toContain("unknown action");
-    // and no PayPal routes remain mounted
+    // and no legacy payout routes remain mounted
     for (const url of [
       "/payments/send",
       `/swaps/${swapId}/invoice`,
       `/swaps/${swapId}/payout-sync`,
-      "/webhooks/paypal",
+      "/webhooks/paypal", "/webhooks/stripe",
     ]) {
       const gone = await a.inject({
         method: "POST",

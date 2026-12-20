@@ -25,7 +25,7 @@ import {
 } from '@/services/usdPaymentPending';
 
 /**
- * USD on-ramp: bank wire, card / Google Pay (Stripe hosted checkout) or PayPal.
+ * USD on-ramp: bank wire or Stripe hosted checkout (card / Google Pay / Stripe).
  *
  * The wallet never sees card data or a provider secret. For instant methods it
  * opens the issuer-created hosted checkout and polls the issuer's intent; the
@@ -36,7 +36,7 @@ const METHOD_KEY: Record<string, string> = {
   bank: 'method_bank',
   card: 'method_card',
   google_pay: 'method_google_pay',
-  paypal: 'method_paypal',
+  stripe: 'method_stripe',
 };
 
 const PENDING: PaymentIntent['status'][] = ['created', 'requires_action', 'processing'];
@@ -212,8 +212,8 @@ export default function UsdDepositScreen() {
     setCopied(true);
   };
 
-  const methodLabel = (entry: DepositMethod) =>
-    t(`extAsset.${METHOD_KEY[entry.method] ?? 'method_card'}`);
+  const methodLabel = (method: string) =>
+    t(`extAsset.${METHOD_KEY[method] ?? 'method_card'}`);
 
   return (
     <View style={s.container} testID="usd-deposit">
@@ -244,7 +244,7 @@ export default function UsdDepositScreen() {
                   testID={`usd-method-${entry.method}`}
                 >
                   <Text style={[s.chipText, active && s.chipTextActive]}>
-                    {methodLabel(entry)}{entry.instant ? ` · ${t('extAsset.instantBadge')}` : ''}
+                    {methodLabel(entry.method)}{entry.instant ? ` · ${t('extAsset.instantBadge')}` : ''}
                   </Text>
                 </TouchableOpacity>
               );
@@ -296,7 +296,7 @@ export default function UsdDepositScreen() {
 
         {!!intent && (
           <View style={s.card} testID="usd-intent">
-            <Text style={s.cardTitle}>{intent.method === 'paypal' ? t('extAsset.method_paypal') : t('extAsset.method_card')}</Text>
+            <Text style={s.cardTitle}>{methodLabel(intent.method)}</Text>
             <Text style={s.meta}>
               {intent.status === 'succeeded'
                 ? t('extAsset.succeeded')

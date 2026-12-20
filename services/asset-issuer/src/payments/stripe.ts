@@ -187,7 +187,7 @@ function mapPaymentIntent(
 
 export class StripeGateway implements PaymentGateway {
   readonly id: PaymentProviderId = 'stripe';
-  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay'];
+  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay', 'stripe'];
 
   constructor(
     private readonly cfg: StripeConfig,
@@ -213,8 +213,9 @@ export class StripeGateway implements PaymentGateway {
       'payment_intent_data[metadata][account]': request.account,
       'payment_intent_data[metadata][assetId]': request.assetId,
       'payment_intent_data[metadata][method]': request.method,
-      // Hosted Checkout shows Google Pay/Apple Pay as card wallets when the
-      // account/domain supports them. Do not restrict payment_method_types to a
+      // Hosted Checkout shows cards / Google Pay / Apple Pay as wallet options
+      // and can show other dashboard-enabled methods (WeChat Pay, Alipay) for
+      // the generic `stripe` method. Do not restrict payment_method_types to a
       // single card brand.
     };
     const res = await stripeCall(this.cfg, this.fetchImpl, '/v1/checkout/sessions', {

@@ -14,7 +14,10 @@ describe('deviceReadMode', () => {
     }
   });
 
-  it('has no device bridge for PayPal on either side', () => {
+  it('has no device bridge for Stripe (or legacy PayPal) on either side', () => {
+    expect(deviceReadMode('stripe', 'seller')).toBeNull();
+    expect(deviceReadMode('stripe', 'buyer')).toBeNull();
+    expect(deviceReadSupported('stripe')).toBe(false);
     expect(deviceReadMode('paypal', 'seller')).toBeNull();
     expect(deviceReadMode('paypal', 'buyer')).toBeNull();
     expect(deviceReadSupported('paypal')).toBe(false);
@@ -42,9 +45,9 @@ describe('deviceReadMode', () => {
       expect(deviceVerifyDue(disputed, 'buyer', now)).toBe(true);
     });
 
-    it('is not offered on WeChat (payee-side read only) or PayPal', () => {
+    it('is not offered on WeChat (payee-side read only) or Stripe', () => {
       expect(deviceVerifyDue({ ...late, wantRail: 'wechat' }, 'buyer', now)).toBe(false);
-      expect(deviceVerifyDue({ ...late, wantRail: 'paypal' }, 'buyer', now)).toBe(false);
+      expect(deviceVerifyDue({ ...late, wantRail: 'stripe' }, 'buyer', now)).toBe(false);
     });
 
     it('is not offered before the buyer claims payment', () => {

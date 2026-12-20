@@ -274,12 +274,11 @@ start_p2p_engine() {
   build_p2p_engine
   mkdir -p "$OUT_DIR"
   info "Starting the p2p engine on $P2P_ENGINE_URL (mem store, no chain)…"
-  # mem store + insecure PayPal + no chain: the P2P UI (order book, profiles,
+  # mem store + no chain: the P2P UI (order book, profiles,
   # swaps) needs no L0/L1 — the same recipe as e2e/e2etest.sh start_p2p_engine.
   # CORS_ORIGIN covers the Capacitor WebView origin (http://localhost).
   PORT="$P2P_PORT" HOST=127.0.0.1 \
     SETTLEMENT_STORE=mem \
-    SETTLEMENT_PAYPAL_INSECURE=1 \
     SETTLEMENT_ADMIN_TOKEN=adm \
     CORS_ORIGIN="http://localhost,http://127.0.0.1" \
     nohup node "$ROOT/services/p2p-engine/dist/server.bundle.mjs" >"$P2P_LOG" 2>&1 &

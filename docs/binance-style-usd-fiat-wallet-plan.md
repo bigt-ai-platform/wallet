@@ -13,7 +13,7 @@ comes from and how to integrate the fiat wallet safely.
 Related:
 
 - [`usd-fiat-l1-order-plan.md`](./usd-fiat-l1-order-plan.md) — issuing USD-X,
-  bank/card/PayPal on-ramp, instant float and chargeback policy.
+  bank/card/Stripe on-ramp, instant float and chargeback policy.
 - [`external-assets-order-trade.md`](./external-assets-order-trade.md) — the
   L1-order asset/market design.
 - [`usdt-issuer-deposit-withdraw.md`](./usdt-issuer-deposit-withdraw.md) — the
@@ -285,7 +285,7 @@ No new chain beats that on day one.
    - Tokenized HKD, gold, ETH, local stocks, prediction markets, community
      tokens. Listing can be faster than Binance’s committee.
 3. **“I want local fiat without Binance custody.”**
-   - P2P with WeChat/Alipay/bank/PayPal and on-chain escrow; useful where
+   - P2P with WeChat/Alipay/bank/Stripe and on-chain escrow; useful where
      Binance P2P is restricted or users do not want exchange KYC.
 4. **“I am in a country Binance does not serve.”**
    - A local issuer/operator can run `L1-order` under local rules.

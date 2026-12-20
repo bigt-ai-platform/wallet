@@ -7,7 +7,7 @@
  *
  * Variants:
  *   --lang=zh --rail=wechat   Chinese, BIG → CNY, WeChat (default)
- *   --lang=zh --rail=paypal   Chinese, BIG → USD, PayPal
+ *   --lang=zh --rail=stripe   Chinese, BIG → USD, Stripe
  *   --lang=en --rail=wechat   English, BIG → CNY, WeChat
  *
  * Each run writes (docs/p2p-demo/assets/tiktok/):
@@ -18,7 +18,7 @@
  *
  * Usage:
  *   node e2e/make-p2p-tiktok.mjs
- *   node e2e/make-p2p-tiktok.mjs --lang=zh --rail=paypal
+ *   node e2e/make-p2p-tiktok.mjs --lang=zh --rail=stripe
  *   node e2e/make-p2p-tiktok.mjs --lang=en --rail=wechat
  *   FFMPEG=/path/to/ffmpeg EDGE_TTS=/path/to/edge-tts node e2e/make-p2p-tiktok.mjs
  *   node e2e/make-p2p-tiktok.mjs --no-voice   # captions only
@@ -101,42 +101,42 @@ const CONFIGS = {
       '全程链上托管，平台不碰你的钱。演示非投资建议。', '',
       '#Bigt-Ai #P2P #加密货币 #法币 #Web3 #金融科技 #BIG #CNY'],
   },
-  'zh:paypal': {
-    lang: 'zh', prefix: 'p2p-paypal', out: 'p2p-tiktok-paypal.zh',
+  'zh:stripe': {
+    lang: 'zh', prefix: 'p2p-stripe', out: 'p2p-tiktok-stripe.zh',
     font: 'Noto Sans CJK SC', capSize: 40, problemSize: 94, problemSubSize: 44,
     ctaSize: 92, ctaSubSize: 54, ctaLinkSize: 58,
     voice: 'zh-CN-XiaoxiaoNeural', rate: '+8%',
     chip: 'P2P 演示',
-    hook: { big: 'BIG → USD', sub: 'PayPal 美元 · 2 分钟完成', small: 'P2P 场外交易 · 链上托管' },
+    hook: { big: 'BIG → USD', sub: 'Stripe 美元 · 2 分钟完成', small: 'P2P 场外交易 · 链上托管' },
     problem: { big: '担心付款后\\N对方不放币？', sub: '2-of-3 托管：谁都不能单独动钱', small: '平台只做共同签名' },
     caps: [
       '1/8 卖家挂单：10,000 BIG = 100 USD',
       '2/8 买家下单，锁定金额和收款地址',
       '3/8 BIG 锁进 2-of-3 托管',
-      '4/8 买家拿到 PayPal 付款信息',
-      '5/8 买家付款并提交 PayPal 交易号',
-      '6/8 卖家核对 PayPal 到账',
+      '4/8 买家拿到 Stripe 付款信息',
+      '5/8 买家付款并提交 Stripe 交易号',
+      '6/8 卖家核对 Stripe 到账',
       '7/8 卖家释放，平台共同签名',
       '8/8 完成：BIG 到买家，美元到卖家',
     ],
     cta: { big: '全程链上托管', sub: '平台不碰你的钱', link: '打开钱包 → P2P', small: '演示 · 非投资建议' },
     voiceLines: [
-      'BIG 换美元，用 PayPal。',
+      'BIG 换美元，用 Stripe。',
       '担心对方不释放？',
       '卖家挂单，一万 BIG。',
       '买家下单。',
       'BIG 锁进托管。',
-      '买家拿到 PayPal 付款信息。',
-      '用 PayPal 付款，提交交易号。',
-      '卖家核对 PayPal 到账。',
+      '买家拿到 Stripe 付款信息。',
+      '用 Stripe 付款，提交交易号。',
+      '卖家核对 Stripe 到账。',
       '卖家释放，平台签名。',
       '完成，美元到卖家。',
       '全程托管，平台不碰钱。',
     ],
-    caption: ['标题：BIG → USD，用 PayPal 2 分钟搞定', '',
-      '8 步看懂 PayPal 美元 P2P：卖家挂单 → 买家下单 → BIG 锁进 2-of-3 托管 → 买家拿到 PayPal 邮箱和备注码 → 付款并提交交易号 → 卖家核对 PayPal 到账 → 卖家释放 → 完成。',
+    caption: ['标题：BIG → USD，用 Stripe 2 分钟搞定', '',
+      '8 步看懂 Stripe 美元 P2P：卖家挂单 → 买家下单 → BIG 锁进 2-of-3 托管 → 买家拿到 Stripe 邮箱和备注码 → 付款并提交交易号 → 卖家核对 Stripe 到账 → 卖家释放 → 完成。',
       '全程链上托管，平台不碰你的钱。演示非投资建议。', '',
-      '#Bigt-Ai #P2P #PayPal #USD #加密货币 #法币 #Web3 #金融科技'],
+      '#Bigt-Ai #P2P #Stripe #USD #加密货币 #法币 #Web3 #金融科技'],
   },
   'en:wechat': {
     lang: 'en', prefix: 'p2p-en', out: 'p2p-tiktok.en',
@@ -187,7 +187,7 @@ function parseArgs() {
   const rail = pick('rail', 'wechat');
   const cfg = CONFIGS[`${lang}:${rail}`];
   if (!cfg) {
-    throw new Error(`unknown variant ${lang}:${rail} (use zh:wechat, zh:paypal, en:wechat)`);
+    throw new Error(`unknown variant ${lang}:${rail} (use zh:wechat, zh:stripe, en:wechat)`);
   }
   return { cfg, noVoice: args.includes('--no-voice') || args.includes('--silent') };
 }
@@ -419,7 +419,7 @@ function main() {
   console.log(`✓ ${cover}`);
   console.log(`✓ ${srt}`);
   console.log(`✓ ${join(OUT_DIR, `${cfg.out}.caption.txt`)}`);
-  console.log(`variant ${cfg.lang}:${cfg.prefix.includes('paypal') ? 'paypal' : 'wechat'} · ${TOTAL}s · ${W}x${H} · ${FPS}fps${voice ? ' · voiceover' : ' · captions only'}`);
+  console.log(`variant ${cfg.lang}:${cfg.prefix.includes('stripe') ? 'stripe' : 'wechat'} · ${TOTAL}s · ${W}x${H} · ${FPS}fps${voice ? ' · voiceover' : ' · captions only'}`);
   rmSync(tmp, { recursive: true, force: true });
 }
 

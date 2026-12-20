@@ -109,7 +109,9 @@ services:
       # admin-gated reads/retries; CORS for the wallet SPA origin
       SETTLEMENT_ADMIN_TOKEN: ${SETTLEMENT_ADMIN_TOKEN:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-}
-      # CNY collection rails offered (empty → all three: wechat, alipay, bank)
+      # Fiat collection rails offered (empty → all: wechat, alipay, bank, stripe)
+      SETTLEMENT_FIAT_RAILS: ${SETTLEMENT_FIAT_RAILS:-}
+      # Legacy alias still read by older env files
       SETTLEMENT_CNY_RAILS: ${SETTLEMENT_CNY_RAILS:-}
       # escrow settlement closure (docs/p2p.md): pre-signed swaps settle on
       # their own — release at PAYMENT_VERIFIED, refund at EXPIRED. 0 = off.

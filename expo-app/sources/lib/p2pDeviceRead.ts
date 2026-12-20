@@ -6,9 +6,9 @@
  */
 export function deviceReadMode(rail: string | undefined, side: 'buyer' | 'seller'): 'screen' | 'notification' | null {
   if (rail === 'wechat') return side === 'seller' ? 'notification' : null;
-  // PayPal has no accessibility/notification bridge yet; manual confirmation
-  // and dispute remain the evidence path.
-  if (rail === 'paypal') return null;
+  // Stripe (and retired PayPal records) have no accessibility/notification
+  // bridge yet; manual confirmation and dispute remain the evidence path.
+  if (rail === 'stripe' || rail === 'paypal') return null;
   return 'screen';
 }
 

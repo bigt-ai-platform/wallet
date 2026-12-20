@@ -28,6 +28,7 @@ describe('P2P profile QR helpers', () => {
     expect(railUsesQr('wechat')).toBe(true);
     expect(railUsesQr('alipay')).toBe(true);
     expect(railUsesQr('bank')).toBe(false);
+    expect(railUsesQr('stripe')).toBe(false);
     expect(railUsesQr('paypal')).toBe(false);
   });
 });

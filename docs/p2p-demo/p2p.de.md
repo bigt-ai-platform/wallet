@@ -1,8 +1,8 @@
-# FIAT (Fiat-Währung) Abwicklung — BIG mit WeChat / Alipay / Bank oder PayPal tauschen
+# FIAT (Fiat-Währung) Abwicklung — BIG mit WeChat / Alipay / Bank oder Stripe tauschen
 
 **Begriffe.** FIAT = Fiat-Währung; CNY = chinesischer Yuan; USD = US-Dollar; P2P = Peer-to-Peer.
 
-**Worum es geht.** In der Bigt-Ai Wallet tauschst du **BIG** direkt gegen Fiat-Währung (WeChat Pay / Alipay / Bank oder **PayPal USD**). Die BIG des Verkäufers kommen zuerst in eine **Treuhandadresse**, über die nur mit Zustimmung von zwei der drei Seiten — Verkäufer, Käufer und Plattform — verfügt werden kann. Der Käufer zahlt das Geld direkt an den Verkäufer; nachdem der Verkäufer den Eingang auf seinem eigenen Kontoauszug bestätigt hat, gibt er die BIG frei. Die Plattform verwahrt dein Geld nicht und berührt die Fiat-Währung nicht.
+**Worum es geht.** In der Bigt-Ai Wallet tauschst du **BIG** direkt gegen Fiat-Währung (WeChat Pay / Alipay / Bank oder **Stripe USD**). Die BIG des Verkäufers kommen zuerst in eine **Treuhandadresse**, über die nur mit Zustimmung von zwei der drei Seiten — Verkäufer, Käufer und Plattform — verfügt werden kann. Der Käufer zahlt das Geld direkt an den Verkäufer; nachdem der Verkäufer den Eingang auf seinem eigenen Kontoauszug bestätigt hat, gibt er die BIG frei. Die Plattform verwahrt dein Geld nicht und berührt die Fiat-Währung nicht.
 
 **Zu den Screenshots.** Die Screenshots unten stammen aus einer Demo-Umgebung auf einem echten Gerät; Beträge und Hash-Werte sind Demodaten, es ist kein echtes Geld im Spiel.
 
@@ -19,7 +19,7 @@ Jeder Schritt erscheint auf der Transaktionskarte in der App; der Status läuft 
 Optionaler Weg: Wenn es nach der Zahlung Streit zwischen beiden Seiten gibt, kann die Transaktion eingefroren und ein Streitfall eingereicht werden, den die Plattform unterstützend entscheidet (BIG an den Käufer freigeben oder Geld an den Verkäufer erstatten).
 
 
-**PayPal (US-Dollar).** Wenn du **PayPal** wählst, wechselt die Fiat-Währung automatisch auf **USD** und das Empfangskonto wird zur PayPal-E-Mail-Adresse; der restliche Ablauf bleibt völlig gleich. Die vollständige Demo steht in [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
+**Stripe (US-Dollar).** Wenn du **Stripe** wählst, wechselt die Fiat-Währung automatisch auf **USD** und das Empfangskonto wird zur Stripe-E-Mail-Adresse; der restliche Ablauf bleibt völlig gleich. Die vollständige Demo steht in [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
 
 
 
@@ -27,7 +27,7 @@ Optionaler Weg: Wenn es nach der Zahlung Streit zwischen beiden Seiten gibt, kan
 
 ## 1. Verkäufer speichert ein Zahlungsprofil
 
-Der Verkäufer öffnet **P2P → Meine Transaktionen** und wählt die Zahlungsmethode (WeChat, Alipay, Bank oder PayPal); dann trägt er Kontoinhaber und Kontonummer ein (bei PayPal die E-Mail-Adresse). Diese Angaben werden dem Käufer erst nach dem Match gezeigt und erscheinen nicht im öffentlichen Orderbuch.
+Der Verkäufer öffnet **P2P → Meine Transaktionen** und wählt die Zahlungsmethode (WeChat, Alipay, Bank oder Stripe); dann trägt er Kontoinhaber und Kontonummer ein (bei Stripe die E-Mail-Adresse). Diese Angaben werden dem Käufer erst nach dem Match gezeigt und erscheinen nicht im öffentlichen Orderbuch.
 
 ![Verkäufer speichert das WeChat-Pay-Profil](assets/screenshots/p2p-cny-wechat-01-profile-de.png)
 
@@ -72,7 +72,7 @@ Der Verkäufer überweist **10,000 BIG** an diese Adresse und fügt den Hash die
 Der Käufer tippt auf **Zahlungsdetails** und sieht:
 
 - den Kontoinhaber des Verkäufers
-- das Empfangskonto (WeChat- / Alipay- / Bankkonto oder PayPal-E-Mail-Adresse)
+- das Empfangskonto (WeChat- / Alipay- / Bankkonto oder Stripe-E-Mail-Adresse)
 - den genauen Betrag **100 CNY**
 - einen **Verwendungszweck**, der nur zu dieser Transaktion gehört
 - die Zahlungsfrist
@@ -147,7 +147,7 @@ Keine Seite hält jemals das Geld der anderen.
 
 Das ist kein notwendiger Schritt der normalen Abwicklung. Der Käufer sieht **„Mit meinem Telefon verifizieren“** nur dann, wenn der Verkäufer die Freigabe verzögert (mehr als **30 Minuten** nach der Zahlungsmeldung des Käufers, oder nach der Bestätigung ohne Freigabe) **oder** wenn ein Streitfall eröffnet wurde.
 
-Der Schritt erscheint nur bei **Alipay / Bank**, weil die Käuferseite die Überweisungsaufzeichnungen lesen kann; WeChat benachrichtigt nur den Empfänger, und PayPal hat keine Lesebrücke, deshalb erscheint er dort nicht. Der Käufer liest einmal mit seinem gekoppelten Telefon, die Wallet signiert das Ergebnis und reicht es ein; die Prüfung fließt in die Reputation des Verkäufers ein, kann aber die Freigabe nicht ersetzen, die der Verkäufer zügig vornehmen soll.
+Der Schritt erscheint nur bei **Alipay / Bank**, weil die Käuferseite die Überweisungsaufzeichnungen lesen kann; WeChat benachrichtigt nur den Empfänger, und Stripe hat keine Lesebrücke, deshalb erscheint er dort nicht. Der Käufer liest einmal mit seinem gekoppelten Telefon, die Wallet signiert das Ergebnis und reicht es ein; die Prüfung fließt in die Reputation des Verkäufers ein, kann aber die Freigabe nicht ersetzen, die der Verkäufer zügig vornehmen soll.
 
 ---
 

@@ -1,24 +1,28 @@
 # USD fiat on-ramp into `L1-order` — bank + instant rails
 
-**Status: issuer + wallet code implemented, 2026-12-12.** The issuer now has
+**Status: issuer + wallet code implemented, 2026-12-12.** **PayPal has been
+retired:** the instant rail is now Stripe only (card, Google Pay, Apple Pay, and
+a generic `stripe` hosted-checkout method that can show dashboard-enabled
+methods such as WeChat Pay/Alipay). The historical provider sections below
+still describe the original dual-provider plan. The issuer now has
 `POST /deposit-intents`, `POST /bank-deposits`, `POST /payment-intents`,
 `GET /payment-intents/:id`, `GET /payment-methods` and signed
-`/webhooks/stripe` + `/webhooks/paypal`; the wallet has `/usd-deposit` with bank
-reference, card/Google Pay and PayPal hosted checkout. USD-X token issuance, real
-provider keys, KYC and the prefunded float are operational/compliance steps
-still required before production. This document extends
+`/webhooks/stripe`; the wallet has `/usd-deposit` with bank reference and Stripe
+hosted checkout. USD-X token issuance, real provider keys, KYC and the
+prefunded float are operational/compliance steps still required before
+production. This document extends
 [`external-assets-order-trade.md`](./external-assets-order-trade.md) with the
-concrete USD funding paths: bank wire, card / Google Pay / Apple Pay via Stripe,
-and PayPal. The trading, market and token-issuance design stays in that
+concrete USD funding paths: bank wire and Stripe (card / Google Pay / Apple Pay /
+generic Stripe checkout). The trading, market and token-issuance design stays in that
 document; the operations runbook stays in
 [`external-assets-operations.md`](./external-assets-operations.md).
 
 **Review fixes (2026-12-20).** The settlement worker now re-verifies fiat
 deposits from their durable bank or provider rows (`payments/depositVerifier.ts`)
-instead of requiring an Ethereum RPC client, so a bank/card/PayPal-only
+instead of requiring an Ethereum RPC client, so a bank/card/Stripe-only
 deployment can mint; EVM deposits still fail closed without an on-chain
 verifier, and a payment refunded/disputed before settlement cannot mint.
-Instant card/PayPal methods are refused for non-bank assets and omitted from
+Instant card/Stripe methods are refused for non-bank assets and omitted from
 `/assets` when empty. Checkout return/cancel URLs are issuer-owned defaults
 (`/usd-deposit?status=return|cancel`) and client-supplied values are ignored.
 USD amount parsing accepts commas only as valid thousands grouping (`1,000.25`),

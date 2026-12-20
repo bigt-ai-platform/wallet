@@ -22,7 +22,7 @@ const USDC = (n: number) => BigInt(Math.round(n * 1_000_000)).toString();
 
 class FakeStripe implements PaymentGateway {
   readonly id: PaymentProviderId = 'stripe';
-  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay'];
+  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay', 'stripe'];
   calls = 0;
   retryableCapture = false;
   lastReturnUrl = '';
@@ -251,6 +251,15 @@ describe('bank deposit references', () => {
 });
 
 describe('instant payment intents', () => {
+  it('does not mount the retired PayPal webhook', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/webhooks/paypal',
+      payload: { id: 'evt_legacy' },
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
   it('creates a hosted-checkout intent with fee and net amount', async () => {
     const res = await app.inject({
       method: 'POST', url: '/payment-intents',

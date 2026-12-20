@@ -60,7 +60,7 @@ import {
 type Tab = 'open' | 'mine' | 'search';
 
 /** Fiat rails (docs/p2p.md §7): buyer pays seller directly; seller confirms receipt. */
-const CNY_RAILS: readonly string[] = ['wechat', 'alipay', 'bank', 'paypal'];
+const CNY_RAILS: readonly string[] = ['wechat', 'alipay', 'bank', 'stripe'];
 /** Built-in rail list — used until the engine's /capabilities report arrives. */
 const DEFAULT_RAILS: readonly string[] = [...CNY_RAILS];
 /** Protocol status → user-facing label (the raw constant stays in data-status). */
@@ -409,7 +409,7 @@ export default function P2pScreen() {
     };
   }, []);
 
-  // Collection methods are per-rail: an engine with SETTLEMENT_CNY_RAILS set
+  // Collection methods are per-rail: an engine with SETTLEMENT_FIAT_RAILS set
   // must not offer a method it would reject (profile chips + default pick).
   const enabledProfileMethods = React.useMemo<P2pCnyRail[]>(
     () => (CNY_RAILS as readonly P2pCnyRail[]).filter((m) => enabledRails.includes(m)),
@@ -420,7 +420,7 @@ export default function P2pScreen() {
       if (!caps.rails.includes(wantRail)) {
         const primary = caps.rails[0];
         setWantRail(primary);
-        // A PayPal-only engine must not default the ad to a CNY price.
+        // A Stripe-only engine must not default the ad to a CNY price.
         setWantCurrency(railsCurrency(caps.rails));
       }
       setRails((cur) => {
@@ -462,7 +462,7 @@ export default function P2pScreen() {
 
   // The profile form is shared by every rail: switching must show that rail's
   // own saved account, or clear it — never carry WeChat's details into a
-  // WeChat→Alipay/Bank/PayPal save (each profile is stored per method).
+  // WeChat→Alipay/Bank/Stripe save (each profile is stored per method).
   React.useEffect(() => {
     const saved = profiles.find((p) => p.method === profileMethod);
     setProfileName(saved?.accountName ?? '');
@@ -1804,8 +1804,8 @@ export default function P2pScreen() {
               label={t('p2p.profileAccount')}
               value={profileAccount}
               onChange={setProfileAccount}
-              placeholder={profileMethod === 'paypal' ? 'name@example.com' : undefined}
-              keyboardType={profileMethod === 'paypal' ? 'email-address' : undefined}
+              placeholder={profileMethod === 'stripe' ? 'name@example.com' : undefined}
+              keyboardType={profileMethod === 'stripe' ? 'email-address' : undefined}
               testID="p2p-profile-account"
             />
             {profileMethod === 'bank' ? (

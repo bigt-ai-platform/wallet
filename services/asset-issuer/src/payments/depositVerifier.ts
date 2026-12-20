@@ -1,13 +1,13 @@
 /**
  * Deposit verification for the fiat rails.
  *
- * A bank line or a card/PayPal capture does not live on Ethereum, so the
+ * A bank line or a Stripe capture does not live on Ethereum, so the
  * Ethereum receipt verifier cannot prove it. Its durable evidence is the
  * store row that was written atomically with the reserve credit and the
  * pending `deposit` operation:
  *
  *   - bank: the credited `bank_deposits` row for `(asset, bankTxId)`
- *   - card/PayPal: the `payment_intents` row, still `succeeded`, for the
+ *   - card/Stripe: the `payment_intents` row, still `succeeded`, for the
  *     issuer intent id in `operation.externalRef`
  *
  * The executor calls this again before minting, so a row that was merely
@@ -60,7 +60,7 @@ export async function verifyFiatDeposit(
       && sameAmount(row.amountRaw, operation.l1AmountRaw);
   }
 
-  if (chain === 'stripe' || chain === 'paypal') {
+  if (chain === 'stripe') {
     if (!operation.externalRef) return false;
     const row = await store.getPaymentIntent(operation.externalRef);
     if (!row) return false;
@@ -97,7 +97,7 @@ export function composeDepositVerifier(
 ): DepositVerifier {
   return async (operation: Operation, asset: AssetConfig) => {
     const chain = operation.ref?.chain?.trim().toLowerCase() ?? '';
-    if (chain === 'stripe' || chain === 'paypal' || chain.startsWith('bank:')) {
+    if (chain === 'stripe' || chain.startsWith('bank:')) {
       return verifyFiatDeposit(store, operation, asset);
     }
     return onchain ? onchain(operation, asset) : false;

@@ -559,8 +559,8 @@ export class PaymentService {
 
   async paymentMethods(assetId: string): Promise<PaymentMethodView[]> {
     const asset = this.asset(assetId);
-    // Bank/card/PayPal all fund the same fiat on-ramp asset. Advertising card
-    // or PayPal on another asset let a caller buy gold/eth with USD; fail
+    // Bank/card/Stripe all fund the same fiat on-ramp asset. Advertising card
+    // or Stripe on another asset let a caller buy gold/eth with USD; fail
     // closed rather than treating any asset as a bank asset.
     if (asset.depositKind !== 'bank') return [];
     const methods: PaymentMethodView[] = [];

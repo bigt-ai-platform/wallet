@@ -1,8 +1,8 @@
-# FIAT (fiat currency) settlement — exchange BIG with WeChat / Alipay / bank transfer or PayPal
+# FIAT (fiat currency) settlement — exchange BIG with WeChat / Alipay / bank transfer or Stripe
 
 **Terms.** FIAT = fiat currency; CNY = Chinese yuan; USD = US dollar; P2P = peer-to-peer.
 
-**What this is.** In the Bigt-Ai wallet you exchange **BIG** directly for fiat currency (WeChat Pay / Alipay / bank transfer, or **PayPal USD**). The seller's BIG goes into an **escrow address** first, and moving those funds requires the agreement of two out of three parties: seller, buyer and platform. The buyer pays the seller directly. The seller confirms the payment on their own statement and then releases the BIG. The platform never holds your funds and never touches the fiat currency.
+**What this is.** In the Bigt-Ai wallet you exchange **BIG** directly for fiat currency (WeChat Pay / Alipay / bank transfer, or **Stripe USD**). The seller's BIG goes into an **escrow address** first, and moving those funds requires the agreement of two out of three parties: seller, buyer and platform. The buyer pays the seller directly. The seller confirms the payment on their own statement and then releases the BIG. The platform never holds your funds and never touches the fiat currency.
 
 **About the screenshots.** The screenshots below come from a real-device demo environment; amounts and hashes are demo data and no real funds are involved.
 
@@ -19,7 +19,7 @@ Every step shows on the trade card in the app; the status only moves forward, ne
 Optional path: if the two sides disagree after payment, either one can freeze the trade and open a dispute, and the platform helps decide the outcome (release the coins to the buyer or refund the seller).
 
 
-**PayPal (USD).** When you choose **PayPal**, the fiat currency switches to **USD** automatically, the receiving account becomes a PayPal email, and the rest of the flow is identical. Full walkthrough: [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
+**Stripe (USD).** When you choose **Stripe**, the fiat currency switches to **USD** automatically, the receiving account becomes a Stripe email, and the rest of the flow is identical. Full walkthrough: [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10,000 BIG → 100 USD**).
 
 
 
@@ -27,7 +27,7 @@ Optional path: if the two sides disagree after payment, either one can freeze th
 
 ## 1. The seller saves a receiving profile
 
-The seller opens **P2P → My trades**, picks a receiving method (WeChat, Alipay, bank or PayPal) and fills in the account name and number (an email for PayPal). This information is shown only to the buyer after a trade is struck; it never appears in the public order book.
+The seller opens **P2P → My trades**, picks a receiving method (WeChat, Alipay, bank or Stripe) and fills in the account name and number (an email for Stripe). This information is shown only to the buyer after a trade is struck; it never appears in the public order book.
 
 ![Seller saves a WeChat Pay profile](assets/screenshots/p2p-cny-wechat-01-profile-en.png)
 
@@ -72,7 +72,7 @@ The seller sends **10,000 BIG** to that address and pastes the transaction hash 
 When the buyer taps **Payment details**, they see:
 
 - the seller's account name
-- the receiving account (WeChat / Alipay / bank account number, or PayPal email)
+- the receiving account (WeChat / Alipay / bank account number, or Stripe email)
 - the exact amount, **100 CNY**
 - a **reference code** unique to this trade
 - the payment deadline
@@ -147,7 +147,7 @@ Neither side ever holds the other side's funds.
 
 This is not required for normal settlement. The buyer only sees **"Verify with my phone"** when the seller is late to release (more than **30 minutes** after the buyer claims payment, or the payment is confirmed but the release keeps stalling) **or** a dispute is already open.
 
-It is shown only for **Alipay / bank**, because on the buyer's side the transfer records can be read; WeChat only notifies the receiving party and PayPal has no read bridge, so neither shows it. The buyer reads the records once with their own paired phone, the wallet signs the result and submits it; the check is recorded in the seller's reputation, but it does not replace the release the seller should carry out promptly.
+It is shown only for **Alipay / bank**, because on the buyer's side the transfer records can be read; WeChat only notifies the receiving party and Stripe has no read bridge, so neither shows it. The buyer reads the records once with their own paired phone, the wallet signs the result and submits it; the check is recorded in the seller's reputation, but it does not replace the release the seller should carry out promptly.
 
 ---
 

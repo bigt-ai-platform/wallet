@@ -7,11 +7,10 @@
  * rejected.
  */
 
-import { paypalGatewayFromEnv, type FetchLike, type PayPalGateway } from './paypal.js';
-import { stripeGatewayFromEnv, type StripeGateway } from './stripe.js';
+import { stripeGatewayFromEnv, type FetchLike, type StripeGateway } from './stripe.js';
 import type { PaymentMethod, PaymentProviderId } from './types.js';
 
-export type AnyPaymentGateway = StripeGateway | PayPalGateway;
+export type AnyPaymentGateway = StripeGateway;
 
 export interface PaymentMethodConfig {
   method: PaymentMethod;
@@ -38,7 +37,9 @@ const DEFAULT_METHODS: Array<Omit<PaymentMethodConfig, 'minRaw' | 'maxRaw'>> = [
   { method: 'card', provider: 'stripe', feeBps: 290, instant: true },
   { method: 'google_pay', provider: 'stripe', feeBps: 290, instant: true },
   { method: 'apple_pay', provider: 'stripe', feeBps: 290, instant: true },
-  { method: 'paypal', provider: 'paypal', feeBps: 350, instant: true },
+  // Generic Stripe hosted Checkout: uses whatever methods the account enables
+  // (cards, wallets, WeChat Pay, Alipay, ...) instead of a single rail.
+  { method: 'stripe', provider: 'stripe', feeBps: 290, instant: true },
 ];
 
 function rawEnv(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint {
@@ -65,8 +66,6 @@ export function paymentsConfigFromEnv(
   if (live) {
     const stripe = stripeGatewayFromEnv(env, fetchImpl);
     if (stripe) gateways.push(stripe);
-    const paypal = paypalGatewayFromEnv(env, fetchImpl);
-    if (paypal) gateways.push(paypal);
   }
 
   const enabled = new Set(gateways.map((gateway) => gateway.id));

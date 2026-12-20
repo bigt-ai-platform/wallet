@@ -168,7 +168,7 @@ test.describe('P2P Page', () => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
     await page.route('**/capabilities', (route) => route.fulfill({
-      json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] },
+      json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] },
     }));
     await page.route('**/profiles/mine', (route) => route.fulfill({
       json: { profiles: [
@@ -192,15 +192,15 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-profile-name')).toHaveValue('');
     await expect(page.getByTestId('p2p-profile-account')).toHaveValue('');
     await expect(page.getByTestId('p2p-profile-bank')).toHaveValue('');
-    // PayPal is offered when the engine serves it.
-    await expect(page.getByTestId('p2p-profile-method-paypal')).toBeVisible();
+    // Stripe is offered when the engine serves it.
+    await expect(page.getByTestId('p2p-profile-method-stripe')).toBeVisible();
   });
 
-  test('attaches a WeChat QR image to the profile and keeps it off PayPal', async ({ page }) => {
+  test('attaches a WeChat QR image to the profile and keeps it off Stripe', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
     await page.route('**/capabilities', (route) => route.fulfill({
-      json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] },
+      json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] },
     }));
     await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
     let posted: Record<string, unknown> | null = null;
@@ -230,9 +230,9 @@ test.describe('P2P Page', () => {
     expect(posted?.method).toBe('wechat');
     expect(String(posted?.qr)).toMatch(/^data:image\/png;base64,/);
 
-    // PayPal does not offer the QR uploader, and a later WeChat profile save
+    // Stripe does not offer the QR uploader, and a later WeChat profile save
     // can remove the image by clearing the preview before saving.
-    await page.getByTestId('p2p-profile-method-paypal').click();
+    await page.getByTestId('p2p-profile-method-stripe').click();
     await expect(page.getByTestId('p2p-profile-qr')).toHaveCount(0);
     await page.getByTestId('p2p-profile-method-wechat').click();
     const chooser2Promise = page.waitForEvent('filechooser');
@@ -346,18 +346,18 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-order-0-side')).toContainText('Buy');
   });
 
-  test('lists a CNY PayPal + WeChat buy bid and defaults PayPal-only to USD', async ({ page }) => {
+  test('lists a CNY Stripe + WeChat buy bid and defaults Stripe-only to USD', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     let postedBody: Record<string, unknown> | null = null;
     const bid: P2pOrder = {
       orderId: 'ord-0123456789abcdee', type: 'limit_buy', sellerDid: 'did:pq:poster',
       giveToken: 'USDT', giveAmount: '7', remainingGive: '7', giveChain: 'L0',
-      wantCurrency: 'CNY', wantAmount: '49', wantRail: 'paypal', wantRails: ['paypal', 'wechat'],
+      wantCurrency: 'CNY', wantAmount: '49', wantRail: 'stripe', wantRails: ['stripe', 'wechat'],
       minOrder: '0', maxOrder: '49',
       validUntil: Math.floor(Date.now() / 1000) + 86400, status: 'ACTIVE', createdAt: 1,
     };
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: postedBody ? [bid] : [] } }));
-    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] } }));
     await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
     await page.route('**/orders', (route) => {
       if (route.request().method() !== 'POST') return route.continue();
@@ -371,10 +371,10 @@ test.describe('P2P Page', () => {
     await page.getByTestId('p2p-side-buy').click();
     await page.getByTestId('p2p-give-amount').fill('7');
     await page.getByTestId('p2p-want-amount').fill('7');
-    // Adding PayPal keeps WeChat and the CNY quote.
-    await page.getByTestId('p2p-rail-paypal').click();
+    // Adding Stripe keeps WeChat and the CNY quote.
+    await page.getByTestId('p2p-rail-stripe').click();
     await expect(page.getByTestId('p2p-want-currency')).toHaveValue('CNY');
-    // PayPal alone defaults to USD; adding WeChat back switches to CNY again.
+    // Stripe alone defaults to USD; adding WeChat back switches to CNY again.
     await page.getByTestId('p2p-rail-wechat').click();
     await expect(page.getByTestId('p2p-want-currency')).toHaveValue('USD');
     await page.getByTestId('p2p-rail-wechat').click();
@@ -384,76 +384,76 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-notice')).toContainText('Order listed');
     expect(postedBody).not.toBeNull();
     expect(postedBody?.type).toBe('limit_buy');
-    expect(postedBody?.wantRail).toBe('paypal');
-    expect(postedBody?.wantRails).toEqual(['paypal', 'wechat']);
+    expect(postedBody?.wantRail).toBe('stripe');
+    expect(postedBody?.wantRails).toEqual(['stripe', 'wechat']);
     expect(postedBody?.wantCurrency).toBe('CNY');
     await expect(page.getByTestId('p2p-order-0')).toBeVisible();
     await page.getByTestId('p2p-order-0-toggle').click();
-    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('Stripe');
     await expect(page.getByTestId('p2p-order-0-limit')).toContainText('WeChat');
     await expect(page.getByTestId('p2p-order-0-limit')).toContainText('CNY');
   });
 
-  test('takes a CNY PayPal + WeChat ad on the chosen PayPal rail', async ({ page }) => {
+  test('takes a CNY Stripe + WeChat ad on the chosen Stripe rail', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     const ad: P2pOrder = {
       orderId: 'ord-0123456789abcdep', type: 'limit_sell', sellerDid: 'did:pq:seller',
       giveToken: 'USDT', giveAmount: '10', remainingGive: '10', giveChain: 'L0',
-      wantCurrency: 'CNY', wantAmount: '70', wantRail: 'wechat', wantRails: ['wechat', 'paypal'],
+      wantCurrency: 'CNY', wantAmount: '70', wantRail: 'wechat', wantRails: ['wechat', 'stripe'],
       minOrder: '0', maxOrder: '70',
       validUntil: Math.floor(Date.now() / 1000) + 3600, status: 'ACTIVE', createdAt: 1,
       funds: { checked: true, sufficient: true },
     };
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [ad] } }));
-    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] } }));
     await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
     await page.route('**/orders/ord-0123456789abcdep/match', (route) => route.fulfill({
-      json: { swapId: 'swap-cny-paypal', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
+      json: { swapId: 'swap-cny-stripe', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
     }));
     await page.route('**/swaps/mine', (route) => route.fulfill({ json: { swaps: [] } }));
     await createWallet(page, 'P2pFixturePassword123');
     await clickTab(page, 'P2P');
     await page.getByTestId('p2p-order-0-toggle').click();
-    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('Stripe');
     await expect(page.getByTestId('p2p-order-0-limit')).toContainText('WeChat');
     await expect(page.getByTestId('p2p-fill-feedback')).toHaveText('10 USDT for 70 CNY');
-    await page.getByTestId('p2p-buy-rail-paypal').click();
+    await page.getByTestId('p2p-buy-rail-stripe').click();
     const matchRequest = page.waitForRequest((r) => r.url().includes('/orders/ord-0123456789abcdep/match'));
     await page.getByTestId('p2p-buy-confirm').click();
     const payload = (await matchRequest).postDataJSON();
     expect(payload.fillAmount).toBe('10');
-    expect(payload.rail).toBe('paypal');
-    await expect(page.getByTestId('p2p-notice')).toContainText('swap-cny-paypal');
+    expect(payload.rail).toBe('stripe');
+    await expect(page.getByTestId('p2p-notice')).toContainText('swap-cny-stripe');
   });
 
-  test('takes a PayPal sell ad with the paypal rail and USD total', async ({ page }) => {
+  test('takes a Stripe sell ad with the stripe rail and USD total', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     const ad: P2pOrder = {
       orderId: 'ord-0123456789abcdef', type: 'limit_sell', sellerDid: 'did:pq:seller',
       giveToken: 'USDT', giveAmount: '10', remainingGive: '10', giveChain: 'L0',
-      wantCurrency: 'USD', wantAmount: '10', wantRail: 'paypal', wantRails: ['paypal'],
+      wantCurrency: 'USD', wantAmount: '10', wantRail: 'stripe', wantRails: ['stripe'],
       minOrder: '0', maxOrder: '10',
       validUntil: Math.floor(Date.now() / 1000) + 3600, status: 'ACTIVE', createdAt: 1,
       funds: { checked: true, sufficient: true },
     };
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [ad] } }));
-    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] } }));
     await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
     await page.route('**/orders/ord-0123456789abcdef/match', (route) => route.fulfill({
-      json: { swapId: 'swap-paypal', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
+      json: { swapId: 'swap-stripe', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
     }));
     await page.route('**/swaps/mine', (route) => route.fulfill({ json: { swaps: [] } }));
     await createWallet(page, 'P2pFixturePassword123');
     await clickTab(page, 'P2P');
     await page.getByTestId('p2p-order-0-toggle').click();
-    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('Stripe');
     await expect(page.getByTestId('p2p-fill-feedback')).toHaveText('10 USDT for 10 USD');
     const matchRequest = page.waitForRequest((r) => r.url().includes('/orders/ord-0123456789abcdef/match'));
     await page.getByTestId('p2p-buy-confirm').click();
     const payload = (await matchRequest).postDataJSON();
     expect(payload.fillAmount).toBe('10');
-    expect(payload.rail).toBe('paypal');
-    await expect(page.getByTestId('p2p-notice')).toContainText('swap-paypal');
+    expect(payload.rail).toBe('stripe');
+    await expect(page.getByTestId('p2p-notice')).toContainText('swap-stripe');
   });
 
   test('offers phone verification only to buyers on a readable rail after a delay or dispute', async ({ page }) => {
@@ -467,7 +467,7 @@ test.describe('P2P Page', () => {
       paidAt: paidLongAgo, ...extra,
     });
     await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [] } }));
-    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'stripe'] } }));
     await page.route('**/swaps/mine', (route) => {
       const did = route.request().postDataJSON().did as string;
       route.fulfill({ json: { swaps: [
@@ -475,7 +475,7 @@ test.describe('P2P Page', () => {
         swapFor(did, 'swap-1-wechat-buyer', 'wechat', 'buyer'),
         swapFor(did, 'swap-2-alipay-buyer', 'alipay', 'buyer'),
         swapFor(did, 'swap-3-bank-dispute', 'bank', 'buyer', { dispute: 'OPEN', paidAt: now }),
-        swapFor(did, 'swap-4-paypal-buyer', 'paypal', 'buyer'),
+        swapFor(did, 'swap-4-stripe-buyer', 'stripe', 'buyer'),
         swapFor(did, 'swap-5-alipay-recent', 'alipay', 'buyer', { paidAt: now }),
       ] } });
     });
@@ -495,7 +495,7 @@ test.describe('P2P Page', () => {
     await clickTab(page, 'P2P');
     await page.getByTestId('p2p-tab-mine').click();
 
-    // No action for a seller, a WeChat buyer (no payer-side read), PayPal, or
+    // No action for a seller, a WeChat buyer (no payer-side read), Stripe, or
     // a buyer whose seller is not late yet.
     for (const i of [0, 1, 4, 5]) {
       await expect(page.getByTestId(`p2p-swap-${i}-verify`)).toHaveCount(0);

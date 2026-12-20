@@ -1,8 +1,8 @@
-# FIAT (moeda fiduciária) — troque BIG via WeChat, Alipay, banco ou PayPal
+# FIAT (moeda fiduciária) — troque BIG via WeChat, Alipay, banco ou Stripe
 
 **Termos.** FIAT = moeda fiduciária; CNY = yuan chinês; USD = dólar americano; P2P = ponto a ponto.
 
-**O que é isto.** Na carteira Bigt-Ai, você troca **BIG** diretamente por moeda fiduciária (WeChat Pay, Alipay, banco ou **PayPal USD**). O BIG do vendedor primeiro vai para um **endereço de custódia** que só pode ser movimentado com o acordo de duas das três partes: comprador, vendedor e plataforma. O comprador paga o vendedor diretamente; o vendedor confere o próprio extrato e então libera o BIG. A plataforma não guarda o seu dinheiro nem intermedeia a moeda fiduciária.
+**O que é isto.** Na carteira Bigt-Ai, você troca **BIG** diretamente por moeda fiduciária (WeChat Pay, Alipay, banco ou **Stripe USD**). O BIG do vendedor primeiro vai para um **endereço de custódia** que só pode ser movimentado com o acordo de duas das três partes: comprador, vendedor e plataforma. O comprador paga o vendedor diretamente; o vendedor confere o próprio extrato e então libera o BIG. A plataforma não guarda o seu dinheiro nem intermedeia a moeda fiduciária.
 
 **Sobre as capturas de tela.** As imagens abaixo vêm de um ambiente de demonstração em aparelho real; valores e hashes são dados de demonstração e não envolvem dinheiro real.
 
@@ -19,13 +19,13 @@ Cada etapa aparece no cartão de negociação do aplicativo; o status só avanç
 Caminho opcional: depois do pagamento, se as duas partes discordarem, qualquer uma delas pode congelar a negociação e abrir uma disputa, e a plataforma ajuda a decidir (liberar o BIG para o comprador ou devolver o dinheiro ao vendedor).
 
 
-**PayPal (dólar).** Ao escolher **PayPal**, a moeda fiduciária passa automaticamente para **USD** e a conta de recebimento passa a ser o e-mail do PayPal; o restante do fluxo é idêntico. A demonstração completa está em [p2p-paypal.zh.md](p2p-paypal.zh.md) → `assets/p2p-paypal.zh.mobile.pdf` (**10.000 BIG → 100 USD**).
+**Stripe (dólar).** Ao escolher **Stripe**, a moeda fiduciária passa automaticamente para **USD** e a conta de recebimento passa a ser o e-mail do Stripe; o restante do fluxo é idêntico. A demonstração completa está em [p2p-stripe.zh.md](p2p-stripe.zh.md) → `assets/p2p-stripe.zh.mobile.pdf` (**10.000 BIG → 100 USD**).
 
 ---
 
 ## 1. O vendedor salva os dados de recebimento
 
-O vendedor abre **P2P → Minhas negociações**, escolhe a forma de recebimento (WeChat, Alipay, banco ou PayPal) e preenche o nome do titular e o número da conta (no PayPal, o e-mail). Esses dados só são mostrados ao comprador depois que a negociação é fechada e nunca aparecem no livro de ofertas público.
+O vendedor abre **P2P → Minhas negociações**, escolhe a forma de recebimento (WeChat, Alipay, banco ou Stripe) e preenche o nome do titular e o número da conta (no Stripe, o e-mail). Esses dados só são mostrados ao comprador depois que a negociação é fechada e nunca aparecem no livro de ofertas público.
 
 ![Vendedor salva o perfil do WeChat Pay](assets/screenshots/p2p-cny-wechat-01-profile-pt.png)
 
@@ -70,7 +70,7 @@ O vendedor transfere **10.000 BIG** para esse endereço e cola no aplicativo o h
 Ao tocar em **Detalhes do pagamento**, o comprador vê:
 
 - o nome do titular da conta do vendedor
-- a conta de recebimento (WeChat, Alipay, conta bancária ou e-mail do PayPal)
+- a conta de recebimento (WeChat, Alipay, conta bancária ou e-mail do Stripe)
 - o valor exato de **100 CNY**
 - o **código de referência** exclusivo desta negociação
 - o prazo para pagar
@@ -145,7 +145,7 @@ Nenhuma das partes fica com o dinheiro da outra.
 
 Esta não é uma etapa obrigatória da liquidação normal. O comprador só vê **"Verificar com meu celular"** quando o vendedor atrasa a liberação (mais de **30 minutos** depois de o comprador informar o pagamento, ou depois de confirmado e ainda sem liberação) **ou** quando uma disputa já foi aberta.
 
-A opção aparece apenas para **Alipay e banco**, porque o comprador consegue ler o comprovante de transferência; no WeChat só o recebedor tem notificação e o PayPal não tem ponte de leitura, então nesses casos ela não aparece. O comprador faz uma leitura com o próprio celular pareado, a carteira assina e envia o resultado; a verificação fica registrada na reputação do vendedor, mas não substitui a liberação que o vendedor deve fazer o quanto antes.
+A opção aparece apenas para **Alipay e banco**, porque o comprador consegue ler o comprovante de transferência; no WeChat só o recebedor tem notificação e o Stripe não tem ponte de leitura, então nesses casos ela não aparece. O comprador faz uma leitura com o próprio celular pareado, a carteira assina e envia o resultado; a verificação fica registrada na reputação do vendedor, mas não substitui a liberação que o vendedor deve fazer o quanto antes.
 
 ---
 

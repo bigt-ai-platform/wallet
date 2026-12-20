@@ -54,6 +54,7 @@ describe("p2p-verify CLI arguments", () => {
   it("supports the listing modes without a verification payload", () => {
     expect(parseCliArgs(["--devices"]).options.mode).toBe("devices");
     expect(parseCliArgs(["--device-env"]).options.mode).toBe("device-env");
+    expect(parseCliArgs(["--paypal-capture", "CAP1"]).errors).toContain("unknown argument --paypal-capture");
   });
 
   it("passes the bank e-receipt flags through", () => {

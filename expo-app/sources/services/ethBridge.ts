@@ -407,8 +407,8 @@ function parseIssuerBridge(raw: Record<string, unknown>): IssuerBridge {
 // ── USD on-ramp: bank references + hosted instant checkout ───────────────────
 
 export interface DepositMethod {
-  method: 'bank' | 'card' | 'google_pay' | 'apple_pay' | 'paypal';
-  provider: 'bank' | 'stripe' | 'paypal';
+  method: 'bank' | 'card' | 'google_pay' | 'apple_pay' | 'stripe';
+  provider: 'bank' | 'stripe';
   instant: boolean;
   /** Smallest units of the L1 token (6 decimals). */
   minRaw: string;
@@ -438,8 +438,8 @@ export interface PaymentIntent {
   intentId: string;
   account: string;
   assetId: string;
-  provider: 'stripe' | 'paypal';
-  method: 'card' | 'google_pay' | 'apple_pay' | 'paypal';
+  provider: 'stripe';
+  method: 'card' | 'google_pay' | 'apple_pay' | 'stripe';
   amountRaw: string;
   feeRaw: string;
   netRaw: string;
@@ -491,8 +491,8 @@ export async function getDepositMethods(assetId: string, account: string): Promi
     const item = row as Record<string, unknown>;
     const method = typeof item.method === 'string' ? item.method : '';
     const provider = typeof item.provider === 'string' ? item.provider : '';
-    if (!['bank', 'card', 'google_pay', 'apple_pay', 'paypal'].includes(method)) continue;
-    if (!['bank', 'stripe', 'paypal'].includes(provider)) continue;
+    if (!['bank', 'card', 'google_pay', 'apple_pay', 'stripe'].includes(method)) continue;
+    if (!['bank', 'stripe'].includes(provider)) continue;
     if (typeof item.minRaw !== 'string' || typeof item.maxRaw !== 'string') continue;
     if (typeof item.feeBps !== 'number' || !Number.isSafeInteger(item.feeBps)) continue;
     out.push({
@@ -513,7 +513,7 @@ export async function createDepositIntent(assetId: string, account: string): Pro
   return requireIssuerJson<DepositIntent>(res, 'deposit intent');
 }
 
-/** Create a hosted checkout (Stripe card/Google Pay or PayPal). */
+/** Create a hosted Stripe Checkout session (card, wallets, or generic Stripe). */
 export async function createPaymentIntent(input: {
   assetId: string;
   account: string;

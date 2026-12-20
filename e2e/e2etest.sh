@@ -193,7 +193,7 @@ start_window_raiser() {
 }
 start_window_raiser
 
-# Build and start the P2P settlement engine (mem store, insecure PayPal, no
+# Build and start the P2P settlement engine (mem store, no
 # chain check) so the wallet P2P UI can be driven end-to-end. Self-contained —
 # the flow needs no L0/L1.
 # Build the workspace packages the engine imports + the engine bundle (esbuild:
@@ -217,7 +217,6 @@ start_p2p_engine() {
   info "Starting p2p engine on $P2P_ENGINE_URL ..."
   PORT="$P2P_PORT" HOST=127.0.0.1 \
     SETTLEMENT_STORE=mem \
-    SETTLEMENT_PAYPAL_INSECURE=1 \
     SETTLEMENT_ADMIN_TOKEN=adm \
     SETTLEMENT_CNY_EXPIRE_AFTER=5 \
     CORS_ORIGIN="http://localhost:${WEB_PORT},http://127.0.0.1:${WEB_PORT}" \
@@ -248,7 +247,6 @@ start_p2p_engine_real() {
   info "Starting p2p engine (real L0: http://localhost:${SERVER_PORT}/) on $P2P_ENGINE_URL ..."
   PORT="$P2P_PORT" HOST=127.0.0.1 \
     SETTLEMENT_STORE=mem \
-    SETTLEMENT_PAYPAL_INSECURE=1 \
     SETTLEMENT_ADMIN_TOKEN=adm \
     SETTLEMENT_NETWORK=testnet \
     SETTLEMENT_L0_URL="http://localhost:${SERVER_PORT}/" \
@@ -296,7 +294,6 @@ start_p2p_engines_chain() {
 
   PORT="$P2P_PORT" HOST=127.0.0.1 \
     SETTLEMENT_STORE=mem \
-    SETTLEMENT_PAYPAL_INSECURE=1 \
     SETTLEMENT_ADMIN_TOKEN=adm \
     SETTLEMENT_NETWORK=testnet \
     SETTLEMENT_L1_SOCIAL_URL="$social" \
@@ -312,7 +309,6 @@ start_p2p_engines_chain() {
   P2P_PID=$!
   PORT="$((P2P_PORT + 1))" HOST=127.0.0.1 \
     SETTLEMENT_STORE=mem \
-    SETTLEMENT_PAYPAL_INSECURE=1 \
     SETTLEMENT_ADMIN_TOKEN=adm \
     SETTLEMENT_NETWORK=testnet \
     SETTLEMENT_L1_SOCIAL_URL="$social" \

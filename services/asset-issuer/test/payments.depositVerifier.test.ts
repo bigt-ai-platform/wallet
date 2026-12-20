@@ -123,7 +123,7 @@ describe('fiat deposit verification', () => {
     expect(await verifyFiatDeposit(store, noRef, USD)).toBe(false);
   });
 
-  it('verifies a succeeded card/PayPal intent by its own id and still requires succeeded', async () => {
+  it('verifies a succeeded Stripe intent by its own id and refuses legacy PayPal refs', async () => {
     const store = new MemoryStore();
     const cardOp = op({
       id: 'card-op',
@@ -140,21 +140,11 @@ describe('fiat deposit verification', () => {
       ...cardOp,
       ref: { chain: 'stripe', txHash: 'cs_other', logIndex: 0 },
     }, USD)).toBe(false);
-    // The stored provider must match the chain on the operation.
+    // A retired PayPal chain ref is no longer verifiable.
     expect(await verifyFiatDeposit(store, {
       ...cardOp,
       ref: { chain: 'paypal', txHash: 'cs_pay-card', logIndex: 0 },
     }, USD)).toBe(false);
-
-    const paypalOp = op({
-      id: 'paypal-op',
-      amountRaw: '97100000',
-      l1AmountRaw: '97100000',
-      ref: { chain: 'paypal', txHash: 'cs_pay-paypal', logIndex: 0 },
-      externalRef: 'pay-paypal',
-    });
-    await seedPayment(store, paymentIntent({ id: 'pay-paypal', provider: 'paypal', method: 'paypal' }), paypalOp);
-    expect(await verifyFiatDeposit(store, paypalOp, USD)).toBe(true);
 
     const refusedOp = op({
       id: 'refund-op',

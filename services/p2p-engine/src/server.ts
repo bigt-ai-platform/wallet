@@ -481,16 +481,23 @@ export async function buildApp(deps: SettlementDeps): Promise<FastifyInstance> {
   /**
    * Enabled fiat collection methods (docs/p2p.md §11). Unset or empty → all
    * (an env file that forgets the line must not silently kill the rails);
-   * `SETTLEMENT_FIAT_RAILS=wechat,paypal` restricts. The older
+   * `SETTLEMENT_FIAT_RAILS=wechat,stripe` restricts. The older
    * `SETTLEMENT_CNY_RAILS` name is still read as a fallback.
    */
   function fiatRails(): string[] {
-    const raw = env.SETTLEMENT_FIAT_RAILS ?? env.SETTLEMENT_CNY_RAILS;
+    // Compose forwards the newer variable even when a legacy env file only
+    // sets SETTLEMENT_CNY_RAILS. Prefer whichever variable is actually set.
+    const primary = env.SETTLEMENT_FIAT_RAILS;
+    const raw = primary && primary.trim() ? primary : env.SETTLEMENT_CNY_RAILS;
     if (raw === undefined || !raw.trim()) return [...FIAT_RAILS];
-    return raw
+    const rails = raw
       .split(",")
-      .map((s) => s.trim())
+      .map((s) => s.trim().toLowerCase())
+      // Old deployment envs advertised `paypal`; treat it as Stripe so an
+      // upgrade does not silently drop the USD collection rail.
+      .map((s) => (s === "paypal" ? "stripe" : s))
       .filter((s) => (FIAT_RAILS as readonly string[]).includes(s));
+    return [...new Set(rails)];
   }
 
   /**

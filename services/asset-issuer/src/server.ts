@@ -264,7 +264,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     if (request.method === 'OPTIONS' || path === '/health') return;
     // Provider webhooks are authenticated by their own signature, not the wallet
     // bearer. The route rejects an unverifiable event.
-    if (path === '/webhooks/stripe' || path === '/webhooks/paypal') return;
+    if (path === '/webhooks/stripe') return;
     if (auth.mode === 'off') return;
 
     if (auth.mode === 'bearer') {
@@ -892,7 +892,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           }
           : {}),
         // Deposit rails the wallet can render without a second discovery call:
-        // bank is always present for a bank asset; card/PayPal appear only when
+        // bank is always present for a bank asset; card/Stripe appear only when
         // the provider is configured and PAYMENTS_LIVE=1.
         ...(depositMethods && depositMethods.length > 0
           ? { depositMethods }
@@ -984,17 +984,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const raw = (request as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.from('');
     const result = await payments.handleWebhook(
       'stripe',
-      raw,
-      request.headers as Record<string, string | undefined>,
-    );
-    return reply.status(200).send(result);
-  });
-
-  app.post('/webhooks/paypal', async (request, reply) => {
-    const payments = requirePayments();
-    const raw = (request as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.from('');
-    const result = await payments.handleWebhook(
-      'paypal',
       raw,
       request.headers as Record<string, string | undefined>,
     );

@@ -264,7 +264,7 @@ CREATE TABLE IF NOT EXISTS payment_intents (
     account           TEXT NOT NULL,
     asset_id          TEXT NOT NULL REFERENCES assets (asset_id),
     provider          TEXT NOT NULL CHECK (provider IN ('stripe', 'paypal')),
-    method            TEXT NOT NULL CHECK (method IN ('card', 'google_pay', 'apple_pay', 'paypal')),
+    method            TEXT NOT NULL CHECK (method IN ('card', 'google_pay', 'apple_pay', 'stripe', 'paypal')),
     amount_raw        NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
     fee_raw           NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (fee_raw >= 0),
     net_raw           NUMERIC(38, 0) NOT NULL CHECK (net_raw > 0),
@@ -301,6 +301,12 @@ CREATE INDEX IF NOT EXISTS payment_intents_account_created
 
 CREATE INDEX IF NOT EXISTS payment_intents_status_created
     ON payment_intents (status, created_at);
+
+-- Existing databases: Stripe replaced PayPal as the instant USD rail (PayPal
+-- remains allowed only so historical rows still decode).
+ALTER TABLE payment_intents DROP CONSTRAINT IF EXISTS payment_intents_method_check;
+ALTER TABLE payment_intents ADD CONSTRAINT payment_intents_method_check
+    CHECK (method IN ('card', 'google_pay', 'apple_pay', 'stripe', 'paypal'));
 
 CREATE TABLE IF NOT EXISTS payment_events (
     id                BIGSERIAL PRIMARY KEY,

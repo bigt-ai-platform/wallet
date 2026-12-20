@@ -3,7 +3,7 @@
  *
  * The ledger uses 6-decimal raw integers. Providers do not:
  *   - Stripe amounts are integer minor units (cents);
- *   - PayPal amounts are decimal strings.
+ *   - provider decimal strings are supported by `parseProviderDecimal`.
  *
  * Everything here is bigint/string math. A JS `number` must never reach a
  * ledger amount: `0.1 + 0.2` is not a fee.
@@ -64,7 +64,7 @@ export function rawToCents(raw: bigint): bigint {
 }
 
 /**
- * Parse a provider decimal amount (PayPal uses `"100.00"`, more than two
+ * Parse a provider decimal amount (legacy provider webhooks use `"100.00"`, more than two
  * decimals are not expected but are accepted up to 6). Returns 6-decimal raw.
  */
 export function parseProviderDecimal(value: string): bigint {

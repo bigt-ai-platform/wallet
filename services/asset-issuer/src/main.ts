@@ -142,7 +142,7 @@ const payments = new PaymentService({
   bankMinRaw: paymentsConfig.bankMinRaw,
   bankMaxRaw: paymentsConfig.bankMaxRaw,
   // Production must replace this flag with a real KYC/risk check. Without it a
-  // captured card/PayPal payment is held for operator settlement.
+  // captured card/Stripe payment is held for operator settlement.
   ...(process.env.PAYMENT_INSTANT_UNVERIFIED === '1'
     ? { instantAllowed: async () => true }
     : {}),

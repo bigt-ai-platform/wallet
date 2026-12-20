@@ -363,7 +363,7 @@ export default function DepositScreen() {
     let remote: BridgeDeposit[] = [];
     try {
       if (publicInfo?.address) {
-        // A USD-X asset also accepts bank/card/PayPal deposits (different
+        // A USD-X asset also accepts bank/card/Stripe deposits (different
         // chains and hashes); this page is the Ethereum USDC rail, so scope the
         // history to the EVM observations it actually renders.
         remote = await getBridgeDeposits(publicInfo.address, issuerAssetIdFor(coin), 'ethereum');

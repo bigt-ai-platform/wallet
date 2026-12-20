@@ -38,7 +38,7 @@ Scaffold, with the parts that must be provable already tested:
 | Claim ownership (`renewClaim`, `attempts` as the generation) | done — a lease is renewed before every signer call and before each claimed row is touched, so a worker whose claim was recovered aborts without signing; a **usable** recorded payout (`payout_ref COLLATE "C" ~ '[A-Za-z0-9]'`) is claimed and settled even with its signer, asset or adapter unavailable |
 | Requeue (`requeueOperation`) | done — one conditional `failed → pending` write; it never rewrites the generation or the signer evidence, so a stale retry cannot reopen a claimed row |
 | Readiness gates | done — mint work is claimed only with `ALLOW_LIVE_L1=1` **and** a real signer (command mode included); releases only with a live treasury; the redemption address is published only when both verification and release are wired |
-| USD on-ramp (`/deposit-intents`, `/bank-deposits`, `/payment-intents`, `/payment-methods`, `/webhooks/stripe`, `/webhooks/paypal`) | done — server-issued bank references, idempotent bank credit, hosted Stripe/PayPal checkout, signed webhooks, provider re-verification before minting. Design: `../../docs/usd-fiat-l1-order-plan.md` |
+| USD on-ramp (`/deposit-intents`, `/bank-deposits`, `/payment-intents`, `/payment-methods`, `/webhooks/stripe`) | done — server-issued bank references, idempotent bank credit, hosted Stripe checkout (card, Google Pay, Apple Pay, generic Stripe), signed webhook, provider re-verification before minting. Design: `../../docs/usd-fiat-l1-order-plan.md` |
 | Image | `deploy/Dockerfile.asset-issuer` (workspace build) — built and smoke-tested |
 
 `src/main.ts` runs the in-memory store and **refuses to start outside
