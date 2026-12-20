@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS reserves (
 
 CREATE TABLE IF NOT EXISTS operations (
     id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap')),
+    kind          TEXT NOT NULL CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap', 'big_buy')),
     asset_id      TEXT NOT NULL REFERENCES assets (asset_id),
     account       TEXT NOT NULL,
     amount_raw    NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
@@ -63,7 +63,7 @@ ALTER TABLE operations ADD COLUMN IF NOT EXISTS destination TEXT;
 -- Existing databases: allow the bidirectional BIG bridge kinds.
 ALTER TABLE operations DROP CONSTRAINT IF EXISTS operations_kind_check;
 ALTER TABLE operations ADD CONSTRAINT operations_kind_check
-    CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap'));
+    CHECK (kind IN ('deposit', 'mint', 'withdrawal', 'redeem', 'transfer', 'wrap', 'unwrap', 'big_buy'));
 -- Existing databases: allow an out-of-range unwrap whose ERC-20 was returned
 -- off-chain to be marked `refunded` instead of staying `pending` (or `failed`,
 -- which is still claimable after a limit change and could pay a second leg).
@@ -307,6 +307,51 @@ CREATE INDEX IF NOT EXISTS payment_intents_status_created
 ALTER TABLE payment_intents DROP CONSTRAINT IF EXISTS payment_intents_method_check;
 ALTER TABLE payment_intents ADD CONSTRAINT payment_intents_method_check
     CHECK (method IN ('card', 'google_pay', 'apple_pay', 'stripe', 'paypal'));
+
+-- Direct BIG sale: CNY paid through Stripe Checkout (WeChat Pay) for a fixed
+-- amount of native BIG. Kept separate from payment_intents (USD-X on-ramp):
+-- capture creates a pending `big_buy` operation and the worker pays BIG from the
+-- issuer's L1 float; there is no reserve/supply ledger effect.
+CREATE TABLE IF NOT EXISTS big_sales (
+    id                 TEXT PRIMARY KEY,
+    account            TEXT NOT NULL,
+    provider           TEXT NOT NULL CHECK (provider = 'stripe'),
+    method             TEXT NOT NULL CHECK (method = 'wechat_pay'),
+    currency           TEXT NOT NULL CHECK (currency = 'CNY'),
+    amount_raw         NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    big_amount_raw     NUMERIC(38, 0) NOT NULL CHECK (big_amount_raw > 0),
+    price_raw_per_big  NUMERIC(38, 0) NOT NULL CHECK (price_raw_per_big > 0),
+    status             TEXT NOT NULL CHECK (status IN (
+                          'created', 'requires_action', 'processing', 'paid',
+                          'failed', 'expired', 'refunded', 'disputed')),
+    provider_intent_id TEXT,
+    provider_charge_id TEXT,
+    checkout_url       TEXT,
+    idempotency_key    TEXT,
+    operation_id       TEXT REFERENCES operations (id),
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at         TIMESTAMPTZ,
+    error              TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS big_sales_provider_id
+    ON big_sales (provider, provider_intent_id)
+    WHERE provider_intent_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS big_sales_client_key
+    ON big_sales (account, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS big_sales_operation
+    ON big_sales (operation_id)
+    WHERE operation_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS big_sales_account_created
+    ON big_sales (account, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS big_sales_status_created
+    ON big_sales (status, created_at);
 
 CREATE TABLE IF NOT EXISTS payment_events (
     id                BIGSERIAL PRIMARY KEY,

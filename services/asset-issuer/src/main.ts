@@ -20,6 +20,7 @@ import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
 import { PaymentService } from './payments/service.js';
 import { paymentsConfigFromEnv } from './payments/registry.js';
+import { BigSaleService, bigSaleConfigFromEnv, withBigSaleAsset } from './payments/bigSale.js';
 
 const port = Number(process.env.PORT ?? 8090);
 // Accept both names: `DATABASE_URL` is the generic one, `POSTGRES_URL` matches
@@ -44,9 +45,13 @@ if (!databaseUrl && network !== 'Test') {
 
 let store: Store;
 const assets = assetsFromEnv(process.env.ASSETS_JSON);
+const bigSaleConfig = bigSaleConfigFromEnv(process.env);
+// Seed the internal BIG-sale asset when the product is enabled: operations have
+// an asset FK, but the id must stay out of the public `/assets` list.
+const seedAssets = bigSaleConfig.enabled ? withBigSaleAsset(assets, bigSaleConfig) : assets;
 if (databaseUrl) {
   const pg = new PgStore(databaseUrl);
-  await pg.seedAssets(assets);
+  await pg.seedAssets(seedAssets);
   store = pg;
 } else {
   store = new MemoryStore();
@@ -133,6 +138,24 @@ const bridgeProbe: BridgeProbe | undefined = evmRead && nodeOutputs
   : undefined;
 
 const paymentsConfig = paymentsConfigFromEnv(process.env);
+const stripeGateway = paymentsConfig.gateways.find((gateway) => gateway.id === 'stripe');
+const bigSaleReason = !bigSaleConfig.enabled
+  ? undefined
+  : !paymentsConfig.live || !stripeGateway
+    ? 'Stripe is not configured'
+    : !liveL1PayoutReady(process.env)
+      ? 'L1 payout signing is not configured'
+      : !process.env.L1_URL?.trim()
+        ? 'L1 output verification is not configured'
+        : undefined;
+const bigSales = new BigSaleService({
+  store,
+  config: bigSaleConfig,
+  ...(stripeGateway ? { gateway: stripeGateway } : {}),
+  ready: bigSaleConfig.enabled && !bigSaleReason,
+  ...(bigSaleReason ? { reason: bigSaleReason } : {}),
+  now: () => new Date().toISOString(),
+});
 const payments = new PaymentService({
   store,
   assets,
@@ -149,6 +172,7 @@ const payments = new PaymentService({
   returnUrl: paymentsConfig.returnUrl,
   cancelUrl: paymentsConfig.cancelUrl,
   now: () => new Date().toISOString(),
+  bigSales,
 });
 if (!paymentsConfig.live || paymentsConfig.gateways.length === 0) {
   console.warn('[asset-issuer] USD instant payments disabled (PAYMENTS_LIVE/keys not configured); bank intake stays available');
@@ -164,6 +188,7 @@ const app = buildServer({
   ...(process.env.MINT_API_TOKEN?.trim() ? { mintToken: process.env.MINT_API_TOKEN.trim() } : {}),
   ...(process.env.BANK_API_TOKEN?.trim() ? { bankToken: process.env.BANK_API_TOKEN.trim() } : {}),
   ...(payments ? { payments } : {}),
+  bigSales,
   ...(redemptionVerifier
     ? { verifyRedemption: (op, asset) => redemptionVerifier.check(op, asset) }
     : {}),

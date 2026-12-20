@@ -24,6 +24,7 @@ import type {
   PaymentIntentStatus,
   PaymentIntentView,
   PaymentMethod,
+  ProviderEvent,
 } from './types.js';
 import { paymentIntentView } from './types.js';
 
@@ -47,6 +48,15 @@ export interface PaymentMethodView {
   minRaw: string;
   maxRaw: string;
   feeBps: number;
+}
+
+export interface BigSaleWebhookHandler {
+  handleWebhookEvent(event: ProviderEvent): Promise<{
+    duplicate?: boolean;
+    ignored?: boolean;
+    credited?: boolean;
+    operationId?: string;
+  }>;
 }
 
 export interface PaymentServiceOptions {
@@ -75,6 +85,12 @@ export interface PaymentServiceOptions {
    * exercise the flow; production should wire `account_kyc` (or a provider).
    */
   instantAllowed?: (account: string, assetId: string, amountRaw: bigint) => Promise<boolean>;
+  /**
+   * Direct BIG sale webhook handler. The Stripe endpoint is shared; an event
+   * whose intent id is not a USD `payment_intents` row is routed here after
+   * signature verification and duplicate-event recording.
+   */
+  bigSales?: BigSaleWebhookHandler;
 }
 
 function referenceFor(asset: AssetConfig, prefix?: (asset: AssetConfig) => string): string {
@@ -417,6 +433,17 @@ export class PaymentService {
         ? await this.options.store.findPaymentIntentByProvider(providerId, event.providerIntentId)
         : undefined;
     if (!intent) {
+      if (this.options.bigSales) {
+        try {
+          const result = await this.options.bigSales.handleWebhookEvent(event);
+          await this.options.store.markPaymentEventProcessed(providerId, event.eventId);
+          return result;
+        } catch (error) {
+          if (error instanceof PaymentError) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          throw new PaymentError(503, `big sale provider state could not be verified: ${message}`, true);
+        }
+      }
       await this.options.store.markPaymentEventProcessed(providerId, event.eventId, 'unknown intent');
       return { ignored: true };
     }

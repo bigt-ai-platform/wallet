@@ -10,8 +10,9 @@ import type {
 } from './domain.js';
 import { chainKey, isEvmTransactionHash, isExternalPayoutKind } from './domain.js';
 import type {
-  BankDepositRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
+  BankDepositRecord, BigSaleRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
 } from './payments/types.js';
+import { guardBigSaleStatus } from './payments/types.js';
 
 export interface HolderBalance {
   assetId: string;
@@ -201,7 +202,9 @@ export type SettleEffect =
    * unwrap never debited the L1 side in the first place.
    */
   | { kind: 'wrap'; amountRaw: bigint }
-  | { kind: 'unwrap'; amountRaw: bigint };
+  | { kind: 'unwrap'; amountRaw: bigint }
+  /** Direct fiat purchase of native BIG: the L1 transfer is the whole effect. */
+  | { kind: 'big_buy'; amountRaw: bigint };
 
 export type ClaimUpdate = Pick<Operation, 'id' | 'attempts' | 'status' | 'error' | 'issuanceRef' | 'payoutAttemptedAt' | 'updatedAt'>;
 
@@ -357,6 +360,24 @@ export interface Store {
     op: Operation,
     delta: ReserveDelta,
   ): Promise<'credited' | 'duplicate'>;
+  /** Create a direct BIG sale record; a duplicate client key returns the existing row. */
+  createBigSale(record: BigSaleRecord): Promise<{ record: BigSaleRecord; created: boolean }>;
+  getBigSale(id: string): Promise<BigSaleRecord | undefined>;
+  findBigSaleByProvider(
+    provider: BigSaleRecord['provider'],
+    providerIntentId: string,
+  ): Promise<BigSaleRecord | undefined>;
+  findBigSaleByOperation(operationId: string): Promise<BigSaleRecord | undefined>;
+  listBigSales(account: string, limit: number): Promise<BigSaleRecord[]>;
+  saveBigSale(record: BigSaleRecord): Promise<void>;
+  /**
+   * Mark a captured direct sale paid and create its pending `big_buy` payout
+   * operation atomically. A replay (or a risk-refunded row) is a no-op.
+   */
+  completeBigSale(
+    record: BigSaleRecord,
+    op: Operation,
+  ): Promise<'credited' | 'duplicate'>;
   /**
    * Atomically reserve the intent (nonce + hash + L1 funding ref), create the
    * pending operation and debit the holder's available balance when it covers
@@ -496,6 +517,7 @@ export class MemoryStore implements Store {
   private readonly paymentByProvider = new Map<string, string>();
   private readonly paymentByClientKey = new Map<string, string>();
   private readonly paymentEvents = new Map<string, PaymentEventRecord>();
+  private readonly bigSales = new Map<string, BigSaleRecord>();
 
   async saveOperation(op: Operation): Promise<void> {
     this.operations.set(op.id, { ...op });
@@ -967,6 +989,104 @@ export class MemoryStore implements Store {
     return 'credited';
   }
 
+  async createBigSale(
+    record: BigSaleRecord,
+  ): Promise<{ record: BigSaleRecord; created: boolean }> {
+    if (record.idempotencyKey) {
+      for (const existing of this.bigSales.values()) {
+        if (existing.account === record.account
+          && existing.idempotencyKey === record.idempotencyKey) {
+          return { record: { ...existing }, created: false };
+        }
+      }
+    }
+    if (this.bigSales.has(record.id)) {
+      return { record: { ...this.bigSales.get(record.id)! }, created: false };
+    }
+    this.bigSales.set(record.id, { ...record });
+    return { record: { ...record }, created: true };
+  }
+
+  async getBigSale(id: string): Promise<BigSaleRecord | undefined> {
+    const record = this.bigSales.get(id);
+    return record ? { ...record } : undefined;
+  }
+
+  async findBigSaleByProvider(
+    provider: BigSaleRecord['provider'],
+    providerIntentId: string,
+  ): Promise<BigSaleRecord | undefined> {
+    for (const record of this.bigSales.values()) {
+      if (record.provider !== provider) continue;
+      if (record.providerIntentId === providerIntentId
+        || record.providerChargeId === providerIntentId) {
+        return { ...record };
+      }
+    }
+    return undefined;
+  }
+
+  async findBigSaleByOperation(operationId: string): Promise<BigSaleRecord | undefined> {
+    for (const record of this.bigSales.values()) {
+      if (record.operationId === operationId) return { ...record };
+    }
+    return undefined;
+  }
+
+  async listBigSales(account: string, limit: number): Promise<BigSaleRecord[]> {
+    return [...this.bigSales.values()]
+      .filter((record) => record.account === account)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, Math.max(0, limit))
+      .map((record) => ({ ...record }));
+  }
+
+  async saveBigSale(record: BigSaleRecord): Promise<void> {
+    const existing = this.bigSales.get(record.id);
+    if (!existing) {
+      this.bigSales.set(record.id, { ...record });
+      return;
+    }
+    // Mirror the Postgres guard: a stale webhook record cannot downgrade a
+    // paid/risk sale or erase its operation/payment references.
+    const status = guardBigSaleStatus(
+      existing.status,
+      !!existing.operationId,
+      record.status,
+    );
+    this.bigSales.set(record.id, {
+      ...existing,
+      ...record,
+      status,
+      operationId: record.operationId ?? existing.operationId,
+      providerIntentId: record.providerIntentId ?? existing.providerIntentId,
+      providerChargeId: record.providerChargeId ?? existing.providerChargeId,
+      checkoutUrl: record.checkoutUrl ?? existing.checkoutUrl,
+    });
+  }
+
+  async completeBigSale(
+    record: BigSaleRecord,
+    op: Operation,
+  ): Promise<'credited' | 'duplicate'> {
+    const existing = this.bigSales.get(record.id);
+    if (!existing) throw new Error(`unknown big sale: ${record.id}`);
+    if (existing.operationId || existing.status === 'paid') return 'duplicate';
+    if (existing.status === 'refunded' || existing.status === 'disputed'
+      || existing.status === 'failed' || existing.status === 'expired') {
+      return 'duplicate';
+    }
+    if (this.operations.has(op.id)) return 'duplicate';
+    await this.saveOperation(op);
+    this.bigSales.set(record.id, {
+      ...existing,
+      ...record,
+      status: 'paid',
+      operationId: op.id,
+    });
+    return 'credited';
+  }
+
   async putRedeemRequest(
     record: RedeemIntentRecord,
     op: Operation,
@@ -1169,6 +1289,9 @@ export class MemoryStore implements Store {
       }
       this.reserves.set(op.assetId, { ...reserve, supplyRaw: reserve.supplyRaw + amount });
       this.mintReservations.delete(op.id);
+    } else if (effect.kind === 'big_buy') {
+      // Direct fiat sale of native BIG from the issuer's L1 float: the L1
+      // payment is the whole movement, so there is no reserve/supply credit.
     } else if (effect.kind === 'unwrap') {
       // The ERC-20 was received in custody; retire supply and reserve, never a
       // holder pending amount (the L1 side was not debited).

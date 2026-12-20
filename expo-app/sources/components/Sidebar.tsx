@@ -94,6 +94,7 @@ export default function Sidebar({ visible, onClose, persistent }: SidebarProps) 
         { label: t('p2p.title'), key: 'p2p', icon: SendIcon, route: '/p2p' },
         { label: t('device.title'), key: 'device', icon: DeviceIcon, route: '/device' },
         { label: t('sidebar.buy'), key: 'buy', icon: MarketIcon, route: '/buy' },
+        { label: t('bigBuy.title'), key: 'bigBuy', icon: WalletIcon, route: '/buy-big' },
         { label: t('sidebar.sell'), key: 'sell', icon: MarketIcon, route: '/sell' },
         { label: t('order.myOrders'), key: 'order', icon: OrderIcon, route: '/order' },
         { label: t('sidebar.portfolio'), key: 'dashboard', icon: DataIcon, route: '/dashboard' },

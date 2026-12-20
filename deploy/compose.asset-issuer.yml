@@ -46,6 +46,35 @@ x-issuer-env: &issuer-env
   # Operator-only mint credential; the wallet bearer cannot mint. Empty
   # disables POST /mint-requests (403) instead of trusting the public token.
   MINT_API_TOKEN: ${MINT_API_TOKEN:-}
+  # Operator-only bank/direct-sale settlement credential (falls back to
+  # MINT_API_TOKEN when empty).
+  BANK_API_TOKEN: ${BANK_API_TOKEN:-}
+  # Stripe hosted Checkout (USD-X instant on-ramp and direct BIG purchase).
+  # These were missing from this anchor before: the env-file reached Compose
+  # substitution but never reached either container, so /payment-methods stayed
+  # bank-only in production. Keep the wallet-facing and operator-only switches.
+  PAYMENTS_LIVE: ${PAYMENTS_LIVE:-0}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  PAYMENT_MIN_RAW: ${PAYMENT_MIN_RAW:-5000000}
+  PAYMENT_MAX_RAW: ${PAYMENT_MAX_RAW:-1000000000}
+  PAYMENT_INSTANT_MAX_RAW: ${PAYMENT_INSTANT_MAX_RAW:-1000000000}
+  PAYMENT_FEE_BPS_CARD: ${PAYMENT_FEE_BPS_CARD:-290}
+  PAYMENT_FEE_BPS_GOOGLE_PAY: ${PAYMENT_FEE_BPS_GOOGLE_PAY:-290}
+  PAYMENT_FEE_BPS_APPLE_PAY: ${PAYMENT_FEE_BPS_APPLE_PAY:-290}
+  PAYMENT_FEE_BPS_STRIPE: ${PAYMENT_FEE_BPS_STRIPE:-290}
+  PAYMENT_RETURN_URL: ${PAYMENT_RETURN_URL:-https://wallet.bigt.ai/usd-deposit?status=return}
+  PAYMENT_CANCEL_URL: ${PAYMENT_CANCEL_URL:-https://wallet.bigt.ai/usd-deposit?status=cancel}
+  # Direct BIG sale: CNY via WeChat Pay on Stripe Checkout, auto-paid on L1.
+  # Uses the same Stripe keys above; also requires ALLOW_LIVE_L1=1 + a usable
+  # L1 signer and L1_URL so the worker can pay native BIG and verify the output.
+  BIG_SALE_ENABLED: ${BIG_SALE_ENABLED:-0}
+  BIG_SALE_PRICE_CNY: ${BIG_SALE_PRICE_CNY:-0.01}
+  BIG_SALE_MIN_CNY: ${BIG_SALE_MIN_CNY:-1}
+  BIG_SALE_MAX_CNY: ${BIG_SALE_MAX_CNY:-10000}
+  BIG_SALE_ASSET_ID: ${BIG_SALE_ASSET_ID:-big-sale}
+  BIG_SALE_RETURN_URL: ${BIG_SALE_RETURN_URL:-https://wallet.bigt.ai/buy-big?status=return}
+  BIG_SALE_CANCEL_URL: ${BIG_SALE_CANCEL_URL:-https://wallet.bigt.ai/buy-big?status=cancel}
   # Per-asset caps / decimals override (JSON). Empty = DEFAULT_ASSETS in
   # services/asset-issuer/src/config.ts, which must match
   # expo-app/sources/lib/externalAssets.ts.

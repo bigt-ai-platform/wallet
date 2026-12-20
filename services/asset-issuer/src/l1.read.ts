@@ -87,6 +87,13 @@ export interface NodeOutputsOptions {
   url: string;
   /** Addresses whose outputs are read (the assets' redemption addresses). */
   addresses: string[];
+  /**
+   * Allow an empty address list when this source is only used for arbitrary
+   * `outputsFor(address, tokenId)` payout verification (direct BIG sales).
+   * `tokenOutputs()` then returns no rows; a configured watch list still fails
+   * closed on an empty array.
+   */
+  allowEmptyAddresses?: boolean;
   /** Injectable for tests. */
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -114,7 +121,9 @@ export class NodeOutputsSource implements OutputsSource {
       pubKeyHashHexFromAddress(value);
       if (!addresses.includes(value)) addresses.push(value);
     }
-    if (addresses.length === 0) throw new Error('no redemption address to watch');
+    if (addresses.length === 0 && !options.allowEmptyAddresses) {
+      throw new Error('no redemption address to watch');
+    }
     this.addresses = addresses;
     this.post = options.fetchImpl ? (url, init) => options.fetchImpl!(url, { ...init, method: 'POST', body: String(init.body) }) : l1Post;
     this.timeoutMs = options.timeoutMs ?? 15_000;

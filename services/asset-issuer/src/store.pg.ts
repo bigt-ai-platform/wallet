@@ -23,7 +23,7 @@ import type {
 } from './store.js';
 import { hasRecordedPayout } from './store.js';
 import type {
-  BankDepositRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
+  BankDepositRecord, BigSaleRecord, DepositIntentRecord, PaymentEventRecord, PaymentIntentRecord,
 } from './payments/types.js';
 
 interface OperationRow {
@@ -225,6 +225,50 @@ function toPaymentIntent(row: PaymentIntentRow): PaymentIntentRecord {
     ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
     instant: row.instant,
     ...(row.metadata ? { metadata: row.metadata } : {}),
+    ...(row.operation_id ? { operationId: row.operation_id } : {}),
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    ...(row.expires_at ? { expiresAt: row.expires_at.toISOString() } : {}),
+    ...(row.error ? { error: row.error } : {}),
+  };
+}
+
+interface BigSaleRow {
+  id: string;
+  account: string;
+  provider: BigSaleRecord['provider'];
+  method: BigSaleRecord['method'];
+  currency: 'CNY';
+  amount_raw: string;
+  big_amount_raw: string;
+  price_raw_per_big: string;
+  status: BigSaleRecord['status'];
+  provider_intent_id: string | null;
+  provider_charge_id: string | null;
+  checkout_url: string | null;
+  idempotency_key: string | null;
+  operation_id: string | null;
+  created_at: Date;
+  updated_at: Date;
+  expires_at: Date | null;
+  error: string | null;
+}
+
+function toBigSale(row: BigSaleRow): BigSaleRecord {
+  return {
+    id: row.id,
+    account: row.account,
+    provider: row.provider,
+    method: row.method,
+    currency: row.currency,
+    amountRaw: row.amount_raw,
+    bigAmountRaw: row.big_amount_raw,
+    priceRawPerBig: row.price_raw_per_big,
+    status: row.status,
+    ...(row.provider_intent_id ? { providerIntentId: row.provider_intent_id } : {}),
+    ...(row.provider_charge_id ? { providerChargeId: row.provider_charge_id } : {}),
+    ...(row.checkout_url ? { checkoutUrl: row.checkout_url } : {}),
+    ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
     ...(row.operation_id ? { operationId: row.operation_id } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -1123,6 +1167,169 @@ export class PgStore implements Store {
     }
   }
 
+  async createBigSale(
+    record: BigSaleRecord,
+  ): Promise<{ record: BigSaleRecord; created: boolean }> {
+    if (record.idempotencyKey) {
+      const existing = await this.pool.query<BigSaleRow>(
+        `SELECT * FROM big_sales WHERE account = $1 AND idempotency_key = $2`,
+        [record.account, record.idempotencyKey],
+      );
+      if (existing.rows[0]) return { record: toBigSale(existing.rows[0]), created: false };
+    }
+    const inserted = await this.pool.query<BigSaleRow>(
+      `INSERT INTO big_sales
+         (id, account, provider, method, currency, amount_raw, big_amount_raw,
+          price_raw_per_big, status, provider_intent_id, provider_charge_id,
+          checkout_url, idempotency_key, operation_id, created_at, updated_at,
+          expires_at, error)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [
+        record.id, record.account, record.provider, record.method, record.currency,
+        record.amountRaw, record.bigAmountRaw, record.priceRawPerBig, record.status,
+        record.providerIntentId ?? null, record.providerChargeId ?? null,
+        record.checkoutUrl ?? null, record.idempotencyKey ?? null,
+        record.operationId ?? null, record.createdAt, record.updatedAt,
+        record.expiresAt ?? null, record.error ?? null,
+      ],
+    );
+    if (inserted.rows[0]) return { record: toBigSale(inserted.rows[0]), created: true };
+    // A concurrent retry can win either the primary key or the
+    // (account, idempotency_key) unique index; return the winner instead of
+    // turning an idempotent replay into a 500.
+    const existing = record.idempotencyKey
+      ? await this.pool.query<BigSaleRow>(
+        `SELECT * FROM big_sales WHERE account = $1 AND idempotency_key = $2`,
+        [record.account, record.idempotencyKey],
+      )
+      : await this.pool.query<BigSaleRow>(
+        `SELECT * FROM big_sales WHERE id = $1`, [record.id],
+      );
+    if (!existing.rows[0]) throw new Error(`could not persist big sale: ${record.id}`);
+    return { record: toBigSale(existing.rows[0]), created: false };
+  }
+
+  async getBigSale(id: string): Promise<BigSaleRecord | undefined> {
+    const res = await this.pool.query<BigSaleRow>(
+      `SELECT * FROM big_sales WHERE id = $1`, [id],
+    );
+    return res.rows[0] ? toBigSale(res.rows[0]) : undefined;
+  }
+
+  async findBigSaleByProvider(
+    provider: BigSaleRecord['provider'],
+    providerIntentId: string,
+  ): Promise<BigSaleRecord | undefined> {
+    const res = await this.pool.query<BigSaleRow>(
+      `SELECT * FROM big_sales
+        WHERE provider = $1
+          AND (provider_intent_id = $2 OR provider_charge_id = $2)
+        LIMIT 1`,
+      [provider, providerIntentId],
+    );
+    return res.rows[0] ? toBigSale(res.rows[0]) : undefined;
+  }
+
+  async findBigSaleByOperation(operationId: string): Promise<BigSaleRecord | undefined> {
+    const res = await this.pool.query<BigSaleRow>(
+      `SELECT * FROM big_sales WHERE operation_id = $1 LIMIT 1`, [operationId],
+    );
+    return res.rows[0] ? toBigSale(res.rows[0]) : undefined;
+  }
+
+  async listBigSales(account: string, limit: number): Promise<BigSaleRecord[]> {
+    const res = await this.pool.query<BigSaleRow>(
+      `SELECT * FROM big_sales
+        WHERE account = $1
+        ORDER BY created_at DESC
+        LIMIT $2`,
+      [account, clamp(limit)],
+    );
+    return res.rows.map(toBigSale);
+  }
+
+  async saveBigSale(record: BigSaleRecord): Promise<void> {
+    // A stale webhook read must never clear a paid/risk sale's operation link,
+    // payment ids or status. The status CASE mirrors guardBigSaleStatus in
+    // payments/types.ts; COALESCE keeps fields a newer event already filled.
+    await this.pool.query(
+      `UPDATE big_sales SET
+         status = CASE
+           WHEN (operation_id IS NOT NULL OR status = 'paid')
+                AND $2 NOT IN ('paid', 'refunded', 'disputed') THEN status
+           WHEN status IN ('refunded', 'disputed')
+                AND $2 NOT IN ('refunded', 'disputed') THEN status
+           ELSE $2
+         END,
+         provider_intent_id = COALESCE($3, provider_intent_id),
+         provider_charge_id = COALESCE($4, provider_charge_id),
+         checkout_url = COALESCE($5, checkout_url),
+         operation_id = COALESCE($6, operation_id),
+         updated_at = $7,
+         expires_at = $8,
+         error = $9
+       WHERE id = $1`,
+      [
+        record.id, record.status, record.providerIntentId ?? null,
+        record.providerChargeId ?? null, record.checkoutUrl ?? null,
+        record.operationId ?? null, record.updatedAt, record.expiresAt ?? null,
+        record.error ?? null,
+      ],
+    );
+  }
+
+  async completeBigSale(
+    record: BigSaleRecord,
+    op: Operation,
+  ): Promise<'credited' | 'duplicate'> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const current = await client.query<{ status: BigSaleRecord['status']; operation_id: string | null }>(
+        `SELECT status, operation_id FROM big_sales WHERE id = $1 FOR UPDATE`,
+        [record.id],
+      );
+      const row = current.rows[0];
+      if (!row) throw new Error(`unknown big sale: ${record.id}`);
+      if (row.operation_id || row.status === 'paid'
+        || row.status === 'refunded' || row.status === 'disputed'
+        || row.status === 'failed' || row.status === 'expired') {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      const inserted = await client.query(
+        `INSERT INTO operations (${OPERATION_COLUMNS})
+         VALUES ${OPERATION_VALUES}
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        operationParams(op),
+      );
+      if (inserted.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return 'duplicate';
+      }
+      await client.query(
+        `UPDATE big_sales SET
+           status = 'paid',
+           operation_id = $2,
+           provider_charge_id = COALESCE($3, provider_charge_id),
+           updated_at = $4,
+           error = NULL
+         WHERE id = $1`,
+        [record.id, op.id, record.providerChargeId ?? null, record.updatedAt],
+      );
+      await client.query('COMMIT');
+      return 'credited';
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   /**
    * One transaction: insert the operation first, reserve the nonce/hash,
    * then debit the balance when it covers the amount. A worker can
@@ -1454,6 +1661,9 @@ export class PgStore implements Store {
         );
         if (updated.rowCount !== 1) throw new Error(`no reserve credited for ${op.assetId}`);
         await client.query(`DELETE FROM mint_reservations WHERE operation_id = $1`, [op.id]);
+      } else if (effect.kind === 'big_buy') {
+        // Direct fiat sale of native BIG from the issuer's L1 float: the L1
+        // payment is the whole movement; no reserve/supply balance changes.
       } else if (effect.kind === 'unwrap') {
         // Retire supply and reserve without touching a (never debited) holder.
         const updated = await client.query(

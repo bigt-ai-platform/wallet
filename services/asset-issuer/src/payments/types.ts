@@ -11,13 +11,15 @@
  */
 
 export type PaymentProviderId = 'stripe';
+/** Presentment/ledger currency for a hosted-checkout payment. */
+export type PaymentCurrency = 'USD' | 'CNY';
 
 /**
  * UI/rail selected by the wallet. Google Pay/Apple Pay are Stripe wallets;
  * `stripe` is the generic hosted Checkout option, which can show any method
  * enabled on the Stripe account (including WeChat Pay/Alipay).
  */
-export type PaymentMethod = 'card' | 'google_pay' | 'apple_pay' | 'stripe';
+export type PaymentMethod = 'card' | 'google_pay' | 'apple_pay' | 'stripe' | 'wechat_pay';
 
 export type PaymentIntentStatus =
   | 'created'
@@ -102,10 +104,12 @@ export interface CreatePaymentIntent {
   amountRaw: bigint;
   feeRaw: bigint;
   netRaw: bigint;
-  currency: 'USD';
+  currency: PaymentCurrency;
   method: PaymentMethod;
   returnUrl: string;
   cancelUrl: string;
+  /** Hosted Checkout line-item label (defaults to `<CURRENCY> deposit <id>`). */
+  productName?: string;
 }
 
 export interface CreatedPaymentIntent {
@@ -145,7 +149,7 @@ export interface ExpectedCapture {
   intentId: string;
   account: string;
   amountRaw: bigint;
-  currency: 'USD';
+  currency: PaymentCurrency;
 }
 
 export type CaptureVerdict =
@@ -184,6 +188,111 @@ export interface PaymentIntentView {
   operationId?: string;
   expiresAt?: string;
   error?: string;
+}
+
+/**
+ * Direct BIG sale paid through Stripe Checkout (WeChat Pay, CNY).
+ *
+ * This is a separate record from the USD on-ramp `payment_intents`: the payment
+ * captures fiat for a fixed amount of native BIG, and the settlement worker
+ * pays BIG from the issuer's L1 wallet. `paid` means Stripe captured the money
+ * and the payout operation exists; the public view derives `completed`/`failed`
+ * from that operation.
+ */
+export type BigSaleStatus =
+  | 'created'
+  | 'requires_action'
+  | 'processing'
+  | 'paid'
+  | 'failed'
+  | 'expired'
+  | 'refunded'
+  | 'disputed';
+
+/** Monotonic sale status rule shared by both stores' `saveBigSale`. */
+export function guardBigSaleStatus(
+  current: BigSaleStatus,
+  hasOperation: boolean,
+  incoming: BigSaleStatus,
+): BigSaleStatus {
+  const risk = incoming === 'refunded' || incoming === 'disputed';
+  if ((hasOperation || current === 'paid') && !risk && incoming !== 'paid') return current;
+  if ((current === 'refunded' || current === 'disputed') && !risk) return current;
+  return incoming;
+}
+
+export interface BigSaleRecord {
+  id: string;
+  /** EC (base58) L1 account the worker pays BIG to. */
+  account: string;
+  provider: PaymentProviderId;
+  method: Extract<PaymentMethod, 'wechat_pay'>;
+  currency: 'CNY';
+  /** CNY 6-decimal raw charged to the buyer. */
+  amountRaw: string;
+  /** BIG 6-decimal raw delivered after capture. */
+  bigAmountRaw: string;
+  /** Snapshot of the CNY-per-BIG price (6-decimal raw per whole BIG). */
+  priceRawPerBig: string;
+  status: BigSaleStatus;
+  providerIntentId?: string;
+  providerChargeId?: string;
+  checkoutUrl?: string;
+  idempotencyKey?: string;
+  operationId?: string;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+  error?: string;
+}
+
+export type BigSaleViewStatus =
+  | BigSaleStatus
+  | 'completed';
+
+export interface BigSaleView {
+  orderId: string;
+  account: string;
+  assetId: string;
+  symbol: 'BIG';
+  l1TokenId: 'bc';
+  decimals: 6;
+  provider: PaymentProviderId;
+  method: Extract<PaymentMethod, 'wechat_pay'>;
+  currency: 'CNY';
+  amountRaw: string;
+  amount: string;
+  bigAmountRaw: string;
+  bigAmount: string;
+  priceRawPerBig: string;
+  priceCnyPerBig: string;
+  status: BigSaleViewStatus;
+  checkoutUrl?: string;
+  operationId?: string;
+  payoutTxHash?: string;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+  error?: string;
+}
+
+export interface BigSaleConfigView {
+  enabled: boolean;
+  ready: boolean;
+  symbol: 'BIG';
+  assetId: string;
+  l1TokenId: 'bc';
+  decimals: 6;
+  provider: PaymentProviderId;
+  method: Extract<PaymentMethod, 'wechat_pay'>;
+  currency: 'CNY';
+  priceRawPerBig: string;
+  priceCnyPerBig: string;
+  minAmountRaw: string;
+  maxAmountRaw: string;
+  minAmount: string;
+  maxAmount: string;
+  reason?: string;
 }
 
 export function paymentIntentView(record: PaymentIntentRecord): PaymentIntentView {

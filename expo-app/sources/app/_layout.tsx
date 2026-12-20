@@ -87,6 +87,7 @@ function AppShell() {
                         <Stack.Screen name="trade" options={{ headerShown: false }} />
                         <Stack.Screen name="ethereum" options={{ headerShown: false }} />
                         <Stack.Screen name="big-bridge" options={{ headerShown: false }} />
+                        <Stack.Screen name="buy-big" options={{ headerShown: false }} />
                         <Stack.Screen name="external-asset" options={{ headerShown: false }} />
                         <Stack.Screen name="deposit" options={{ headerShown: false }} />
                         <Stack.Screen name="withdraw" options={{ headerShown: false }} />

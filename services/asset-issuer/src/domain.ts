@@ -28,7 +28,8 @@ export type OperationKind =
   | 'redeem' // external value released
   | 'transfer' // distributor-mediated transfer between holders
   | 'wrap' // BIG paid on L1, ERC-20 BIG minted to the verified EVM destination
-  | 'unwrap'; // ERC-20 BIG received in custody, BIG paid on L1
+  | 'unwrap' // ERC-20 BIG received in custody, BIG paid on L1
+  | 'big_buy'; // fiat direct purchase: native BIG paid from issuer L1 float
 
 /** Canonical Ethereum transaction hash: `0x` + exactly 32 bytes of hex. */
 export const EVM_TX_HASH = /^0x[0-9a-fA-F]{64}$/;

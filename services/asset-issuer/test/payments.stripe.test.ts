@@ -61,6 +61,42 @@ describe('Stripe gateway', () => {
     expect(body).toContain('metadata%5BintentId%5D=pi_local_1');
   });
 
+  it('creates a WeChat Pay Checkout Session in CNY for a direct BIG sale', async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const gateway = new StripeGateway(
+      { secretKey: 'sk_test', webhookSecret: WEBHOOK_SECRET },
+      async (url, init) => {
+        captured = { url, init };
+        return response({ id: 'cs_big_1', url: 'https://checkout.test/cs_big_1' });
+      },
+    );
+    const result = await gateway.createIntent({
+      intentId: 'bigbuy_1',
+      account: 'acct_1',
+      assetId: 'big-sale',
+      amountRaw: 100_000_000n, // 100 CNY = 10,000 fen
+      feeRaw: 0n,
+      netRaw: 100_000_000n,
+      currency: 'CNY',
+      method: 'wechat_pay',
+      returnUrl: 'https://wallet.test/buy-big?status=return',
+      cancelUrl: 'https://wallet.test/buy-big?status=cancel',
+      productName: 'Buy BIG (10000 BIG)',
+    });
+    expect(result).toEqual({
+      providerIntentId: 'cs_big_1',
+      status: 'requires_action',
+      checkoutUrl: 'https://checkout.test/cs_big_1',
+    });
+    const body = String(captured?.init?.body ?? '');
+    expect(body).toContain('line_items%5B0%5D%5Bprice_data%5D%5Bcurrency%5D=cny');
+    expect(body).toContain('line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=10000');
+    expect(body).toContain('payment_method_types%5B0%5D=wechat_pay');
+    expect(body).toContain('payment_method_options%5Bwechat_pay%5D%5Bclient%5D=web');
+    expect(body).toContain('%5Bname%5D=Buy+BIG+%2810000+BIG%29');
+    expect(body).toContain('metadata%5BintentId%5D=bigbuy_1');
+  });
+
   it('verifies the Stripe signature and rejects a tampered body', async () => {
     const gateway = new StripeGateway(
       { secretKey: 'sk_test', webhookSecret: WEBHOOK_SECRET },

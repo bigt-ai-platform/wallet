@@ -51,6 +51,7 @@ import {
 import { bytesToHex } from './ethTx.js';
 import type { RedemptionMatch } from './l1.js';
 import { PaymentService, PaymentError } from './payments/service.js';
+import type { BigSaleService } from './payments/bigSale.js';
 
 export interface ServerOptions {
   store: Store;
@@ -96,6 +97,8 @@ export interface ServerOptions {
   bankToken?: string;
   /** Bank reference + instant-payment intake. Absent = those routes are 501. */
   payments?: PaymentService;
+  /** Direct BIG sale (CNY via Stripe WeChat Pay). Absent = those routes are 501. */
+  bigSales?: BigSaleService;
   /**
    * Confirms a redemption is backed by a finalized L1 transfer to the asset's
    * `redemptionAddress`. Without it `/redeem-intents` fails closed.
@@ -232,6 +235,7 @@ const DIRECTIONS: Record<OperationKind, 'in' | 'out'> = {
   transfer: 'out',
   wrap: 'in',
   unwrap: 'out',
+  big_buy: 'in',
 };
 
 export function buildServer(options: ServerOptions): FastifyInstance {
@@ -683,6 +687,31 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return options.payments;
   }
 
+  function requireBigSales(): BigSaleService {
+    if (!options.bigSales) {
+      throw new HttpError(501, 'direct BIG purchase is not configured on this issuer');
+    }
+    return options.bigSales;
+  }
+
+  /**
+   * Direct BIG purchases pay native BIG on L1 and prove the payout from the
+   * account's address-indexed history, which requires a base58 (EC) L1
+   * beneficiary rather than a PQ address envelope.
+   */
+  function requireBigBuyAccount(account: string | undefined): string {
+    const value = requireAccount(account);
+    try {
+      Address.fromBase58(l1Params, value);
+      return value;
+    } catch {
+      throw new HttpError(
+        400,
+        `account must be a valid ${l1Network} base58 (EC) L1 beneficiary address for a direct BIG purchase`,
+      );
+    }
+  }
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof AuthError) {
       return reply.status(error.status).send({ error: error.message });
@@ -988,6 +1017,44 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       request.headers as Record<string, string | undefined>,
     );
     return reply.status(200).send(result);
+  });
+
+  // ── Direct BIG sale: CNY via Stripe WeChat Pay, auto-paid on L1 ───────────
+
+  app.get('/big-buy/config', async () => requireBigSales().configView());
+
+  app.post('/big-buy/orders', async (request) => {
+    const bigSales = requireBigSales();
+    const body = (request.body ?? {}) as OperationBody;
+    const account = requireBigBuyAccount(body.account);
+    if (!body.amount?.trim()) throw new HttpError(400, 'amount is required');
+    return bigSales.createOrder({
+      account,
+      amount: body.amount,
+      ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
+    });
+  });
+
+  app.get('/big-buy/orders', async (request) => {
+    const bigSales = requireBigSales();
+    const query = request.query as { account?: string; limit?: string };
+    const account = requireBigBuyAccount(query.account);
+    const limit = Math.min(50, Math.max(1, Number(query.limit ?? 20) || 20));
+    return { items: await bigSales.listOrders(account, limit) };
+  });
+
+  app.get('/big-buy/orders/:id', async (request) => {
+    const bigSales = requireBigSales();
+    const { id } = request.params as { id: string };
+    const query = request.query as { account?: string };
+    return bigSales.getOrder(id, requireBigBuyAccount(query.account));
+  });
+
+  app.post('/big-buy/orders/:id/settle', async (request) => {
+    requireBankAuthority(request.headers);
+    const bigSales = requireBigSales();
+    const { id } = request.params as { id: string };
+    return bigSales.settleOrder(id);
   });
 
   app.get('/bridge/status', async (request) => {

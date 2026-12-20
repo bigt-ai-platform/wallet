@@ -139,6 +139,8 @@ export interface ExecutorOptions {
   wrapEnabled?: boolean;
   /** False when the L1 payout signer is unavailable (unwrap stays queued). */
   unwrapEnabled?: boolean;
+  /** False when the direct BIG sale is disabled (paid rows stay queued). */
+  bigSaleEnabled?: boolean;
   /**
    * Current ERC-20 `totalSupply()` reader. The contract cap bounds cumulative
    * minted supply, while the ledger supply falls on unwrap: without this the
@@ -300,6 +302,7 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
     ?? (options.bridgeEnabled === true && !!verifyL1Payout);
   if (wrapEnabled && treasury.mintWrapped) kinds.push('wrap');
   if (unwrapEnabled && verifyL1Payout) kinds.push('unwrap');
+  if (options.bigSaleEnabled === true && verifyL1Payout) kinds.push('big_buy');
   // No early return on an empty list: a deployment with every signer disabled
   // must still settle rows whose payout is already recorded (that is pure
   // bookkeeping). The store matches `kinds: []` as "no new signing work", and
@@ -355,7 +358,9 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
               ? wrapEnabled && !!treasury.mintWrapped
               : operation.kind === 'unwrap'
                 ? unwrapEnabled && !!verifyL1Payout
-                : false;
+                : operation.kind === 'big_buy'
+                  ? options.bigSaleEnabled === true && !!verifyL1Payout
+                  : false;
       if (!payable && !executable) {
         // Claimed only because the store's payout filter disagreed about a blank
         // reference, or the deployment changed mid-pass. Never sign it here.
@@ -447,6 +452,18 @@ export async function runOnce(options: ExecutorOptions, limit = 50): Promise<Run
           }
         }
         await executeUnwrap(store, effectiveAsset, operation, l1, verifyL1Payout, now);
+      } else if (operation.kind === 'big_buy') {
+        if (!payable) {
+          const sale = await store.findBigSaleByOperation(operation.id);
+          if (!sale) throw new Error('big purchase record is missing');
+          if (sale.operationId !== operation.id) throw new Error('big purchase is not linked to this operation');
+          if (sale.account !== operation.account) throw new Error('big purchase account does not match');
+          if (sale.amountRaw !== operation.amountRaw || sale.bigAmountRaw !== operation.l1AmountRaw) {
+            throw new Error('big purchase amounts do not match');
+          }
+          if (sale.status !== 'paid') throw new Error(`big purchase payment is ${sale.status}`);
+        }
+        await executeBigBuy(store, effectiveAsset, operation, l1, verifyL1Payout, now);
       } else if (MINT_KINDS.has(operation.kind)) {
         if (!payable && operation.kind === 'deposit') {
           if (!operation.ref) throw new Error('deposit has no chain reference');
@@ -776,6 +793,80 @@ async function executeUnwrap(
   await settleOwned(store,
     { ...current, status: 'completed', updatedAt: now() },
     { kind: 'unwrap', amountRaw: amount },
+  );
+}
+
+/**
+ * `big_buy`: fiat was captured by Stripe (the sale row is the payment
+ * evidence) and the issuer pays native BIG from its L1 float. There is no
+ * reserve/supply debit; the confirmed L1 output is still required before the
+ * operation completes, and a recorded payout is never broadcast twice.
+ */
+async function executeBigBuy(
+  store: Store,
+  asset: AssetConfig,
+  operation: Operation,
+  l1: L1Minter,
+  verifyL1Payout: L1PayoutVerifier | undefined,
+  now: () => string,
+): Promise<void> {
+  const amount = BigInt(operation.l1AmountRaw);
+  let current = operation;
+
+  if (!verifyL1Payout) {
+    throw new Error('L1 payout verification is not configured');
+  }
+  if (operation.payoutRef !== undefined) {
+    if (!hasUsablePayout(operation)) {
+      throw new Error('unusable L1 payout reference: reconcile on chain before requeue');
+    }
+    let confirmed: boolean;
+    try {
+      confirmed = await verifyL1Payout(operation, asset);
+    } catch (error) {
+      throw new PayoutPendingError(
+        `L1 payout ${operation.payoutRef} could not be verified: ${
+          error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!confirmed) throw new PayoutPendingError(`L1 payout ${operation.payoutRef} is not confirmed yet`);
+    await settleOwned(store,
+      { ...operation, status: 'completed', updatedAt: now() },
+      { kind: 'big_buy', amountRaw: amount },
+    );
+    return;
+  }
+
+  if (!current.payoutAttemptedAt) {
+    current = { ...current, payoutAttemptedAt: now(), updatedAt: now() };
+    await saveOwned(store, current);
+  }
+  await renewOrAbort(store, operation);
+  const { txHash } = await l1.pay(
+    asset.assetId,
+    operation.account,
+    operation.l1AmountRaw,
+    { operationId: operation.id },
+  );
+  if (!/[A-Za-z0-9]/.test(txHash)) {
+    throw new Error('L1 payout returned no usable transaction hash');
+  }
+  current = { ...current, payoutRef: txHash, updatedAt: now() };
+  await persistPayout(store, current, txHash);
+
+  let confirmed: boolean;
+  try {
+    confirmed = await verifyL1Payout(current, asset);
+  } catch (error) {
+    throw new PayoutPendingError(
+      `L1 payout ${txHash} could not be verified: ${
+        error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!confirmed) throw new PayoutPendingError(`L1 payout ${txHash} is not confirmed yet`);
+  await settleOwned(store,
+    { ...current, status: 'completed', updatedAt: now() },
+    { kind: 'big_buy', amountRaw: amount },
   );
 }
 

@@ -187,7 +187,7 @@ function mapPaymentIntent(
 
 export class StripeGateway implements PaymentGateway {
   readonly id: PaymentProviderId = 'stripe';
-  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay', 'stripe'];
+  readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay', 'stripe', 'wechat_pay'];
 
   constructor(
     private readonly cfg: StripeConfig,
@@ -196,6 +196,7 @@ export class StripeGateway implements PaymentGateway {
 
   async createIntent(request: CreatePaymentIntent): Promise<CreatedPaymentIntent> {
     const cents = rawToCents(request.amountRaw);
+    const currency = request.currency.toLowerCase();
     const params: Record<string, string | number | undefined> = {
       mode: 'payment',
       success_url: request.returnUrl,
@@ -205,18 +206,26 @@ export class StripeGateway implements PaymentGateway {
       'metadata[account]': request.account,
       'metadata[assetId]': request.assetId,
       'metadata[method]': request.method,
+      ...(request.method === 'wechat_pay'
+        // WeChat Pay is restricted to the wallet, matching the direct BIG buy
+        // screen. Stripe's Checkout guide also requires the web client option
+        // so the hosted page renders the WeChat QR/redirect flow. Generic
+        // `stripe` deliberately leaves the list open so the hosted page can
+        // show any method enabled on the account.
+        ? {
+          'payment_method_types[0]': 'wechat_pay',
+          'payment_method_options[wechat_pay][client]': 'web',
+        }
+        : {}),
       'line_items[0][quantity]': 1,
-      'line_items[0][price_data][currency]': 'usd',
+      'line_items[0][price_data][currency]': currency,
       'line_items[0][price_data][unit_amount]': cents.toString(),
-      'line_items[0][price_data][product_data][name]': `USD deposit ${request.intentId}`,
+      'line_items[0][price_data][product_data][name]':
+        request.productName ?? `${request.currency} deposit ${request.intentId}`,
       'payment_intent_data[metadata][intentId]': request.intentId,
       'payment_intent_data[metadata][account]': request.account,
       'payment_intent_data[metadata][assetId]': request.assetId,
       'payment_intent_data[metadata][method]': request.method,
-      // Hosted Checkout shows cards / Google Pay / Apple Pay as wallet options
-      // and can show other dashboard-enabled methods (WeChat Pay, Alipay) for
-      // the generic `stripe` method. Do not restrict payment_method_types to a
-      // single card brand.
     };
     const res = await stripeCall(this.cfg, this.fetchImpl, '/v1/checkout/sessions', {
       method: 'POST',

@@ -67,6 +67,7 @@ import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
 import { scanDeposits, scanRedemptions, ScanBudgetExceededError, type ChainClient } from './watcher.js';
 import { composeDepositVerifier } from './payments/depositVerifier.js';
+import { bigSaleConfigFromEnv, withBigSaleAsset, type BigSaleConfig } from './payments/bigSale.js';
 
 export type Command = 'once' | 'loop' | 'attest' | 'health' | 'serve' | 'sweep' | 'refund';
 
@@ -105,6 +106,8 @@ export interface CliOptions {
   treasuryLive: boolean;
   /** Operator switch for BIG <-> ERC-20 bridge work (BRIDGE_LIVE=1). */
   bridgeLive: boolean;
+  /** Direct BIG purchase (Stripe WeChat CNY -> automatic L1 BIG payout). */
+  bigSale: BigSaleConfig;
   /** `refund <operationId>`: terminal off-chain refund of an unclaimed row. */
   refundOperationId?: string;
   signerTimeoutMs: number;
@@ -188,6 +191,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       : {}),
     treasuryLive: env.ALLOW_LIVE_TREASURY === '1',
     bridgeLive: env.BRIDGE_LIVE === '1',
+    bigSale: bigSaleConfigFromEnv(env),
     ...(command === 'refund'
       ? { refundOperationId: (argv[1] ?? env.REFUND_OPERATION_ID ?? '').trim() }
       : {}),
@@ -245,6 +249,10 @@ export interface Pipeline {
   wrapEnabled: boolean;
   /** True when L1 payouts for unwrap are possible (L1 signer configured). */
   unwrapEnabled: boolean;
+  /** True when the direct BIG sale and its L1 payout verifier are enabled. */
+  bigSaleEnabled?: boolean;
+  /** Execution asset list (public assets plus the internal BIG-sale asset). */
+  executionAssets?: AssetConfig[];
   /** Read-only on-chain/ledger probes for `/bridge/status` and `/health`. */
   bridgeProbe?: BridgeProbe;
   /** Probe cache window shared by `/bridge/status`, `/health` and `/metrics`. */
@@ -281,6 +289,12 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     : undefined);
   const walletLike = options.l1Signer === 'local' ? verificationWallet : undefined;
 
+  // Direct BIG-sale operations use an internal asset id so the sale does not
+  // appear as a deposit/issuance asset in `/assets`. The row must exist for the
+  // operations FK and the L1 minter needs l1TokenId `bc`.
+  const executionAssets = options.bigSale.enabled
+    ? withBigSaleAsset(options.assets, options.bigSale)
+    : options.assets;
   const deposits = options.ethRpcUrl
     ? new EvmChainClient({
       rpcUrl: options.ethRpcUrl,
@@ -311,18 +325,23 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
   // Prefer the keyless history source even when a local signing wallet exists:
   // `WalletLike.tokenOutputs` lists spendable candidates only, and the custody
   // account spends wrap funding when it pays an unwrap.
-  const outputs: OutputsSource | undefined = options.l1Url && redemptionAddresses.length > 0
-    ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
-    : verificationWallet;
-  const verifier = outputs ? new BigtAiRedemptionVerifier(outputs, options.assets) : undefined;
-  // An address-indexed **history** read is needed to verify an unwrap payout to
-  // a user's own L1 account (spent outputs still prove the payment). The node's
-  // public `/getOutputsHistory` is keyless, so this works with an HSM minter.
-  const nodeOutputs = options.l1Url && redemptionAddresses.length > 0
-    ? new NodeOutputsSource({ url: options.l1Url, addresses: redemptionAddresses })
+  const historyNeeded = redemptionAddresses.length > 0 || options.bigSale.enabled;
+  const historyOutputs: OutputsSource | undefined = options.l1Url && historyNeeded
+    ? new NodeOutputsSource({
+      url: options.l1Url,
+      addresses: redemptionAddresses,
+      ...(redemptionAddresses.length === 0 ? { allowEmptyAddresses: true } : {}),
+    })
     : undefined;
+  const outputs: OutputsSource | undefined = historyOutputs ?? verificationWallet;
+  const verifier = outputs ? new BigtAiRedemptionVerifier(outputs, executionAssets) : undefined;
+  // An address-indexed **history** read is needed to verify an unwrap/direct-buy
+  // payout to a user's own L1 account (spent outputs still prove the payment).
+  // The node's public `/getOutputsHistory` is keyless, so this works with an
+  // HSM minter too.
+  const nodeOutputs = historyOutputs;
   const l1PayoutVerifier = nodeOutputs
-    ? new BigtAiL1PayoutVerifier(nodeOutputs, options.assets)
+    ? new BigtAiL1PayoutVerifier(nodeOutputs, executionAssets)
     : undefined;
   // A command-mode signer is configured independently of the live switch, so
   // the switch must be checked here: without it an unattended worker would sign
@@ -342,6 +361,7 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     && !!verifier && !!nodeOutputs;
   const unwrapEnabled = options.bridgeLive && mintingEnabled && !!deposits && !!l1PayoutVerifier;
   const bridgeEnabled = wrapEnabled || unwrapEnabled;
+  const bigSaleEnabled = options.bigSale.enabled && mintingEnabled && !!l1PayoutVerifier;
   const bridgeProbeTtlMs = Math.max(0, Number(process.env.BRIDGE_PROBE_TTL_MS ?? '') || 15_000);
   const bridgeProbe: BridgeProbe | undefined = deposits && nodeOutputs
     ? {
@@ -367,13 +387,14 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
   return {
     store,
     assets: options.assets,
+    executionAssets,
     ...(deposits
       ? { chain: composeChainClient(deposits, { redemptions: async () => [] }) }
       : {}),
     minter: options.l1Signer === 'command' && options.l1MintCommand
       ? new CommandL1Minter(options.l1MintCommand, execCommandRunner(options.signerTimeoutMs))
       : walletLike
-        ? new BigtAiL1Minter({ wallet: walletLike, assets: options.assets, live: options.live, signerTimeoutMs: options.signerTimeoutMs })
+        ? new BigtAiL1Minter({ wallet: walletLike, assets: executionAssets, live: options.live, signerTimeoutMs: options.signerTimeoutMs })
         : missing('set L1_URL + L1_ISSUER_KEY or L1_MINT_COMMAND'),
     treasury: releaseEnabled && options.treasuryCommand
       ? new CommandTreasury(options.treasuryCommand, execCommandRunner(options.signerTimeoutMs))
@@ -386,6 +407,7 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     bridgeEnabled,
     wrapEnabled,
     unwrapEnabled,
+    bigSaleEnabled,
     ...(bridgeProbe ? { bridgeProbe } : {}),
     bridgeProbeTtlMs,
     mintingEnabled,
@@ -609,7 +631,7 @@ export async function runPass(pipeline: Pipeline): Promise<PassSummary> {
   );
   summary.executed = await runOnce({
     store: pipeline.store,
-    assets: pipeline.assets,
+    assets: pipeline.executionAssets ?? pipeline.assets,
     l1: pipeline.minter,
     treasury: pipeline.treasury,
     now: () => new Date().toISOString(),
@@ -618,6 +640,7 @@ export async function runPass(pipeline: Pipeline): Promise<PassSummary> {
     bridgeEnabled: pipeline.bridgeEnabled,
     wrapEnabled: pipeline.wrapEnabled,
     unwrapEnabled: pipeline.unwrapEnabled,
+    bigSaleEnabled: pipeline.bigSaleEnabled === true,
     ...(pipeline.bridgeProbe
       ? {
         externalSupply: (asset: AssetConfig) => pipeline.bridgeProbe!.totalSupply(asset),

@@ -48,6 +48,16 @@ export function formatUsd6(raw: bigint): string {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
+/** Parse a positive CNY decimal string into 6-decimal raw units. */
+export function parseCny6(value: string): bigint {
+  return parseUsd6(value);
+}
+
+/** Format 6-decimal raw units as a plain CNY decimal string. */
+export function formatCny6(raw: bigint): string {
+  return formatUsd6(raw);
+}
+
 /** Stripe integer cents -> 6-decimal raw. */
 export function centsToRaw(cents: bigint): bigint {
   if (cents < 0n) throw new AmountError('cents must not be negative');
