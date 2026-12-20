@@ -30,7 +30,7 @@ import { formatDateTimeZone } from '@/lib/timeformat';
 import { exceedsBalance, findBalance, amountToRaw, perUnitPrice, totalAmount, sellerEscrowDeposit } from '@/lib/p2pBalance';
 import { checkP2pFill, filterP2pOrders } from '@/lib/p2pOrderBook';
 import { mergeSwaps } from '@/lib/p2pSwapMerge';
-import { railCurrency, railLabel, toggleRailSelection } from '@/lib/p2pRails';
+import { railCurrency, railsCurrency, railLabel, toggleRailSelection } from '@/lib/p2pRails';
 import { profileQrDataUrl, profileQrVerdict, railUsesQr } from '@/lib/p2pProfileQr';
 import { P2P_BIG_FEE, escrowDepositFee } from 'p2p-protocol';
 import { txFeeAmount, txFeeRaw } from '@/lib/txFee';
@@ -421,7 +421,7 @@ export default function P2pScreen() {
         const primary = caps.rails[0];
         setWantRail(primary);
         // A PayPal-only engine must not default the ad to a CNY price.
-        setWantCurrency(railCurrency(primary));
+        setWantCurrency(railsCurrency(caps.rails));
       }
       setRails((cur) => {
         const filtered = cur.filter((r) => caps.rails.includes(r));
@@ -476,7 +476,7 @@ export default function P2pScreen() {
     const primary = next[0] ?? rail;
     setRails(next);
     setWantRail(primary);
-    setWantCurrency(railCurrency(primary));
+    setWantCurrency(railsCurrency(next));
   };
 
   const requireIdentity = (): P2pIdentity | null => {

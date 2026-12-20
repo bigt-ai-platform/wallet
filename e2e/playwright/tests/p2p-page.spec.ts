@@ -346,27 +346,23 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-order-0-side')).toContainText('Buy');
   });
 
-  test('lists a PayPal buy bid in USD and cannot mix it with a CNY rail', async ({ page }) => {
+  test('lists a CNY PayPal + WeChat buy bid and defaults PayPal-only to USD', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
-    let posted = false;
+    let postedBody: Record<string, unknown> | null = null;
     const bid: P2pOrder = {
       orderId: 'ord-0123456789abcdee', type: 'limit_buy', sellerDid: 'did:pq:poster',
       giveToken: 'USDT', giveAmount: '7', remainingGive: '7', giveChain: 'L0',
-      wantCurrency: 'USD', wantAmount: '7', wantRail: 'paypal', wantRails: ['paypal'],
-      minOrder: '0', maxOrder: '7',
+      wantCurrency: 'CNY', wantAmount: '49', wantRail: 'paypal', wantRails: ['paypal', 'wechat'],
+      minOrder: '0', maxOrder: '49',
       validUntil: Math.floor(Date.now() / 1000) + 86400, status: 'ACTIVE', createdAt: 1,
     };
-    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: posted ? [bid] : [] } }));
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: postedBody ? [bid] : [] } }));
     await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
     await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
     await page.route('**/orders', (route) => {
       if (route.request().method() !== 'POST') return route.continue();
       const body = JSON.parse(route.request().postData() || '{}');
-      expect(body.type).toBe('limit_buy');
-      expect(body.wantRail).toBe('paypal');
-      expect(body.wantRails).toEqual(['paypal']);
-      expect(body.wantCurrency).toBe('USD');
-      posted = true;
+      postedBody = body;
       return route.fulfill({ status: 201, json: { orderId: bid.orderId, status: 'ACTIVE', txid: null } });
     });
     await createWallet(page, 'P2pFixturePassword123');
@@ -375,19 +371,59 @@ test.describe('P2P Page', () => {
     await page.getByTestId('p2p-side-buy').click();
     await page.getByTestId('p2p-give-amount').fill('7');
     await page.getByTestId('p2p-want-amount').fill('7');
+    // Adding PayPal keeps WeChat and the CNY quote.
     await page.getByTestId('p2p-rail-paypal').click();
+    await expect(page.getByTestId('p2p-want-currency')).toHaveValue('CNY');
+    // PayPal alone defaults to USD; adding WeChat back switches to CNY again.
+    await page.getByTestId('p2p-rail-wechat').click();
     await expect(page.getByTestId('p2p-want-currency')).toHaveValue('USD');
-    // The last CNY rail is still a valid single choice when switching back.
     await page.getByTestId('p2p-rail-wechat').click();
     await expect(page.getByTestId('p2p-want-currency')).toHaveValue('CNY');
-    await page.getByTestId('p2p-rail-paypal').click();
     await page.getByTestId('p2p-create-recv').fill('1FvyAqqELFiQyaEWdhFbWF8MZapKPZS8J7');
     await page.getByTestId('p2p-create').click();
     await expect(page.getByTestId('p2p-notice')).toContainText('Order listed');
+    expect(postedBody).not.toBeNull();
+    expect(postedBody?.type).toBe('limit_buy');
+    expect(postedBody?.wantRail).toBe('paypal');
+    expect(postedBody?.wantRails).toEqual(['paypal', 'wechat']);
+    expect(postedBody?.wantCurrency).toBe('CNY');
     await expect(page.getByTestId('p2p-order-0')).toBeVisible();
     await page.getByTestId('p2p-order-0-toggle').click();
     await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
-    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('USD');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('WeChat');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('CNY');
+  });
+
+  test('takes a CNY PayPal + WeChat ad on the chosen PayPal rail', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    const ad: P2pOrder = {
+      orderId: 'ord-0123456789abcdep', type: 'limit_sell', sellerDid: 'did:pq:seller',
+      giveToken: 'USDT', giveAmount: '10', remainingGive: '10', giveChain: 'L0',
+      wantCurrency: 'CNY', wantAmount: '70', wantRail: 'wechat', wantRails: ['wechat', 'paypal'],
+      minOrder: '0', maxOrder: '70',
+      validUntil: Math.floor(Date.now() / 1000) + 3600, status: 'ACTIVE', createdAt: 1,
+      funds: { checked: true, sufficient: true },
+    };
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [ad] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    await page.route('**/orders/ord-0123456789abcdep/match', (route) => route.fulfill({
+      json: { swapId: 'swap-cny-paypal', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
+    }));
+    await page.route('**/swaps/mine', (route) => route.fulfill({ json: { swaps: [] } }));
+    await createWallet(page, 'P2pFixturePassword123');
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-order-0-toggle').click();
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('WeChat');
+    await expect(page.getByTestId('p2p-fill-feedback')).toHaveText('10 USDT for 70 CNY');
+    await page.getByTestId('p2p-buy-rail-paypal').click();
+    const matchRequest = page.waitForRequest((r) => r.url().includes('/orders/ord-0123456789abcdep/match'));
+    await page.getByTestId('p2p-buy-confirm').click();
+    const payload = (await matchRequest).postDataJSON();
+    expect(payload.fillAmount).toBe('10');
+    expect(payload.rail).toBe('paypal');
+    await expect(page.getByTestId('p2p-notice')).toContainText('swap-cny-paypal');
   });
 
   test('takes a PayPal sell ad with the paypal rail and USD total', async ({ page }) => {

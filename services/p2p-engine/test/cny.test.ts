@@ -83,6 +83,8 @@ async function toEscrowLocked(
   a: TestApp,
   wantRail = "wechat",
   wantCurrency = wantRail === "paypal" ? "USD" : "CNY",
+  wantRails?: string[],
+  chosenRail?: string,
 ): Promise<string> {
   const r1 = await a.inject({
     method: "POST",
@@ -96,6 +98,7 @@ async function toEscrowLocked(
       wantCurrency,
       wantAmount: "715",
       wantRail,
+      ...(wantRails ? { wantRails } : {}),
       validUntil: Math.floor(clock / 1000) + 3600,
       requestMethod: "POST",
       requestPath: "/orders",
@@ -109,6 +112,7 @@ async function toEscrowLocked(
     payload: signed(buyer, buyerDid, {
       buyerDid,
       receiveAddress: RECEIVE_ADDRESS,
+      ...(chosenRail ? { rail: chosenRail } : {}),
       requestMethod: "POST",
       requestPath: `/orders/${r1.json().orderId}/match`,
     }),
@@ -182,6 +186,33 @@ describe("fiat rails (docs/p2p.md)", () => {
     expect(r.statusCode).toBe(201);
     expect(r.json().qr).toBe(qr);
     expect(r.json().method).toBe("wechat");
+  });
+
+  it("serves a CNY PayPal rail on a WeChat + PayPal ad", async () => {
+    const a = await app();
+    await saveProfile(a, "wechat", "wxid_both");
+    await saveProfile(a, "paypal", "seller@paypal.example");
+    const swapId = await toEscrowLocked(
+      a,
+      "wechat",
+      "CNY",
+      ["wechat", "paypal"],
+      "paypal",
+    );
+    const path = `/swaps/${swapId}/payment-instructions`;
+    const r = await a.inject({
+      method: "POST",
+      url: path,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: path,
+      }),
+    });
+    expect(r.statusCode).toBe(201);
+    expect(r.json().rail).toBe("paypal");
+    expect(r.json().currency).toBe("CNY");
+    expect(r.json().account).toBe("seller@paypal.example");
+    expect(r.json().amount).toBe("715");
   });
 
   it("lets a seller fill a PayPal buy bid and shows the seller's PayPal details to the buyer", async () => {

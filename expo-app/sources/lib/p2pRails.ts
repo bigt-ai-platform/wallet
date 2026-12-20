@@ -24,22 +24,29 @@ export function railLabel(t: (key: string) => string, rail: string): string {
   return key ? t(key) : rail;
 }
 
-/** PayPal quotes USD; the personal collection rails quote CNY (docs/p2p.md §7). */
+/** Default currency for a single rail (docs/p2p.md §7). */
 export function railCurrency(rail: string): 'USD' | 'CNY' {
   return rail === 'paypal' ? 'USD' : 'CNY';
 }
 
 /**
- * Next selected rail set for the ad form. A single ad has one currency, so
- * PayPal cannot be mixed with a CNY rail: selecting PayPal makes it the only
- * rail, and selecting a CNY rail while on PayPal switches to that rail.
- * CNY rails still toggle as a multi-select set (Binance-style).
+ * Default currency for a selected rail set. A PayPal-only ad defaults to USD
+ * (the on-ramp quote); any ad that also accepts a CNY rail (WeChat/Alipay/Bank)
+ * defaults to CNY, so PayPal can be offered alongside WeChat QR in CNY.
+ */
+export function railsCurrency(rails: readonly string[]): 'USD' | 'CNY' {
+  return rails.length > 0 && rails.every((rail) => rail === 'paypal') ? 'USD' : 'CNY';
+}
+
+/**
+ * Next selected rail set for the ad form. Rails are a Binance-style
+ * multi-select set: selecting adds a rail, selecting an active rail removes it,
+ * and the last rail cannot be removed. The ad's currency field remains
+ * editable, so a PayPal rail can also quote CNY directly.
  */
 export function toggleRailSelection(current: readonly string[], rail: string): string[] {
-  if (rail === 'paypal') return ['paypal'];
-  const cnyRails = current.filter((entry) => entry !== 'paypal');
-  if (cnyRails.includes(rail)) {
-    return cnyRails.length > 1 ? cnyRails.filter((entry) => entry !== rail) : [rail];
+  if (current.includes(rail)) {
+    return current.length > 1 ? current.filter((entry) => entry !== rail) : [rail];
   }
-  return [...cnyRails, rail];
+  return [...current, rail];
 }

@@ -451,12 +451,15 @@ their own balance) and the engine's job shrinks from *verifying* the rail to
 *enforcing the protocol*: confirm-then-release, dispute-then-arbitrate, always
 fail closed on the chain leg.
 
-**PayPal is a rail, quoted in USD.** `wantRail: "paypal"` sets
-`wantCurrency: "USD"`; the seller's collection profile stores a PayPal email,
-and the buyer pays it directly. Selecting PayPal in the wallet switches the
-ad's currency to USD automatically (the CNY rails switch it back to CNY).
-PayPal is exclusive in the ad form: it cannot be combined with a CNY rail in
-one ad because the ad quotes a single currency.
+**PayPal can quote USD or CNY and can be combined with CNY rails.** A
+PayPal-only ad defaults `wantCurrency` to USD; an ad that also selects a CNY
+rail (WeChat/Alipay/Bank) defaults to CNY, and the currency field remains
+editable so a PayPal-only ad can still quote CNY directly. The seller's PayPal
+profile stores a PayPal email and is required for every advertised rail when
+listing a sell ad, so a CNY ad advertising both WeChat and PayPal needs both
+profiles (WeChat QR and PayPal email). The buyer chooses the rail when taking
+the ad; a CNY PayPal rail pays the seller's PayPal account directly for the
+CNY amount. There is no automatic PayPal capture on the happy path.
 The WeChat and Alipay profile forms also accept a payment QR image (stored as
 an image data URL, capped at the engine's 700,000-character limit); it is
 frozen into the buyer's payment instructions and shown on the swap card.
