@@ -82,4 +82,16 @@ describe('ASSETS_JSON', () => {
       ],
     }]))).toThrow(/duplicate evm deposit contract/);
   });
+
+  it('requires depositSources to include the primary rail and rejects repeats', () => {
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    const row = (depositKind: string, depositSources: unknown[]) => JSON.stringify([{
+      ...base, assetId: 'usd', symbol: 'USD', depositKind, depositSources,
+    }]);
+    expect(() => assetsFromEnv(row('bank', [
+      { kind: 'evm', contract: USDC, depositAddressMode: 'per-user' },
+    ]))).toThrow(/must include the primary rail "bank"/);
+    expect(() => assetsFromEnv(row('bank', [{ kind: 'bank' }, { kind: 'bank' }])))
+      .toThrow(/duplicate deposit source kind bank/);
+  });
 });

@@ -207,8 +207,6 @@ interface OperationBody {
   idempotencyKey?: string;
   /** Instant-payment intake. */
   method?: string;
-  returnUrl?: string;
-  cancelUrl?: string;
   /** Operator bank-line intake. */
   bankTxId?: string;
   currency?: string;
@@ -830,6 +828,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       // the minter is wired invites an L1 BIG transfer the issuer will refuse
       // (and an operator then has to reconcile by hand).
       const publishCustody = !!a.bridge && bridgeWrapReady && !a.bridge.paused;
+      const depositMethods = options.payments
+        ? await options.payments.paymentMethods(a.assetId)
+        : undefined;
       return {
         assetId: a.assetId,
         symbol: a.symbol,
@@ -893,8 +894,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         // Deposit rails the wallet can render without a second discovery call:
         // bank is always present for a bank asset; card/PayPal appear only when
         // the provider is configured and PAYMENTS_LIVE=1.
-        ...(options.payments
-          ? { depositMethods: await options.payments.paymentMethods(a.assetId) }
+        ...(depositMethods && depositMethods.length > 0
+          ? { depositMethods }
           : {}),
       };
     })),
@@ -955,8 +956,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       amount: body.amount,
       method: body.method,
       ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
-      ...(body.returnUrl ? { returnUrl: body.returnUrl } : {}),
-      ...(body.cancelUrl ? { cancelUrl: body.cancelUrl } : {}),
     });
   });
 
@@ -1112,11 +1111,22 @@ export function buildServer(options: ServerOptions): FastifyInstance {
    * is the amount the user will see credited.
    */
   app.get('/deposits', async (request) => {
-    const query = request.query as { account?: string; assetId?: string; limit?: string };
+    const query = request.query as {
+      account?: string;
+      assetId?: string;
+      limit?: string;
+      chain?: string;
+    };
     const account = requireL1Account(query.account);
     const assetFilter = (query.assetId ?? '').trim().toLowerCase();
+    const chainFilter = (query.chain ?? '').trim().toLowerCase();
     const limit = Math.min(200, Math.max(1, Number(query.limit ?? 50) || 50));
-    const operations = await store.listDeposits(account, assetFilter || undefined, limit);
+    const operations = await store.listDeposits(
+      account,
+      assetFilter || undefined,
+      limit,
+      chainFilter ? { chain: chainFilter } : undefined,
+    );
 
     const items = operations
       .map((op) => {

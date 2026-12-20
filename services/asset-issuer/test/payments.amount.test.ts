@@ -16,6 +16,11 @@ describe('payment amount conversion', () => {
     expect(() => parseUsd6('-1')).toThrow(AmountError);
     expect(() => parseUsd6('1.0000001')).toThrow(AmountError);
     expect(() => parseUsd6('abc')).toThrow(AmountError);
+    // A comma-decimal locale must not become a 100x amount.
+    expect(() => parseUsd6('1,5')).toThrow(AmountError);
+    expect(() => parseUsd6('1,00')).toThrow(AmountError);
+    expect(() => parseUsd6('1,000,')).toThrow(AmountError);
+    expect(() => parseUsd6('1,0000.25')).toThrow(AmountError);
   });
 
   it('round-trips Stripe cents and refuses sub-cent amounts', () => {

@@ -25,6 +25,8 @@ class FakeStripe implements PaymentGateway {
   readonly methods: readonly PaymentMethod[] = ['card', 'google_pay', 'apple_pay'];
   calls = 0;
   retryableCapture = false;
+  lastReturnUrl = '';
+  lastCancelUrl = '';
   state: ProviderIntentState = {
     providerIntentId: 'cs_test_1',
     status: 'requires_action',
@@ -35,6 +37,8 @@ class FakeStripe implements PaymentGateway {
 
   async createIntent(request: CreatePaymentIntent): Promise<CreatedPaymentIntent> {
     this.calls += 1;
+    this.lastReturnUrl = request.returnUrl;
+    this.lastCancelUrl = request.cancelUrl;
     this.state = {
       providerIntentId: 'cs_test_1',
       status: 'requires_action',
@@ -460,6 +464,89 @@ describe('instant payment intents', () => {
     const body = res.json() as { methods: Array<{ method: string; instant: boolean }> };
     expect(body.methods.map((entry) => entry.method)).toEqual(['bank', 'card']);
     expect(body.methods.find((entry) => entry.method === 'card')?.instant).toBe(true);
+  });
+
+  it('refuses instant methods on a non-bank asset and omits them from /assets', async () => {
+    const methods = await app.inject({ method: 'GET', url: '/payment-methods?assetId=gold' });
+    expect(methods.statusCode).toBe(200);
+    expect((methods.json() as { methods: unknown[] }).methods).toEqual([]);
+
+    const created = await app.inject({
+      method: 'POST', url: '/payment-intents',
+      payload: { assetId: 'gold', account: L1_A, amount: '100.00', method: 'card' },
+    });
+    expect(created.statusCode).toBe(400);
+    expect((created.json() as { error: string }).error).toMatch(/no instant payment rail/);
+    expect(gateway.calls).toBe(0);
+
+    const assets = await app.inject({ method: 'GET', url: '/assets' });
+    const gold = (assets.json() as {
+      items: Array<{ assetId: string; depositMethods?: unknown[] }>;
+    }).items.find((entry) => entry.assetId === 'gold');
+    expect(gold?.depositMethods).toBe(undefined);
+  });
+
+  it('ignores client-supplied checkout return/cancel URLs', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/payment-intents',
+      payload: {
+        assetId: 'usd',
+        account: L1_A,
+        amount: '100.00',
+        method: 'card',
+        returnUrl: 'https://evil.test/return',
+        cancelUrl: 'https://evil.test/cancel',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(gateway.lastReturnUrl).toBe('https://wallet.test/deposit?status=return');
+    expect(gateway.lastCancelUrl).toBe('https://wallet.test/deposit?status=cancel');
+  });
+
+  it('filters deposit history by rail so USD-X card rows stay off the EVM page', async () => {
+    const bankIntent = await app.inject({
+      method: 'POST', url: '/deposit-intents',
+      payload: { assetId: 'usd', account: L1_A },
+    });
+    const reference = (bankIntent.json() as { reference: string }).reference;
+    const bank = await app.inject({
+      method: 'POST', url: '/bank-deposits',
+      headers: { 'x-bank-token': 'bank-secret' },
+      payload: { assetId: 'usd', bankTxId: 'FED-FILTER-1', amount: '100.00', reference },
+    });
+    expect(bank.statusCode).toBe(200);
+
+    const card = await app.inject({
+      method: 'POST', url: '/payment-intents',
+      payload: { assetId: 'usd', account: L1_A, amount: '100.00', method: 'card' },
+    });
+    const intentId = (card.json() as { intentId: string }).intentId;
+    gateway.state = {
+      ...gateway.state,
+      status: 'succeeded',
+      amountRaw: 100_000_000n,
+      metadata: { intentId, account: L1_A },
+    };
+    await app.inject({
+      method: 'POST', url: '/webhooks/stripe',
+      payload: { id: 'evt_filter', intentId },
+    });
+
+    const all = await app.inject({
+      method: 'GET', url: `/deposits?account=${L1_A}&assetId=usd`,
+    });
+    expect((all.json() as { items: unknown[] }).items).toHaveLength(2);
+
+    const bankOnly = await app.inject({
+      method: 'GET', url: `/deposits?account=${L1_A}&assetId=usd&chain=bank:usd`,
+    });
+    expect((bankOnly.json() as { items: Array<{ hash: string }> }).items.map((item) => item.hash))
+      .toEqual(['FED-FILTER-1']);
+
+    const evmOnly = await app.inject({
+      method: 'GET', url: `/deposits?account=${L1_A}&assetId=usd&chain=ethereum`,
+    });
+    expect((evmOnly.json() as { items: unknown[] }).items).toEqual([]);
   });
 
   it('publishes the same deposit methods on /assets', async () => {

@@ -237,12 +237,14 @@ export async function getDepositAddress(
 export async function getBridgeDeposits(
   account: string,
   assetId = 'usdt',
+  chain?: string,
 ): Promise<BridgeDeposit[]> {
   const s = getBridgeSettings();
   if (!s.apiUrl) return [];
   const res = await issuerFetch(
     `${trimBase(s.apiUrl)}/deposits?account=${encodeURIComponent(account)}`
-      + `&assetId=${encodeURIComponent(assetId)}`,
+      + `&assetId=${encodeURIComponent(assetId)}`
+      + (chain ? `&chain=${encodeURIComponent(chain)}` : ''),
     { headers: authHeaders(s.apiToken) }
   );
   if (!res.ok) throw new Error(`Deposit status API HTTP ${res.status}`);

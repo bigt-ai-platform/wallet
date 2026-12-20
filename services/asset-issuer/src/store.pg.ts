@@ -16,7 +16,8 @@ import { Pool } from 'pg';
 import type { AssetConfig } from './config.js';
 import type { AttestationRecord, Operation, OperationStatus, ReserveEntry } from './domain.js';
 import type {
-  BridgeAdmission, ClaimOptions, ClaimUpdate, DepositAddressRecord, HolderBalance, MintCaps, MintReserveResult,
+  BridgeAdmission, ClaimOptions, ClaimUpdate, DepositAddressRecord, DepositListFilter, HolderBalance,
+  MintCaps, MintReserveResult,
   RedeemIntentRecord, RedeemRequestResult, ReserveDelta, ScanProgress, SettleEffect,
   StaleClaimRecovery, Store, TransferReserveResult,
 } from './store.js';
@@ -322,13 +323,20 @@ export class PgStore implements Store {
     return res.rows.map(toOperation);
   }
 
-  async listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]> {
+  async listDeposits(
+    account: string,
+    assetId: string | undefined,
+    limit: number,
+    filter?: DepositListFilter,
+  ): Promise<Operation[]> {
+    const wantedChain = filter?.chain?.trim().toLowerCase() || null;
     const res = await this.pool.query<OperationRow>(
       `SELECT ${OPERATION_COLUMNS} FROM operations
         WHERE account = $1 AND kind IN ('deposit', 'wrap', 'unwrap')
           AND ($2::text IS NULL OR lower(asset_id) = lower($2))
+          AND ($4::text IS NULL OR lower(chain) = $4)
         ORDER BY created_at DESC LIMIT $3`,
-      [account, assetId ?? null, clamp(limit)],
+      [account, assetId ?? null, clamp(limit), wantedChain],
     );
     return res.rows.map(toOperation);
   }

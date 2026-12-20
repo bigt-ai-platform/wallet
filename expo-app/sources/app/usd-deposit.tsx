@@ -1,6 +1,6 @@
 import * as React from 'react';
 import {
-  ActivityIndicator, Platform, ScrollView, Text, TextInput, TouchableOpacity, View,
+  ActivityIndicator, AppState, Platform, ScrollView, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
@@ -15,10 +15,14 @@ import {
   createPaymentIntent,
   getDepositMethods,
   getPaymentIntent,
+  IssuerHttpError,
   type DepositIntent,
   type DepositMethod,
   type PaymentIntent,
 } from '@/services/ethBridge';
+import {
+  clearPendingUsdPayment, loadPendingUsdPayment, savePendingUsdPayment,
+} from '@/services/usdPaymentPending';
 
 /**
  * USD on-ramp: bank wire, card / Google Pay (Stripe hosted checkout) or PayPal.
@@ -71,6 +75,41 @@ export default function UsdDepositScreen() {
     return () => { cancelled = true; };
   }, [account]);
 
+  // Hosted checkout returns to a fresh page on the web (and a reload loses all
+  // component state). Restore the intent id remembered before leaving, then
+  // re-read the issuer record; never treat the return URL as proof of payment.
+  React.useEffect(() => {
+    if (!account) return undefined;
+    const saved = loadPendingUsdPayment();
+    if (!saved) return undefined;
+    if (saved.account !== account) {
+      clearPendingUsdPayment(saved.intentId);
+      return undefined;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const next = await getPaymentIntent(saved.intentId);
+        if (cancelled) return;
+        if (next.account !== account) {
+          clearPendingUsdPayment(saved.intentId);
+          return;
+        }
+        setIntent(next);
+        setBank(null);
+        if (!PENDING.includes(next.status)) clearPendingUsdPayment(saved.intentId);
+      } catch (e) {
+        if (cancelled) return;
+        // A revoked/expired intent can never resolve; a transient issuer
+        // outage keeps the id for the next mount.
+        if (e instanceof IssuerHttpError && e.status === 404) {
+          clearPendingUsdPayment(saved.intentId);
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [account]);
+
   // Poll a hosted checkout until the issuer reports a terminal state. The
   // provider webhook does the credit; this only updates the screen.
   React.useEffect(() => {
@@ -79,14 +118,23 @@ export default function UsdDepositScreen() {
     const tick = async () => {
       try {
         const next = await getPaymentIntent(intent.intentId);
-        if (!cancelled) setIntent(next);
+        if (cancelled) return;
+        setIntent(next);
+        if (!PENDING.includes(next.status)) clearPendingUsdPayment(next.intentId);
       } catch {
         /* keep the last known state; the user can reopen checkout */
       }
     };
     void tick();
     const timer = setInterval(() => { void tick(); }, 3000);
-    return () => { cancelled = true; clearInterval(timer); };
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void tick();
+    });
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      subscription.remove();
+    };
   }, [intent?.intentId, intent?.status]);
 
   const amountRaw = React.useMemo(() => {
@@ -123,6 +171,7 @@ export default function UsdDepositScreen() {
     try {
       if (selected.method === 'bank') {
         const created = await createDepositIntent('usd', account);
+        clearPendingUsdPayment();
         setBank(created);
         setIntent(null);
         return;
@@ -143,6 +192,11 @@ export default function UsdDepositScreen() {
         amount,
         method: selected.method,
       });
+      if (PENDING.includes(created.status)) {
+        savePendingUsdPayment({ intentId: created.intentId, account });
+      } else {
+        clearPendingUsdPayment();
+      }
       setIntent(created);
       setBank(null);
       if (created.checkoutUrl) await openCheckout(created.checkoutUrl);
@@ -246,7 +300,8 @@ export default function UsdDepositScreen() {
             <Text style={s.meta}>
               {intent.status === 'succeeded'
                 ? t('extAsset.succeeded')
-                : intent.status === 'failed' || intent.status === 'disputed' || intent.status === 'refunded'
+                : intent.status === 'failed' || intent.status === 'disputed'
+                  || intent.status === 'refunded' || intent.status === 'expired'
                   ? t('extAsset.status_failed')
                   : t('extAsset.waiting')}
             </Text>
@@ -260,6 +315,7 @@ export default function UsdDepositScreen() {
             {!!intent.operationId && (
               <Text style={s.hash}>{intent.operationId}</Text>
             )}
+            {!!intent.error && <Text style={s.meta}>{intent.error}</Text>}
           </View>
         )}
       </ScrollView>

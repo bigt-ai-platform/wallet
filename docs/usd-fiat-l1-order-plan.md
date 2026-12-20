@@ -13,6 +13,23 @@ and PayPal. The trading, market and token-issuance design stays in that
 document; the operations runbook stays in
 [`external-assets-operations.md`](./external-assets-operations.md).
 
+**Review fixes (2026-12-20).** The settlement worker now re-verifies fiat
+deposits from their durable bank or provider rows (`payments/depositVerifier.ts`)
+instead of requiring an Ethereum RPC client, so a bank/card/PayPal-only
+deployment can mint; EVM deposits still fail closed without an on-chain
+verifier, and a payment refunded/disputed before settlement cannot mint.
+Instant card/PayPal methods are refused for non-bank assets and omitted from
+`/assets` when empty. Checkout return/cancel URLs are issuer-owned defaults
+(`/usd-deposit?status=return|cancel`) and client-supplied values are ignored.
+USD amount parsing accepts commas only as valid thousands grouping (`1,000.25`),
+never comma-decimal input. Explicit `depositSources` must include the asset's
+primary rail and cannot repeat a non-EVM kind. `/deposits` accepts an optional
+`chain` filter, which the EVM deposit page uses so USD-X bank/card rows do not
+appear as EVM deposits; that page also shows the selected rail's L1 token
+balance (USD-X for USDC) and applies the Settings minimum only to USDT. The
+wallet remembers the active hosted-checkout intent and re-reads its status after
+a return, reload or foreground resume, treating `expired` as failed.
+
 **Alternative — use a licensed PSP/e-wallet instead of issuing USD-X:** see
 [`binance-style-usd-fiat-wallet-plan.md`](./binance-style-usd-fiat-wallet-plan.md).
 It replicates Binance's BPay Global model (SWIFT, card, Apple Pay, Google Pay,

@@ -66,6 +66,7 @@ import type { BridgeProbe } from './server.js';
 import { MemoryStore, type Store } from './store.js';
 import { PgStore } from './store.pg.js';
 import { scanDeposits, scanRedemptions, ScanBudgetExceededError, type ChainClient } from './watcher.js';
+import { composeDepositVerifier } from './payments/depositVerifier.js';
 
 export type Command = 'once' | 'loop' | 'attest' | 'health' | 'serve' | 'sweep' | 'refund';
 
@@ -217,7 +218,11 @@ export interface Pipeline {
   treasury: Treasury;
   fromBlock: number;
   live: boolean;
-  /** Set when an EVM deposit source exists; the executor fails closed without it. */
+  /**
+   * Composite verifier: EVM receipts on chain, plus bank/PSP intents from their
+   * durable intake rows. Always present so a fiat-only worker (no ETH_RPC_URL)
+   * can settle; an EVM deposit with no on-chain client still fails closed.
+   */
   verifyDeposit?: DepositVerifier;
   /** Set when the issuer L1 wallet exists; every release fails closed without it. */
   verifyRedemption?: (operation: Operation, asset: AssetConfig) => Promise<RedemptionMatch>;
@@ -290,6 +295,10 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
       timeoutMs: options.ethRpcTimeoutMs,
     })
     : undefined;
+  const verifyDeposit = composeDepositVerifier(
+    deposits ? (op, asset) => deposits.verifyDeposit(op, asset) : undefined,
+    store,
+  );
   // Redemptions are intent-driven now: a bare L1 transfer to the issuer has no
   // destination, so scanning it would only create releases that must fail and
   // would consume the chain reference a signed intent needs. `BigtAiRedemptionSource`
@@ -369,7 +378,7 @@ export function buildPipeline(options: CliOptions, wallet?: WalletLike): Pipelin
     treasury: releaseEnabled && options.treasuryCommand
       ? new CommandTreasury(options.treasuryCommand, execCommandRunner(options.signerTimeoutMs))
       : new RefusingTreasury(),
-    ...(deposits ? { verifyDeposit: (op, asset) => deposits.verifyDeposit(op, asset) } : {}),
+    verifyDeposit,
     ...(deposits ? { verifyPayout: (op, asset) => deposits.verifyPayout(op, asset) } : {}),
     ...(verifier ? { verifyRedemption: (op, asset) => verifier.check(op, asset) } : {}),
     ...(verifier ? { verifyRedemptionExact: (op, asset) => verifier.verify(op, asset) } : {}),

@@ -260,6 +260,17 @@ export function assetsFromEnv(raw: string | undefined): AssetConfig[] {
     if (bridge && depositSources) {
       throw new Error(`ASSETS_JSON ${entry.assetId}: bridge assets cannot also set depositSources`);
     }
+    if (depositSources) {
+      const primary = entry.depositKind ?? 'bank';
+      // `depositSources` is the full intake list; the legacy primary rail must
+      // still be in it or `/payment-intents` / `/deposit-intents` would accept
+      // a rail the scanner/intake does not actually implement.
+      if (!depositSources.some((source) => source.kind === primary)) {
+        throw new Error(
+          `ASSETS_JSON ${entry.assetId}: depositSources must include the primary rail "${primary}"`,
+        );
+      }
+    }
     return {
       assetId: entry.assetId,
       symbol: entry.symbol ?? entry.assetId.toUpperCase(),
@@ -299,6 +310,7 @@ function parseDepositSources(
   }
   const out: DepositSource[] = [];
   const seenContracts = new Set<string>();
+  const seenNonEvm = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') {
       throw new Error(`ASSETS_JSON ${assetId}: depositSources entries must be objects`);
@@ -306,6 +318,10 @@ function parseDepositSources(
     const source = item as Record<string, unknown>;
     const kind = source.kind;
     if (kind === 'bank' || kind === 'vault' || kind === 'l1') {
+      if (seenNonEvm.has(kind)) {
+        throw new Error(`ASSETS_JSON ${assetId}: duplicate deposit source kind ${kind}`);
+      }
+      seenNonEvm.add(kind);
       out.push({ kind });
       continue;
     }

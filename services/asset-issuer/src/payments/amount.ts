@@ -22,7 +22,14 @@ export class AmountError extends Error {
 
 /** Parse a positive USD decimal string into 6-decimal raw units. */
 export function parseUsd6(value: string): bigint {
-  const text = (value ?? '').trim().replace(/,/g, '');
+  const input = (value ?? '').trim();
+  // Accept thousands separators only in the grouping shape (`1,000.25`).
+  // Stripping every comma made a comma-decimal locale's `1,5` parse as 15,
+  // silently charging a hundred times the intended amount.
+  if (input.includes(',') && !/^\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?$/.test(input)) {
+    throw new AmountError('amount must be a positive decimal with at most 6 decimals');
+  }
+  const text = input.replace(/,/g, '');
   if (!/^\d+(?:\.\d{1,6})?$/.test(text)) {
     throw new AmountError('amount must be a positive decimal with at most 6 decimals');
   }

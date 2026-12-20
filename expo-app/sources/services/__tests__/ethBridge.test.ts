@@ -24,7 +24,8 @@ vi.mock('@/constants/app', () => ({
 }));
 
 import {
-  getBridgeSettings, getDepositAddress, getIssuerAssets, isBridgeConfigured, setBridgeSettings,
+  getBridgeDeposits, getBridgeSettings, getDepositAddress, getIssuerAssets, isBridgeConfigured,
+  setBridgeSettings,
   IssuerHttpError, IssuerResponseError,
 } from '../ethBridge';
 
@@ -161,6 +162,24 @@ describe('USDT bridge settings', () => {
 
     await expect(getDepositAddress('l1-account', 'usdt'))
       .rejects.toThrow(/enable per-user/);
+    vi.unstubAllGlobals();
+  });
+
+  it('scopes deposit history to the requested chain', async () => {
+    mocks.defaults.apiUrl = 'https://issuer.example/';
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ items: [{ hash: '0xabc', status: 'credited' }] }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(getBridgeDeposits('0xaccount', 'usd', 'ethereum'))
+      .resolves.toEqual([{ hash: '0xabc', status: 'credited' }]);
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0]))
+      .toContain('/deposits?account=0xaccount&assetId=usd&chain=ethereum');
+
+    await getBridgeDeposits('0xaccount', 'usd');
+    expect(String((fetchMock.mock.calls[1] as unknown[])[0])).not.toContain('chain=');
     vi.unstubAllGlobals();
   });
 

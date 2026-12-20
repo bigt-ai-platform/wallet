@@ -141,6 +141,7 @@ export default function DepositScreen() {
   const [redeemFundingTx, setRedeemFundingTx] = React.useState('');
   const [l1Balances, setL1Balances] = React.useState<WalletAccountItem[]>([]);
   const [issuerUsdtTokenId, setIssuerUsdtTokenId] = React.useState('');
+  const [issuerUsdTokenId, setIssuerUsdTokenId] = React.useState('');
   const [pendingFundings, setPendingFundings] = React.useState<PendingRedemptionFunding[]>([]);
   const [redemptionAddress, setRedemptionAddress] = React.useState('');
   const [redeeming, setRedeeming] = React.useState(false);
@@ -150,7 +151,10 @@ export default function DepositScreen() {
   const [redeemNotice, setRedeemNotice] = React.useState('');
 
   const bridge = getBridgeSettings();
-  const min = Number(bridge.minUsdt || '0');
+  // The Settings minimum is labelled and configured for USDT only; applying it
+  // to USDC silently rejects smaller USDC deposits the issuer would credit.
+  const minAmount = coin === 'USDT' ? bridge.minUsdt : '';
+  const min = Number(minAmount || '0');
   const asset = findDepositAsset(coin);
   const networks = asset?.networks ?? [];
   // The wallet signs/reads on one configured EVM chain; a network on another
@@ -359,7 +363,10 @@ export default function DepositScreen() {
     let remote: BridgeDeposit[] = [];
     try {
       if (publicInfo?.address) {
-        remote = await getBridgeDeposits(publicInfo.address, issuerAssetIdFor(coin));
+        // A USD-X asset also accepts bank/card/PayPal deposits (different
+        // chains and hashes); this page is the Ethereum USDC rail, so scope the
+        // history to the EVM observations it actually renders.
+        remote = await getBridgeDeposits(publicInfo.address, issuerAssetIdFor(coin), 'ethereum');
       }
       if (generation !== historyRequest.current) return;
       setHistoryIncomplete(false);
@@ -496,9 +503,11 @@ export default function DepositScreen() {
     if (!bridge.apiUrl) return { l1TokenId: '', redemptionAddress: '' };
     const items = await getIssuerAssets();
     const row = items.find(a => a.assetId.toLowerCase() === 'usdt');
+    const usdRow = items.find(a => a.assetId.toLowerCase() === 'usd');
     const tokenId = row?.l1TokenId ?? '';
     const next = { l1TokenId: tokenId, redemptionAddress: row?.redemptionAddress ?? '' };
     setIssuerUsdtTokenId(next.l1TokenId);
+    setIssuerUsdTokenId(usdRow?.l1TokenId ?? '');
     setRedemptionAddress(next.redemptionAddress);
     return next;
   }, [bridge.apiUrl]);
@@ -507,6 +516,7 @@ export default function DepositScreen() {
     if (!bridge.apiUrl) {
       setRedemptionAddress('');
       setIssuerUsdtTokenId('');
+      setIssuerUsdTokenId('');
       return undefined;
     }
     let cancelled = false;
@@ -517,6 +527,7 @@ export default function DepositScreen() {
         if (!cancelled) {
           setRedemptionAddress('');
           setIssuerUsdtTokenId('');
+          setIssuerUsdTokenId('');
         }
       }
     })();
@@ -538,8 +549,19 @@ export default function DepositScreen() {
     return found ?? null;
   }, [l1Balances, issuerUsdtTokenId]);
 
-  const l1Balance = l1Usdt
-    ? `${l1Usdt.balance} ${l1Usdt.tokenname || 'USDT'}`
+  // The selected rail's L1 token: USDT for USDT, USD-X for USDC. Showing the
+  // USDT row on the USDC card made the balance look like USDC and misled the
+  // user about what would be credited.
+  const l1Selected = React.useMemo(() => {
+    if (!l1Balances.length) return null;
+    const tokenId = coin === 'USDT' ? issuerUsdtTokenId : coin === 'USDC' ? issuerUsdTokenId : '';
+    if (!tokenId) return null;
+    return l1Balances.find((b) => b.tokenid?.toLowerCase() === tokenId.toLowerCase()) ?? null;
+  }, [l1Balances, coin, issuerUsdtTokenId, issuerUsdTokenId]);
+
+  const l1Symbol = coin === 'USDC' ? 'USD' : 'USDT';
+  const l1Balance = l1Selected
+    ? `${l1Selected.balance} ${l1Selected.tokenname || l1Symbol}`
     : t('deposit.l1Unavailable');
   const redeemNetwork = httpService.getUseTestnet() ? 'Test' : 'Mainnet';
   const resumableFunding = pendingFundings.filter((entry) => (
@@ -603,7 +625,7 @@ export default function DepositScreen() {
     }
   }, [activeTarget]);
 
-  const minDeposit = network && !network.direct && min > 0 ? bridge.minUsdt : '';
+  const minDeposit = network && !network.direct && min > 0 ? minAmount : '';
 
   const submitFromWallet = async () => {
     if (!activeTarget || !network || !privateKey || sending) return;
@@ -618,17 +640,17 @@ export default function DepositScreen() {
       setError(t('eth.errAmount'));
       return;
     }
-    if (min > 0) {
+    if (min > 0 && minAmount) {
       let minRaw: bigint;
       try {
-        minRaw = parseUnits(bridge.minUsdt, network.decimals);
+        minRaw = parseUnits(minAmount, network.decimals);
       } catch {
         minRaw = 0n;
       }
       // Compare the validated bigint, not Number(amount): `10.0000001` must be
       // rejected against a 10 USDT minimum at 6 decimals (Number rounds it).
       if (minRaw > 0n && raw < minRaw) {
-        setError(t('deposit.errMin', { amount: bridge.minUsdt }));
+        setError(t('deposit.errMin', { amount: minAmount }));
         return;
       }
     }
@@ -1128,7 +1150,7 @@ export default function DepositScreen() {
                     <Text style={s.rowTitle}>{n.name}</Text>
                     <Text style={s.meta}>
                       {t('deposit.arrival', { count: n.confirmations })}
-                      {!n.direct && min > 0 ? ` · ${t('deposit.min', { amount: bridge.minUsdt })}` : ''}
+                      {!n.direct && min > 0 ? ` · ${t('deposit.min', { amount: minAmount })}` : ''}
                     </Text>
                     <Text style={s.meta}>
                       {t('deposit.creditedTo')}: {n.direct ? t('deposit.thisWallet') : t('deposit.l1Network', { chain: l1Chain?.name || 'L1' })}

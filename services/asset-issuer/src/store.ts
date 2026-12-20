@@ -37,6 +37,12 @@ export interface DepositAddressRecord {
   createdAt: string;
 }
 
+/** Extra filters for the deposit-history query. */
+export interface DepositListFilter {
+  /** Restrict to operations observed on one rail (`ethereum`, `bank:usd`, …). */
+  chain?: string;
+}
+
 /** One signed redemption intent, stored before the balance is debited. */
 export interface RedeemIntentRecord {
   assetId: string;
@@ -210,7 +216,12 @@ export interface Store {
    * optionally one asset. A wrap is included so the bridge screen can show the
    * L1 funding and its EVM mint; excluding it hid every wrap from the user.
    */
-  listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]>;
+  listDeposits(
+    account: string,
+    assetId: string | undefined,
+    limit: number,
+    filter?: DepositListFilter,
+  ): Promise<Operation[]>;
   /**
    * Atomically move up to `limit` pending operations to `processing` and
    * return them. This is the executor's claim: two workers must never see the
@@ -515,12 +526,19 @@ export class MemoryStore implements Store {
       .map((op) => ({ ...op }));
   }
 
-  async listDeposits(account: string, assetId: string | undefined, limit: number): Promise<Operation[]> {
+  async listDeposits(
+    account: string,
+    assetId: string | undefined,
+    limit: number,
+    filter?: DepositListFilter,
+  ): Promise<Operation[]> {
     const wanted = assetId?.toLowerCase();
+    const wantedChain = filter?.chain?.trim().toLowerCase();
     return [...this.operations.values()]
       .filter((op) => op.account === account
         && (op.kind === 'deposit' || op.kind === 'wrap' || op.kind === 'unwrap')
-        && (!wanted || op.assetId.toLowerCase() === wanted))
+        && (!wanted || op.assetId.toLowerCase() === wanted)
+        && (!wantedChain || op.ref?.chain?.toLowerCase() === wantedChain))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, Math.max(0, limit))
       .map((op) => ({ ...op }));

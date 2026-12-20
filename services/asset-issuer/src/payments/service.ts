@@ -271,6 +271,9 @@ export class PaymentService {
     cancelUrl?: string;
   }): Promise<PaymentIntentView> {
     const asset = this.asset(input.assetId);
+    if (asset.depositKind !== 'bank') {
+      throw new PaymentError(400, `asset ${asset.assetId} has no instant payment rail`);
+    }
     const account = input.account.trim();
     if (!account) throw new PaymentError(400, 'account is required');
     const config = this.methodConfig(input.method);
@@ -556,6 +559,10 @@ export class PaymentService {
 
   async paymentMethods(assetId: string): Promise<PaymentMethodView[]> {
     const asset = this.asset(assetId);
+    // Bank/card/PayPal all fund the same fiat on-ramp asset. Advertising card
+    // or PayPal on another asset let a caller buy gold/eth with USD; fail
+    // closed rather than treating any asset as a bank asset.
+    if (asset.depositKind !== 'bank') return [];
     const methods: PaymentMethodView[] = [];
     if (asset.depositKind === 'bank') {
       methods.push({

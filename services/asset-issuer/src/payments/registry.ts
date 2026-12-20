@@ -81,8 +81,8 @@ export function paymentsConfigFromEnv(
       minRaw: min,
       maxRaw: max,
     }));
-  const returnUrl = (env.PAYMENT_RETURN_URL ?? 'https://wallet.bigt.ai/deposit?status=return').trim();
-  const cancelUrl = (env.PAYMENT_CANCEL_URL ?? 'https://wallet.bigt.ai/deposit?status=cancel').trim();
+  const returnUrl = (env.PAYMENT_RETURN_URL ?? 'https://wallet.bigt.ai/usd-deposit?status=return').trim();
+  const cancelUrl = (env.PAYMENT_CANCEL_URL ?? 'https://wallet.bigt.ai/usd-deposit?status=cancel').trim();
   return {
     live,
     gateways,
