@@ -298,6 +298,80 @@ test.describe('P2P Page', () => {
     await expect(page.getByTestId('p2p-order-0-side')).toContainText('Buy');
   });
 
+  test('lists a PayPal buy bid in USD and cannot mix it with a CNY rail', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    let posted = false;
+    const bid: P2pOrder = {
+      orderId: 'ord-0123456789abcdee', type: 'limit_buy', sellerDid: 'did:pq:poster',
+      giveToken: 'USDT', giveAmount: '7', remainingGive: '7', giveChain: 'L0',
+      wantCurrency: 'USD', wantAmount: '7', wantRail: 'paypal', wantRails: ['paypal'],
+      minOrder: '0', maxOrder: '7',
+      validUntil: Math.floor(Date.now() / 1000) + 86400, status: 'ACTIVE', createdAt: 1,
+    };
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: posted ? [bid] : [] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    await page.route('**/orders', (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const body = JSON.parse(route.request().postData() || '{}');
+      expect(body.type).toBe('limit_buy');
+      expect(body.wantRail).toBe('paypal');
+      expect(body.wantRails).toEqual(['paypal']);
+      expect(body.wantCurrency).toBe('USD');
+      posted = true;
+      return route.fulfill({ status: 201, json: { orderId: bid.orderId, status: 'ACTIVE', txid: null } });
+    });
+    await createWallet(page, 'P2pFixturePassword123');
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-tab-mine').click();
+    await page.getByTestId('p2p-side-buy').click();
+    await page.getByTestId('p2p-give-amount').fill('7');
+    await page.getByTestId('p2p-want-amount').fill('7');
+    await page.getByTestId('p2p-rail-paypal').click();
+    await expect(page.getByTestId('p2p-want-currency')).toHaveValue('USD');
+    // The last CNY rail is still a valid single choice when switching back.
+    await page.getByTestId('p2p-rail-wechat').click();
+    await expect(page.getByTestId('p2p-want-currency')).toHaveValue('CNY');
+    await page.getByTestId('p2p-rail-paypal').click();
+    await page.getByTestId('p2p-create-recv').fill('1FvyAqqELFiQyaEWdhFbWF8MZapKPZS8J7');
+    await page.getByTestId('p2p-create').click();
+    await expect(page.getByTestId('p2p-notice')).toContainText('Order listed');
+    await expect(page.getByTestId('p2p-order-0')).toBeVisible();
+    await page.getByTestId('p2p-order-0-toggle').click();
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('USD');
+  });
+
+  test('takes a PayPal sell ad with the paypal rail and USD total', async ({ page }) => {
+    test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
+    const ad: P2pOrder = {
+      orderId: 'ord-0123456789abcdef', type: 'limit_sell', sellerDid: 'did:pq:seller',
+      giveToken: 'USDT', giveAmount: '10', remainingGive: '10', giveChain: 'L0',
+      wantCurrency: 'USD', wantAmount: '10', wantRail: 'paypal', wantRails: ['paypal'],
+      minOrder: '0', maxOrder: '10',
+      validUntil: Math.floor(Date.now() / 1000) + 3600, status: 'ACTIVE', createdAt: 1,
+      funds: { checked: true, sufficient: true },
+    };
+    await page.route('**/public/orders?*', (route) => route.fulfill({ json: { orders: [ad] } }));
+    await page.route('**/capabilities', (route) => route.fulfill({ json: { rails: ['wechat', 'alipay', 'bank', 'paypal'] } }));
+    await page.route('**/profiles/mine', (route) => route.fulfill({ json: { profiles: [] } }));
+    await page.route('**/orders/ord-0123456789abcdef/match', (route) => route.fulfill({
+      json: { swapId: 'swap-paypal', status: 'MATCHED', escrowAddress: 'fixture-escrow' },
+    }));
+    await page.route('**/swaps/mine', (route) => route.fulfill({ json: { swaps: [] } }));
+    await createWallet(page, 'P2pFixturePassword123');
+    await clickTab(page, 'P2P');
+    await page.getByTestId('p2p-order-0-toggle').click();
+    await expect(page.getByTestId('p2p-order-0-limit')).toContainText('PayPal');
+    await expect(page.getByTestId('p2p-fill-feedback')).toHaveText('10 USDT for 10 USD');
+    const matchRequest = page.waitForRequest((r) => r.url().includes('/orders/ord-0123456789abcdef/match'));
+    await page.getByTestId('p2p-buy-confirm').click();
+    const payload = (await matchRequest).postDataJSON();
+    expect(payload.fillAmount).toBe('10');
+    expect(payload.rail).toBe('paypal');
+    await expect(page.getByTestId('p2p-notice')).toContainText('swap-paypal');
+  });
+
   test('offers phone verification only to buyers on a readable rail after a delay or dispute', async ({ page }) => {
     test.skip(!process.env.E2E_P2P_ENGINE_URL, 'requires a P2P-enabled web build');
     const now = Date.now();

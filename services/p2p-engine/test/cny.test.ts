@@ -127,6 +127,16 @@ async function toEscrowLocked(
 }
 
 describe("fiat rails (docs/p2p.md)", () => {
+  beforeEach(async () => {
+    clock = 1_700_000_000_000;
+    store.orders.clear();
+    store.swapEvents.clear();
+    store.paymentProfiles.clear();
+    store.paymentProofs.clear();
+    store.swapInstructions.clear();
+    anchored.length = 0;
+  });
+
   it("serves a PayPal USD order and its payment instructions", async () => {
     const a = await app({ SETTLEMENT_FIAT_RAILS: "paypal" });
     await saveProfile(a, "paypal", "seller@paypal.example");
@@ -147,6 +157,94 @@ describe("fiat rails (docs/p2p.md)", () => {
     expect(body.currency).toBe("USD");
     expect(body.account).toBe("seller@paypal.example");
     expect(body.amount).toBe("715");
+  });
+
+  it("lets a seller fill a PayPal buy bid and shows the seller's PayPal details to the buyer", async () => {
+    const a = await app({ SETTLEMENT_FIAT_RAILS: "paypal" });
+    // The poster is the buyer, so no profile is needed to list a buy bid.
+    const created = await a.inject({
+      method: "POST",
+      url: "/orders",
+      payload: signed(buyer, buyerDid, {
+        type: "limit_buy",
+        sellerDid: buyerDid,
+        giveToken: "USDT",
+        giveAmount: "100",
+        giveChain: "L0",
+        wantCurrency: "USD",
+        wantAmount: "100",
+        wantRail: "paypal",
+        receiveAddress: RECEIVE_ADDRESS,
+        validUntil: Math.floor(clock / 1000) + 3600,
+        requestMethod: "POST",
+        requestPath: "/orders",
+      }),
+    });
+    expect(created.statusCode).toBe(201);
+    const orderId = created.json().orderId as string;
+    bump();
+
+    const matchPayload = () => signed(seller, sellerDid, {
+      buyerDid: sellerDid,
+      requestMethod: "POST",
+      requestPath: `/orders/${orderId}/match`,
+    });
+    // The taker is the seller who must collect USD through PayPal.
+    const noProfile = await a.inject({
+      method: "POST",
+      url: `/orders/${orderId}/match`,
+      payload: matchPayload(),
+    });
+    expect(noProfile.statusCode).toBe(409);
+    expect(noProfile.json().error).toContain("paypal");
+    bump();
+
+    await saveProfile(a, "paypal", "seller@paypal.example");
+    const match = await a.inject({
+      method: "POST",
+      url: `/orders/${orderId}/match`,
+      payload: matchPayload(),
+    });
+    expect(match.statusCode).toBe(201);
+    const swapId = match.json().swapId as string;
+    const swap = (await store.getSwap(swapId))!;
+    expect(swap.wantRail).toBe("paypal");
+    expect(swap.wantCurrency).toBe("USD");
+    expect(swap.sellerDid).toBe(sellerDid);
+    expect(swap.buyerDid).toBe(buyerDid);
+    bump();
+
+    const lockPath = `/swaps/${swapId}/transitions`;
+    const lock = await a.inject({
+      method: "POST",
+      url: lockPath,
+      payload: signed(seller, sellerDid, {
+        action: "escrow_lock",
+        txHash: swapId.slice(5).padEnd(64, "f"),
+        requestMethod: "POST",
+        requestPath: lockPath,
+      }),
+    });
+    expect(lock.statusCode).toBe(200);
+    bump();
+
+    const insPath = `/swaps/${swapId}/payment-instructions`;
+    const ins = await a.inject({
+      method: "POST",
+      url: insPath,
+      payload: signed(buyer, buyerDid, {
+        requestMethod: "POST",
+        requestPath: insPath,
+      }),
+    });
+    expect(ins.statusCode).toBe(201);
+    expect(ins.json()).toMatchObject({
+      rail: "paypal",
+      method: "paypal",
+      currency: "USD",
+      account: "seller@paypal.example",
+      amount: "100",
+    });
   });
 });
 

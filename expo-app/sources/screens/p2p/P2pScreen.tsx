@@ -28,7 +28,7 @@ import { formatDateTimeZone } from '@/lib/timeformat';
 import { exceedsBalance, findBalance, amountToRaw, perUnitPrice, totalAmount, sellerEscrowDeposit } from '@/lib/p2pBalance';
 import { checkP2pFill, filterP2pOrders } from '@/lib/p2pOrderBook';
 import { mergeSwaps } from '@/lib/p2pSwapMerge';
-import { railLabel } from '@/lib/p2pRails';
+import { railCurrency, railLabel, toggleRailSelection } from '@/lib/p2pRails';
 import { P2P_BIG_FEE, escrowDepositFee } from 'p2p-protocol';
 import { txFeeAmount, txFeeRaw } from '@/lib/txFee';
 import { formatTokenAmount } from '@/lib/tokenformat';
@@ -412,7 +412,12 @@ export default function P2pScreen() {
   );
   React.useEffect(() => {
     if (caps && caps.rails.length > 0) {
-      if (!caps.rails.includes(wantRail)) setWantRail(caps.rails[0]);
+      if (!caps.rails.includes(wantRail)) {
+        const primary = caps.rails[0];
+        setWantRail(primary);
+        // A PayPal-only engine must not default the ad to a CNY price.
+        setWantCurrency(railCurrency(primary));
+      }
       setRails((cur) => {
         const filtered = cur.filter((r) => caps.rails.includes(r));
         return filtered.length ? filtered : [caps.rails[0]];
@@ -461,14 +466,11 @@ export default function P2pScreen() {
   }, [profileMethod, profiles]);
 
   const pickRail = (rail: string) => {
-    // Multi-select: toggle the method; never allow an empty set.
-    setRails((cur) => {
-      const next = cur.includes(rail) ? (cur.length > 1 ? cur.filter((r) => r !== rail) : cur) : [...cur, rail];
-      setWantRail(next[0] ?? rail);
-      return next;
-    });
-    // PayPal quotes USD; the CNY rails quote CNY.
-    setWantCurrency(rail === 'paypal' ? 'USD' : 'CNY');
+    const next = toggleRailSelection(rails, rail);
+    const primary = next[0] ?? rail;
+    setRails(next);
+    setWantRail(primary);
+    setWantCurrency(railCurrency(primary));
   };
 
   const requireIdentity = (): P2pIdentity | null => {
@@ -562,7 +564,7 @@ export default function P2pScreen() {
         giveToken: giveToken.trim(),
         giveAmount: giveAmount.trim(),
         giveChain: giveChain.trim() || 'L0',
-        wantCurrency: wantCurrency.trim() || 'CNY',
+        wantCurrency: wantCurrency.trim() || railCurrency(rails[0] ?? 'wechat'),
         wantAmount: formTotal ?? '',
         wantRail: rails[0] ?? 'wechat',
         wantRails: rails,
@@ -1435,7 +1437,7 @@ export default function P2pScreen() {
                 {t('p2p.total')}: {formTotal} {wantCurrency.trim() || 'CNY'}
               </Text>
             ) : null}
-            <Field label={t('p2p.wantCurrency')} value={wantCurrency} onChange={setWantCurrency} placeholder="CNY" testID="p2p-want-currency" />
+            <Field label={t('p2p.wantCurrency')} value={wantCurrency} onChange={setWantCurrency} placeholder={railCurrency(rails[0] ?? 'wechat')} testID="p2p-want-currency" />
             <Field label={t('p2p.giveChain')} value={giveChain} onChange={setGiveChain} placeholder="L0" testID="p2p-give-chain" />
             <View style={s.field}>
               <Text style={s.fieldLabel}>{t('p2p.rail')}</Text>
@@ -1738,7 +1740,14 @@ export default function P2pScreen() {
               ))}
             </View>
             <Field label={t('p2p.profileName')} value={profileName} onChange={setProfileName} testID="p2p-profile-name" />
-            <Field label={t('p2p.profileAccount')} value={profileAccount} onChange={setProfileAccount} testID="p2p-profile-account" />
+            <Field
+              label={t('p2p.profileAccount')}
+              value={profileAccount}
+              onChange={setProfileAccount}
+              placeholder={profileMethod === 'paypal' ? 'name@example.com' : undefined}
+              keyboardType={profileMethod === 'paypal' ? 'email-address' : undefined}
+              testID="p2p-profile-account"
+            />
             {profileMethod === 'bank' ? (
               <Field label={t('p2p.profileBank')} value={profileBank} onChange={setProfileBank} testID="p2p-profile-bank" />
             ) : null}

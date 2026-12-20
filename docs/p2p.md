@@ -455,6 +455,8 @@ fail closed on the chain leg.
 `wantCurrency: "USD"`; the seller's collection profile stores a PayPal email,
 and the buyer pays it directly. Selecting PayPal in the wallet switches the
 ad's currency to USD automatically (the CNY rails switch it back to CNY).
+PayPal is exclusive in the ad form: it cannot be combined with a CNY rail in
+one ad because the ad quotes a single currency.
 There is no device-read bridge for PayPal yet, so the buyer's “Verify with my
 phone” action is hidden and the evidence path stays manual confirm / dispute.
 `services/p2p-verify` still ships a PayPal REST client for operators —

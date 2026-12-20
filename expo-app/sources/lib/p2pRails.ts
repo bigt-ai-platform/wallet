@@ -23,3 +23,23 @@ export function railLabel(t: (key: string) => string, rail: string): string {
   const key = RAIL_I18N_KEYS[rail];
   return key ? t(key) : rail;
 }
+
+/** PayPal quotes USD; the personal collection rails quote CNY (docs/p2p.md §7). */
+export function railCurrency(rail: string): 'USD' | 'CNY' {
+  return rail === 'paypal' ? 'USD' : 'CNY';
+}
+
+/**
+ * Next selected rail set for the ad form. A single ad has one currency, so
+ * PayPal cannot be mixed with a CNY rail: selecting PayPal makes it the only
+ * rail, and selecting a CNY rail while on PayPal switches to that rail.
+ * CNY rails still toggle as a multi-select set (Binance-style).
+ */
+export function toggleRailSelection(current: readonly string[], rail: string): string[] {
+  if (rail === 'paypal') return ['paypal'];
+  const cnyRails = current.filter((entry) => entry !== 'paypal');
+  if (cnyRails.includes(rail)) {
+    return cnyRails.length > 1 ? cnyRails.filter((entry) => entry !== rail) : [rail];
+  }
+  return [...cnyRails, rail];
+}

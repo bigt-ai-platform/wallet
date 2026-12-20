@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { RAIL_I18N_KEYS, railLabel } from '../p2pRails';
+import {
+  RAIL_I18N_KEYS, railCurrency, railLabel, toggleRailSelection,
+} from '../p2pRails';
 
 /** Identity "translator" that echoes the key, so the mapping is visible. */
 const echo = (key: string) => key;
@@ -35,5 +37,22 @@ describe('p2pRails', () => {
 
   it('falls through unknown rails unchanged', () => {
     expect(railLabel(echo, 'wise')).toBe('wise');
+  });
+
+  it('quotes PayPal in USD and the personal rails in CNY', () => {
+    expect(railCurrency('paypal')).toBe('USD');
+    for (const rail of ['wechat', 'alipay', 'bank']) {
+      expect(railCurrency(rail)).toBe('CNY');
+    }
+  });
+
+  it('selects PayPal alone and switches back to a CNY rail cleanly', () => {
+    expect(toggleRailSelection(['wechat'], 'paypal')).toEqual(['paypal']);
+    expect(toggleRailSelection(['paypal'], 'wechat')).toEqual(['wechat']);
+    expect(toggleRailSelection(['wechat', 'alipay'], 'paypal')).toEqual(['paypal']);
+    // CNY rails still multi-select; the last one cannot be removed.
+    expect(toggleRailSelection(['wechat'], 'alipay')).toEqual(['wechat', 'alipay']);
+    expect(toggleRailSelection(['wechat', 'alipay'], 'wechat')).toEqual(['alipay']);
+    expect(toggleRailSelection(['wechat'], 'wechat')).toEqual(['wechat']);
   });
 });
