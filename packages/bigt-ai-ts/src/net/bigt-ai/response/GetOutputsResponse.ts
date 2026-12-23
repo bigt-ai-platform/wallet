@@ -7,6 +7,8 @@ export class GetOutputsResponse extends AbstractResponse {
   @JsonProperty() private outputs: UTXO[] | null = null;
   @JsonProperty()
   private tokennames: Record<string, Token> | null = null;
+  @JsonProperty() private hasMore: boolean | null = null;
+  @JsonProperty() private nextOffset: number | null = null;
 
   public static create(
     outputs: UTXO[],
@@ -31,5 +33,21 @@ export class GetOutputsResponse extends AbstractResponse {
   }
   public setOutputs(outputs: UTXO[] | null): void {
     this.outputs = outputs;
+  }
+
+  public getHasMore(): boolean | null {
+    return this.hasMore;
+  }
+
+  public setHasMore(hasMore: boolean | null): void {
+    this.hasMore = hasMore;
+  }
+
+  public getNextOffset(): number | null {
+    return this.nextOffset;
+  }
+
+  public setNextOffset(nextOffset: number | null): void {
+    this.nextOffset = nextOffset;
   }
 }

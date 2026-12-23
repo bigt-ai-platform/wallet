@@ -177,6 +177,9 @@ export interface GetBalancesResponse {
  */
 export interface GetOutputsResponse {
   outputs: UTXO[];
+  /** Bounded paging metadata from `outputsOfTokenid` (newer servers). */
+  hasMore?: boolean;
+  nextOffset?: number;
 }
 
 /**

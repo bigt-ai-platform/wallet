@@ -708,18 +708,44 @@ export class HttpService {
    * itself (Java `WalletService.searchTotalNoSave`). `bc` is the base token.
    */
   async getOpenOutputsOfToken(tokenid: string, baseUrl?: string): Promise<ApiResponse<UTXO[]>> {
-    const response = await this.request<GetOutputsResponse>(
-      ReqCmd.OutputsOfTokenid,
-      'POST',
-      { tokenid },
-      baseUrl
-    );
-    if (response.success && response.data) {
-      return { success: true, data: response.data.outputs || [] };
+    const pageCount = 2000;
+    const maxPages = 1000;
+    const outputs: UTXO[] = [];
+    let offset = 0;
+    for (let page = 0; page < maxPages; page++) {
+      const response = await this.request<GetOutputsResponse>(
+        ReqCmd.OutputsOfTokenid,
+        'POST',
+        { tokenid, offset, count: pageCount },
+        baseUrl
+      );
+      if (!response.success || !response.data) {
+        return {
+          success: false,
+          error: response.error || 'Failed to get token outputs',
+        } as ApiResponse<UTXO[]>;
+      }
+      const pageOutputs = response.data.outputs || [];
+      outputs.push(...pageOutputs);
+      if (!response.data.hasMore) {
+        return { success: true, data: outputs };
+      }
+      const nextOffset = Number(response.data.nextOffset);
+      if (
+        !Number.isFinite(nextOffset) ||
+        nextOffset <= offset ||
+        pageOutputs.length === 0
+      ) {
+        return {
+          success: false,
+          error: 'Invalid paging response for token outputs',
+        } as ApiResponse<UTXO[]>;
+      }
+      offset = nextOffset;
     }
     return {
       success: false,
-      error: response.error || 'Failed to get token outputs',
+      error: 'Too many token output pages',
     } as ApiResponse<UTXO[]>;
   }
 
