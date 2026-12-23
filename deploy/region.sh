@@ -549,8 +549,15 @@ ${dom}, www.${dom} {
     # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
     # primary routes and the per-node routes would otherwise serve
     # /actuator, /actuator/health and link internal node hostnames.
-    @actuator path_regexp (?i)^/(l0|l1)(/[^/]+)?/actuator(/.*)?$
+    # Spring strips `;...` matrix params before mapping, so block actuator as
+    # any path segment (with or without a matrix suffix) and reject any
+    # semicolon under /l0|/l1 rather than matching the literal path only.
+    @actuator path_regexp (?i)^/(l0|l1)(;[^/]*)?(/[^/]*)*/actuator(;[^/]*)?(/.*)?$
+    @matrix path_regexp (?i)^/(l0|l1)(;|/).*;
     handle @actuator {
+        respond 404
+    }
+    handle @matrix {
         respond 404
     }
     # Same-origin chain APIs: the browser bundle calls the relative /l0/* and
@@ -642,8 +649,15 @@ ${apex}, www.${apex} {
     # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
     # primary routes and the per-node routes would otherwise serve
     # /actuator, /actuator/health and link internal node hostnames.
-    @actuator path_regexp (?i)^/(l0|l1)(/[^/]+)?/actuator(/.*)?$
+    # Spring strips `;...` matrix params before mapping, so block actuator as
+    # any path segment (with or without a matrix suffix) and reject any
+    # semicolon under /l0|/l1 rather than matching the literal path only.
+    @actuator path_regexp (?i)^/(l0|l1)(;[^/]*)?(/[^/]*)*/actuator(;[^/]*)?(/.*)?$
+    @matrix path_regexp (?i)^/(l0|l1)(;|/).*;
     handle @actuator {
+        respond 404
+    }
+    handle @matrix {
         respond 404
     }
     # Per-node same-origin proxies for the Chains page (see the region vhost).
