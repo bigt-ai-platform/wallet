@@ -23,7 +23,7 @@
 92.5.34.128 {
 	route {
 		# Never expose the Bigtangle nodes' Spring Boot Actuator endpoints.
-		# Spring strips `;...` matrix params before mapping, so block actuator
+		# Spring strips ;matrix params before mapping, so block actuator
 		# as any path segment and reject semicolons under /l0|/l1 entirely.
 		@actuator path_regexp (?i)^/(l0|l1)(;[^/]*)?(/[^/]*)*/actuator(;[^/]*)?(/.*)?$
 		@matrix path_regexp (?i)^/(l0|l1)(;|/).*;

@@ -549,7 +549,7 @@ ${dom}, www.${dom} {
     # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
     # primary routes and the per-node routes would otherwise serve
     # /actuator, /actuator/health and link internal node hostnames.
-    # Spring strips `;...` matrix params before mapping, so block actuator as
+    # Spring strips ;matrix params before mapping, so block actuator as
     # any path segment (with or without a matrix suffix) and reject any
     # semicolon under /l0|/l1 rather than matching the literal path only.
     @actuator path_regexp (?i)^/(l0|l1)(;[^/]*)?(/[^/]*)*/actuator(;[^/]*)?(/.*)?$
@@ -649,7 +649,7 @@ ${apex}, www.${apex} {
     # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
     # primary routes and the per-node routes would otherwise serve
     # /actuator, /actuator/health and link internal node hostnames.
-    # Spring strips `;...` matrix params before mapping, so block actuator as
+    # Spring strips ;matrix params before mapping, so block actuator as
     # any path segment (with or without a matrix suffix) and reject any
     # semicolon under /l0|/l1 rather than matching the literal path only.
     @actuator path_regexp (?i)^/(l0|l1)(;[^/]*)?(/[^/]*)*/actuator(;[^/]*)?(/.*)?$
