@@ -112,28 +112,54 @@ set -a; . "$ENV_FILE"; set +a
 log "creds  : $(basename "$ENV_FILE")"
 
 # ── upload (one mc run; the .pdf extension sets Content-Type) ───────────────
+# Public downloads only need GetObject. `mc anonymous set download` also grants
+# ListBucket (the full object inventory and version history), so install an
+# explicit least-privilege bucket policy instead. The S3 gateway separately
+# refuses ?versionId= reads of deleted/non-current versions.
+write_public_read_policy() { # $1 = output file
+  cat >"$1" <<POLICY
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"AWS": ["*"]},
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::${BUCKET}/*"]
+    }
+  ]
+}
+POLICY
+}
+
 upload_local() {
   local f mdir; mdir="$(mktemp -d)"
   export MC_CONFIG_DIR="$mdir"
   mc alias set pub "$WRITE_EP" "$S3_ACCESS_KEY" "$S3_SECRET_KEY" >/dev/null
   mc mb --ignore-existing "pub/$BUCKET" >/dev/null 2>&1 || true
-  mc anonymous set download "pub/$BUCKET" >/dev/null 2>&1 || true
+  write_public_read_policy "$mdir/policy.json"
+  mc anonymous set-json "$mdir/policy.json" "pub/$BUCKET" >/dev/null
   for f in "${FILES[@]}"; do mc cp "$f" "pub/$BUCKET/$PREFIX/" >/dev/null; done
   rm -rf "$mdir"
 }
 
 upload_docker() {
-  local mounts=() cmd f
+  local mounts=() cmd f pdir; pdir="$(mktemp -d)"
+  write_public_read_policy "$pdir/policy.json"
+  mounts+=(-v "$pdir:/policy:ro")
   cmd="mc alias set pub \"\$EP\" \"\$AK\" \"\$SK\" >/dev/null"
   cmd="$cmd && { mc mb --ignore-existing 'pub/$BUCKET' >/dev/null 2>&1 || true; }"
-  cmd="$cmd && { mc anonymous set download 'pub/$BUCKET' >/dev/null 2>&1 || true; }"
+  cmd="$cmd && mc anonymous set-json /policy/policy.json 'pub/$BUCKET' >/dev/null"
   for f in "${FILES[@]}"; do
     mounts+=(-v "$(realpath "$f"):/data/$(basename "$f"):ro")
     cmd="$cmd && mc cp '/data/$(basename "$f")' 'pub/$BUCKET/$PREFIX/' >/dev/null"
   done
+  local rc=0
   docker run --rm --dns 1.1.1.1 --dns 8.8.8.8 \
     -e EP="$WRITE_EP" -e AK="$S3_ACCESS_KEY" -e SK="$S3_SECRET_KEY" \
-    "${mounts[@]}" --entrypoint sh "$MC_IMG" -c "$cmd"
+    "${mounts[@]}" --entrypoint sh "$MC_IMG" -c "$cmd" || rc=$?
+  rm -rf "$pdir"
+  return "$rc"
 }
 
 if [ "$VERIFY_ONLY" = "0" ]; then

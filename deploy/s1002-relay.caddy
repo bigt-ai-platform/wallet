@@ -22,6 +22,11 @@
 
 92.5.34.128 {
 	route {
+		# Never expose the Bigtangle nodes' Spring Boot Actuator endpoints.
+		@actuator path_regexp (?i)^/(l0|l1)(/[^/]+)?/actuator(/.*)?$
+		handle @actuator {
+			respond 404
+		}
 		# Wallet chain APIs (same contract as https://wallet.bigt.ai/l0|l1).
 		handle_path /l0/* {
 			reverse_proxy https://eu1.bigtangle.org

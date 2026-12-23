@@ -545,6 +545,14 @@ ${rpc_rewrite}        reverse_proxy ${EU_SCHEME}://${EU_HOST} {
 # wallet $r — wallet web app (static nginx container on 127.0.0.1:${WEB_PORT})
 ${dom}, www.${dom} {
     encode gzip
+    # Never expose the Bigtangle nodes' Spring Boot Actuator endpoints. The
+    # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
+    # primary routes and the per-node routes would otherwise serve
+    # /actuator, /actuator/health and link internal node hostnames.
+    @actuator path_regexp (?i)^/(l0|l1)(/[^/]+)?/actuator(/.*)?$
+    handle @actuator {
+        respond 404
+    }
     # Same-origin chain APIs: the browser bundle calls the relative /l0/* and
     # /l1/* paths (an HTTPS page cannot call the plain-http MainNetParams
     # seeds, and the chain nodes have CORS disabled). The default /l0/, /l1/
@@ -630,6 +638,14 @@ CADDYEOF
 # wallet apex (${APEX_REGION}) — ${apex} / www.${apex} → web
 ${apex}, www.${apex} {
     encode gzip
+    # Never expose the Bigtangle nodes' Spring Boot Actuator endpoints. The
+    # /l0/* and /l1/* proxies forward the remainder verbatim, so both the
+    # primary routes and the per-node routes would otherwise serve
+    # /actuator, /actuator/health and link internal node hostnames.
+    @actuator path_regexp (?i)^/(l0|l1)(/[^/]+)?/actuator(/.*)?$
+    handle @actuator {
+        respond 404
+    }
     # Per-node same-origin proxies for the Chains page (see the region vhost).
     handle_path /l0/eu1/* {
         reverse_proxy ${L0_API}
