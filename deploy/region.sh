@@ -298,7 +298,7 @@ p2p_up() {
   fi
 
   echo -e "${GREEN}--- P2P engine up on $(vm_ip "$r") (:$P2P_PORT) ---${NC}"
-  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r P2P_PORT=$P2P_PORT P2P_IMAGE=$P2P_IMAGE P2P_IMAGE_ID=$(manifest_image_id p2p) P2P_COMPOSE=${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml} bash -s" <<'EOF'
+  if ! ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r P2P_PORT=$P2P_PORT P2P_IMAGE=$P2P_IMAGE P2P_IMAGE_ID=$(manifest_image_id p2p) P2P_COMPOSE=${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml} bash -s" <<'EOF'
 set -e
 cd "$REMOTE_REPO"
 COMPOSE="docker compose --env-file deploy/env/.env.p2p.$REGION -f ${P2P_COMPOSE:-deploy/compose.p2p-engine.blob.yml}"
@@ -334,6 +334,10 @@ echo "p2p engine NOT responding on :$P2P_PORT" >&2
 $COMPOSE logs --tail=40 --no-color 2>/dev/null | tail -40
 exit 1
 EOF
+  then
+    echo -e "${RED}P2P engine deploy failed on $(vm_ip "$r")${NC}" >&2
+    exit 1
+  fi
   # route /p2p/* to the engine (idempotent vhost rewrite + reload)
   config_caddy "$r" || { echo -e "${RED}config_caddy failed${NC}"; exit 1; }
   echo -e "${GREEN}=== p2p engine ready: https://$(domain "$r")/p2p/healthz ===${NC}"
@@ -371,7 +375,7 @@ issuer_up() {
   fi
 
   echo -e "${GREEN}--- Asset issuer up on $(vm_ip "$r") (:$ASSET_ISSUER_PORT) ---${NC}"
-  ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r ASSET_ISSUER_PORT=$ASSET_ISSUER_PORT ASSET_ISSUER_IMAGE=$ASSET_ISSUER_IMAGE ASSET_ISSUER_IMAGE_ID=$(manifest_image_id issuer) ASSET_ISSUER_COMPOSE=${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml} bash -s" <<'EOF'
+  if ! ssh_run "$r" "REMOTE_REPO=$REMOTE_REPO REGION=$r ASSET_ISSUER_PORT=$ASSET_ISSUER_PORT ASSET_ISSUER_IMAGE=$ASSET_ISSUER_IMAGE ASSET_ISSUER_IMAGE_ID=$(manifest_image_id issuer) ASSET_ISSUER_COMPOSE=${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml} bash -s" <<'EOF'
 set -e
 cd "$REMOTE_REPO"
 COMPOSE="docker compose --env-file deploy/env/.env.issuer.$REGION -f ${ASSET_ISSUER_COMPOSE:-deploy/compose.asset-issuer.yml}"
@@ -399,15 +403,17 @@ fi
 # miss new tables/columns (deposit_addresses, redeem_*). schema.sql is
 # idempotent (IF NOT EXISTS + CREATE OR REPLACE) — apply it BEFORE the new image
 # starts, so it can never serve a query against an old schema.
-$COMPOSE up -d db
+# bash -s reads this script from stdin, so every compose command that could
+# read stdin must get /dev/null or it swallows the remaining script.
+$COMPOSE up -d db </dev/null
 ready=0
 for i in $(seq 1 60); do
-  if $COMPOSE exec -T db pg_isready -U asset_issuer -d asset_issuer >/dev/null 2>&1; then ready=1; break; fi
+  if $COMPOSE exec -T db pg_isready -U asset_issuer -d asset_issuer </dev/null >/dev/null 2>&1; then ready=1; break; fi
   sleep 1
 done
 if [ "$ready" != 1 ]; then
   echo "issuer db NOT ready" >&2
-  $COMPOSE logs --tail=40 --no-color db 2>/dev/null | tail -40
+  $COMPOSE logs --tail=40 --no-color db </dev/null 2>/dev/null | tail -40
   exit 1
 fi
 if ! $COMPOSE exec -T db psql -v ON_ERROR_STOP=1 -U asset_issuer -d asset_issuer < services/asset-issuer/schema.sql >/dev/null; then
@@ -415,7 +421,7 @@ if ! $COMPOSE exec -T db psql -v ON_ERROR_STOP=1 -U asset_issuer -d asset_issuer
   exit 1
 fi
 echo "schema: applied"
-$COMPOSE up -d --no-build
+$COMPOSE up -d --no-build </dev/null
 issuer_ok=0
 for i in $(seq 1 30); do
   if curl -sf -o /dev/null "http://127.0.0.1:$ASSET_ISSUER_PORT/health" 2>/dev/null; then
@@ -451,6 +457,10 @@ echo "asset issuer worker did not become healthy" >&2
 docker logs --tail=60 "$worker" 2>/dev/null || true
 exit 1
 EOF
+  then
+    echo -e "${RED}Asset issuer deploy failed on $(vm_ip "$r")${NC}" >&2
+    exit 1
+  fi
   # route /issuer/* to the issuer (idempotent vhost rewrite + reload)
   config_caddy "$r" || { echo -e "${RED}config_caddy failed${NC}"; exit 1; }
   echo -e "${GREEN}=== asset issuer ready: https://$(domain "$r")/issuer/health ===${NC}"
