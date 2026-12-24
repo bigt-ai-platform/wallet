@@ -155,6 +155,7 @@ test.describe('direct BIG purchase', () => {
     }));
     await openBuyBig(page);
     await expect(page.getByTestId('buy-big-unavailable')).toBeVisible();
+    await expect(page.getByTestId('buy-big-reason')).toHaveText('Stripe is not configured');
     await expect(page.getByTestId('buy-big-submit')).toHaveCount(0);
   });
 });

@@ -294,6 +294,9 @@ export default function BuyBigScreen() {
         ) : !config.enabled || !config.ready ? (
           <View style={s.card} testID="buy-big-unavailable">
             <Text style={s.error}>{t('bigBuy.unavailable')}</Text>
+            {!!config.reason && (
+              <Text style={s.meta} testID="buy-big-reason">{config.reason}</Text>
+            )}
             <TouchableOpacity style={s.btn} onPress={() => void loadConfig()} testID="buy-big-config-retry">
               <Text style={s.btnText}>{t('bigBuy.retry')}</Text>
             </TouchableOpacity>

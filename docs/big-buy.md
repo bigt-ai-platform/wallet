@@ -58,9 +58,20 @@ Notes:
   the product, price and a working checkout page; `/buy-big` on the wallet site
   is that page.
 - The sale is ready only when `BIG_SALE_ENABLED=1`, Stripe is configured
-  (`PAYMENTS_LIVE=1` plus both keys), `ALLOW_LIVE_L1=1` resolves a signer, and
+  (`PAYMENTS_LIVE=1` plus both keys), `ALLOW_LIVE_L1=1` resolves a signer
+  (`L1_SIGNER=command` + `L1_MINT_COMMAND`, or a local `L1_ISSUER_KEY`), and
   `L1_URL` is set. `/big-buy/config` publishes `ready: false` with a reason
-  otherwise; the wallet disables the action.
+  otherwise (`disabled`, `Stripe is not configured`, `L1 payout signing is not
+  configured`, `L1 output verification is not configured`); the wallet shows
+  that reason and disables the action.
+- Run the issuer with `NETWORK=Mainnet` on the production chain. The wallet
+  sends a mainnet base58 (EC) account and the issuer validates it with its own
+  network parameters, so a `NETWORK=Test` issuer rejects every real buyer with
+  `account must be a valid Test base58 (EC) L1 beneficiary address`. Since
+  `AUTH_MODE=off` is refused outside `NETWORK=Test`, Mainnet needs
+  `AUTH_MODE=bearer` + `API_TOKEN` (or `hmac`) and the matching
+  `EXPO_PUBLIC_ISSUER_API_TOKEN` in the web build.
+- The signer's L1 account is the BIG float that pays buyers; keep it funded.
 - `BIG_SALE_ASSET_ID` is an internal `assets` row used only by operations (FK)
   and the L1 signer (`l1TokenId: bc`). It is not listed in `/assets`; do not
   collide it with a public asset row.
