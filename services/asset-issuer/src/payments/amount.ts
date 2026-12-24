@@ -88,3 +88,42 @@ export function feeFromBps(amountRaw: bigint, feeBps: number): bigint {
   }
   return (amountRaw * BigInt(feeBps)) / 10_000n;
 }
+
+/**
+ * Gross up `netRaw` so that after the payment provider deducts `feeBps` + a
+ * fixed fee from the charge, `netRaw` remains. Both inputs must be whole cents
+ * (Stripe's charge unit); the result is rounded up to the next cent so the
+ * seller is never short.
+ */
+export function grossUpChargeRaw(
+  netRaw: bigint,
+  feeBps: number,
+  fixedRaw: bigint,
+): bigint {
+  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps >= 10_000) {
+    throw new AmountError('feeBps must be an integer between 0 and 9999');
+  }
+  if (fixedRaw < 0n) throw new AmountError('fixed fee must not be negative');
+  if (netRaw <= 0n) throw new AmountError('amount must be greater than zero');
+  if (netRaw % RAW_PER_CENT !== 0n) {
+    throw new AmountError('amount has sub-cent precision and cannot be charged by Stripe');
+  }
+  if (fixedRaw % RAW_PER_CENT !== 0n) {
+    throw new AmountError('fixed fee has sub-cent precision');
+  }
+  const netCents = netRaw / RAW_PER_CENT;
+  const fixedCents = fixedRaw / RAW_PER_CENT;
+  const bps = BigInt(feeBps);
+  const denom = 10_000n - bps;
+  const chargeCents = ((netCents + fixedCents) * 10_000n + denom - 1n) / denom;
+  return chargeCents * RAW_PER_CENT;
+}
+
+/** Provider fee added on top of `netRaw` (0 when no fee is configured). */
+export function providerFeeRaw(
+  netRaw: bigint,
+  feeBps: number,
+  fixedRaw: bigint,
+): bigint {
+  return grossUpChargeRaw(netRaw, feeBps, fixedRaw) - netRaw;
+}

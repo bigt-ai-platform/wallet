@@ -31,6 +31,8 @@ const CONFIG: BigSaleConfig = {
   priceRawPerBig: 10_000n,
   minAmountRaw: 1_000_000n,
   maxAmountRaw: 10_000_000_000n,
+  feeBps: 0,
+  feeFixedRaw: 0n,
   returnUrl: 'https://wallet.test/buy-big?status=return',
   cancelUrl: 'https://wallet.test/buy-big?status=cancel',
 };
@@ -55,7 +57,7 @@ class FakeStripe implements PaymentGateway {
     this.state = {
       providerIntentId: 'cs_big_1',
       status: 'requires_action',
-      amountRaw: request.amountRaw,
+      amountRaw: request.chargeRaw ?? request.amountRaw,
       currency: request.currency,
       metadata: { intentId: request.intentId, account: request.account },
     };
@@ -161,7 +163,15 @@ describe('BIG sale configuration and quoting', () => {
       priceRawPerBig: 10_000n,
       minAmountRaw: 1_000_000n,
       maxAmountRaw: 10_000_000_000n,
+      feeBps: 500,
+      feeFixedRaw: 2_000_000n,
     });
+    expect(bigSaleConfigFromEnv({ BIG_SALE_FEE_BPS: '0', BIG_SALE_FEE_FIXED_CNY: '0' }))
+      .toMatchObject({ feeBps: 0, feeFixedRaw: 0n });
+    expect(() => bigSaleConfigFromEnv({ BIG_SALE_FEE_BPS: '10000' }))
+      .toThrow(/BIG_SALE_FEE_BPS/);
+    expect(() => bigSaleConfigFromEnv({ BIG_SALE_FEE_FIXED_CNY: '1.001' }))
+      .toThrow(/BIG_SALE_FEE_FIXED_CNY|decimal/);
     expect(() => bigSaleConfigFromEnv({ BIG_SALE_ENABLED: 'yes' })).toThrow(/BIG_SALE_ENABLED/);
     expect(() => bigSaleConfigFromEnv({ BIG_SALE_PRICE_CNY: '0' })).toThrow(/BIG_SALE_PRICE_CNY/);
     expect(() => bigSaleConfigFromEnv({ BIG_SALE_MIN_CNY: '10', BIG_SALE_MAX_CNY: '9' }))
@@ -275,6 +285,125 @@ describe('direct BIG purchase routes', () => {
     });
     expect((replay.json() as { orderId: string }).orderId).toBe('big-order-1');
     expect(gateway.calls).toHaveLength(1);
+  });
+
+  it('adds the Stripe fee on top of the CNY price and verifies the gross capture', async () => {
+    const feeConfig: BigSaleConfig = { ...CONFIG, feeBps: 500, feeFixedRaw: 2_000_000n };
+    const feeGateway = new FakeStripe();
+    const feeStore = new MemoryStore();
+    let orderSeq = 0;
+    let opSeq = 0;
+    const feeSales = new BigSaleService({
+      store: feeStore,
+      config: feeConfig,
+      gateway: feeGateway,
+      ready: true,
+      now: () => '2026-01-01T00:00:00.000Z',
+      newId: () => `big-fee-order-${++orderSeq}`,
+      newOperationId: () => `big-fee-op-${++opSeq}`,
+    });
+    const feePayments = new PaymentService({
+      store: feeStore,
+      assets: DEFAULT_ASSETS,
+      gateways: [feeGateway],
+      methods: [],
+      instantMaxRaw: 0n,
+      returnUrl: 'https://wallet.test/usd-deposit?status=return',
+      cancelUrl: 'https://wallet.test/usd-deposit?status=cancel',
+      bigSales: feeSales,
+    });
+    const feeApp = buildServer({
+      store: feeStore,
+      assets: DEFAULT_ASSETS,
+      payments: feePayments,
+      bigSales: feeSales,
+      bankToken: 'bank-secret',
+    });
+    try {
+      const config = await feeApp.inject({ method: 'GET', url: '/big-buy/config' });
+      expect(config.json()).toMatchObject({ feeBps: 500, feeFixedRaw: '2000000' });
+
+      const created = await feeApp.inject({
+        method: 'POST',
+        url: '/big-buy/orders',
+        payload: { account: ACCOUNT, amount: '100' },
+      });
+      expect(created.statusCode).toBe(200);
+      const order = created.json() as {
+        orderId: string;
+        amountRaw: string;
+        amount: string;
+        feeRaw: string;
+        fee: string;
+        chargeRaw: string;
+        charge: string;
+        bigAmountRaw: string;
+      };
+      expect(order).toMatchObject({
+        amountRaw: '100000000',
+        amount: '100',
+        feeRaw: '7370000', // (100 + 2) / 0.95 = 107.37 CNY, rounded up
+        fee: '7.37',
+        chargeRaw: '107370000',
+        charge: '107.37',
+        bigAmountRaw: '10000000000', // 10,000 BIG, unchanged by the fee
+      });
+      expect(feeGateway.calls[0]).toMatchObject({
+        amountRaw: 100_000_000n,
+        chargeRaw: 107_370_000n,
+        feeRaw: 7_370_000n,
+        netRaw: 100_000_000n,
+      });
+      expect(feeGateway.state.amountRaw).toBe(107_370_000n);
+
+      // Paying only the CNY price without the fee is not accepted.
+      feeGateway.state = {
+        providerIntentId: 'cs_big_1',
+        status: 'succeeded',
+        amountRaw: 100_000_000n,
+        currency: 'CNY',
+        metadata: { intentId: order.orderId, account: ACCOUNT },
+        chargeId: 'pi_big_under',
+      };
+      const under = await feeApp.inject({
+        method: 'POST',
+        url: '/webhooks/stripe',
+        payload: { id: 'evt_fee_under', intentId: order.orderId },
+      });
+      expect(under.statusCode).toBe(200);
+      expect(under.json()).toMatchObject({ ignored: true });
+      expect(await feeStore.getOperation('big-fee-op-1')).toBeUndefined();
+
+      // A fresh order paid with the fee is credited for the same BIG amount.
+      const second = await feeApp.inject({
+        method: 'POST',
+        url: '/big-buy/orders',
+        payload: { account: ACCOUNT, amount: '100' },
+      });
+      expect(second.statusCode).toBe(200);
+      const secondOrder = second.json() as { orderId: string; chargeRaw: string };
+      expect(secondOrder.chargeRaw).toBe('107370000');
+      feeGateway.state = {
+        ...feeGateway.state,
+        status: 'succeeded',
+        amountRaw: 107_370_000n,
+        metadata: { intentId: secondOrder.orderId, account: ACCOUNT },
+        chargeId: 'pi_big_fee',
+      };
+      const ok = await feeApp.inject({
+        method: 'POST',
+        url: '/webhooks/stripe',
+        payload: { id: 'evt_fee_ok', intentId: secondOrder.orderId },
+      });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json()).toMatchObject({ credited: true, operationId: 'big-fee-op-1' });
+      expect(await feeStore.getOperation('big-fee-op-1')).toMatchObject({
+        amountRaw: '100000000',
+        l1AmountRaw: '10000000000',
+      });
+    } finally {
+      await feeApp.close();
+    }
   });
 
   it('refuses a PQ account, a bad amount and a missing account', async () => {

@@ -17,7 +17,11 @@ export interface PaymentMethodConfig {
   provider: PaymentProviderId;
   minRaw: bigint;
   maxRaw: bigint;
+  /** Platform fee deducted from the credit amount. */
   feeBps: number;
+  /** Stripe processing fee gross-up added on top and paid by the customer. */
+  providerFeeBps: number;
+  providerFeeFixedRaw: bigint;
   instant: boolean;
 }
 
@@ -33,13 +37,21 @@ export interface PaymentsConfig {
   cancelUrl: string;
 }
 
-const DEFAULT_METHODS: Array<Omit<PaymentMethodConfig, 'minRaw' | 'maxRaw'>> = [
-  { method: 'card', provider: 'stripe', feeBps: 290, instant: true },
-  { method: 'google_pay', provider: 'stripe', feeBps: 290, instant: true },
-  { method: 'apple_pay', provider: 'stripe', feeBps: 290, instant: true },
+// Provider fee defaults cover Stripe's EUR processing fee (1.5% cards / 3%
+// other methods + EUR 0.25) plus its 2% USD->EUR conversion: 3.5% + $0.30 for
+// cards and wallets, 5% + $0.30 for generic Checkout. Override with
+// PAYMENT_PROVIDER_FEE_BPS_<METHOD> and PAYMENT_PROVIDER_FEE_FIXED_RAW (0/0
+// absorbs the fee).
+const DEFAULT_PROVIDER_FEE_FIXED_RAW = '300000';
+const DEFAULT_METHODS: Array<
+  Omit<PaymentMethodConfig, 'minRaw' | 'maxRaw' | 'providerFeeFixedRaw'>
+> = [
+  { method: 'card', provider: 'stripe', feeBps: 290, providerFeeBps: 350, instant: true },
+  { method: 'google_pay', provider: 'stripe', feeBps: 290, providerFeeBps: 350, instant: true },
+  { method: 'apple_pay', provider: 'stripe', feeBps: 290, providerFeeBps: 350, instant: true },
   // Generic Stripe hosted Checkout: uses whatever methods the account enables
   // (cards, wallets, WeChat Pay, Alipay, ...) instead of a single rail.
-  { method: 'stripe', provider: 'stripe', feeBps: 290, instant: true },
+  { method: 'stripe', provider: 'stripe', feeBps: 290, providerFeeBps: 500, instant: true },
 ];
 
 function rawEnv(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint {
@@ -72,11 +84,22 @@ export function paymentsConfigFromEnv(
   const min = rawEnv(env, 'PAYMENT_MIN_RAW', '5000000'); // $5
   const max = rawEnv(env, 'PAYMENT_MAX_RAW', '1000000000'); // $1,000
   const instantMax = rawEnv(env, 'PAYMENT_INSTANT_MAX_RAW', max.toString());
+  const providerFeeFixedRaw = rawEnv(
+    env,
+    'PAYMENT_PROVIDER_FEE_FIXED_RAW',
+    DEFAULT_PROVIDER_FEE_FIXED_RAW,
+  );
   const methods = DEFAULT_METHODS
     .filter((method) => enabled.has(method.provider))
     .map((method) => ({
       ...method,
       feeBps: bpsEnv(env, `PAYMENT_FEE_BPS_${method.method.toUpperCase()}`, method.feeBps),
+      providerFeeBps: bpsEnv(
+        env,
+        `PAYMENT_PROVIDER_FEE_BPS_${method.method.toUpperCase()}`,
+        method.providerFeeBps,
+      ),
+      providerFeeFixedRaw,
       minRaw: min,
       maxRaw: max,
     }));

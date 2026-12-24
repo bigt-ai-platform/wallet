@@ -267,6 +267,8 @@ CREATE TABLE IF NOT EXISTS payment_intents (
     method            TEXT NOT NULL CHECK (method IN ('card', 'google_pay', 'apple_pay', 'stripe', 'paypal')),
     amount_raw        NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
     fee_raw           NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (fee_raw >= 0),
+    provider_fee_raw  NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (provider_fee_raw >= 0),
+    charge_raw        NUMERIC(38, 0) CHECK (charge_raw IS NULL OR charge_raw >= amount_raw),
     net_raw           NUMERIC(38, 0) NOT NULL CHECK (net_raw > 0),
     currency          TEXT NOT NULL CHECK (currency = 'USD'),
     status            TEXT NOT NULL CHECK (status IN (
@@ -308,6 +310,14 @@ ALTER TABLE payment_intents DROP CONSTRAINT IF EXISTS payment_intents_method_che
 ALTER TABLE payment_intents ADD CONSTRAINT payment_intents_method_check
     CHECK (method IN ('card', 'google_pay', 'apple_pay', 'stripe', 'paypal'));
 
+-- Existing databases: the payment-provider (Stripe) processing fee is added
+-- on top of the credit amount and paid by the customer. Legacy rows have no
+-- provider fee; `charge_raw` NULL means "charged amount_raw".
+ALTER TABLE payment_intents
+    ADD COLUMN IF NOT EXISTS provider_fee_raw NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (provider_fee_raw >= 0);
+ALTER TABLE payment_intents
+    ADD COLUMN IF NOT EXISTS charge_raw NUMERIC(38, 0) CHECK (charge_raw IS NULL OR charge_raw >= amount_raw);
+
 -- Direct BIG sale: CNY paid through Stripe Checkout (WeChat Pay) for a fixed
 -- amount of native BIG. Kept separate from payment_intents (USD-X on-ramp):
 -- capture creates a pending `big_buy` operation and the worker pays BIG from the
@@ -319,6 +329,8 @@ CREATE TABLE IF NOT EXISTS big_sales (
     method             TEXT NOT NULL CHECK (method = 'wechat_pay'),
     currency           TEXT NOT NULL CHECK (currency = 'CNY'),
     amount_raw         NUMERIC(38, 0) NOT NULL CHECK (amount_raw > 0),
+    fee_raw            NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (fee_raw >= 0),
+    charge_raw         NUMERIC(38, 0) CHECK (charge_raw IS NULL OR charge_raw >= amount_raw),
     big_amount_raw     NUMERIC(38, 0) NOT NULL CHECK (big_amount_raw > 0),
     price_raw_per_big  NUMERIC(38, 0) NOT NULL CHECK (price_raw_per_big > 0),
     status             TEXT NOT NULL CHECK (status IN (
@@ -352,6 +364,14 @@ CREATE INDEX IF NOT EXISTS big_sales_account_created
 
 CREATE INDEX IF NOT EXISTS big_sales_status_created
     ON big_sales (status, created_at);
+
+-- Existing databases: the Stripe processing fee added on top of the CNY price
+-- and paid by the buyer. Legacy rows have no fee (`charge_raw` NULL means
+-- "charged amount_raw").
+ALTER TABLE big_sales
+    ADD COLUMN IF NOT EXISTS fee_raw NUMERIC(38, 0) NOT NULL DEFAULT 0 CHECK (fee_raw >= 0);
+ALTER TABLE big_sales
+    ADD COLUMN IF NOT EXISTS charge_raw NUMERIC(38, 0) CHECK (charge_raw IS NULL OR charge_raw >= amount_raw);
 
 CREATE TABLE IF NOT EXISTS payment_events (
     id                BIGSERIAL PRIMARY KEY,

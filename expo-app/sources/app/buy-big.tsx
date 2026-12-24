@@ -12,6 +12,7 @@ import { ethereumKey } from '@/lib/walletKeys';
 import { formatUnits } from '@/lib/eth/units';
 import {
   bigBuyAmountError,
+  bigBuyChargeRaw,
   canReopenBigBuyCheckout,
   isPendingBigBuy,
   parseBigBuyCny,
@@ -170,6 +171,14 @@ export default function BuyBigScreen() {
     () => (config ? bigBuyAmountError(amountRaw, config) : 'invalid'),
     [config, amountRaw],
   );
+  const chargeRaw = React.useMemo(() => {
+    if (!config || !amountRaw) return null;
+    try {
+      return bigBuyChargeRaw(amountRaw, config);
+    } catch {
+      return null;
+    }
+  }, [config, amountRaw]);
 
   const openCheckout = async (url: string) => {
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
@@ -331,6 +340,16 @@ export default function BuyBigScreen() {
                 {t('bigBuy.youReceive', { amount: formatUnits(bigRaw, 6, locale) })}
               </Text>
             )}
+            {!!chargeRaw && amountRaw && (
+              <Text style={s.meta} testID="buy-big-fee">
+                {t('bigBuy.fee')}: {formatUnits(chargeRaw - amountRaw, 6, locale)} CNY
+              </Text>
+            )}
+            {!!chargeRaw && (
+              <Text style={s.meta} testID="buy-big-total">
+                {t('bigBuy.total')}: {formatUnits(chargeRaw, 6, locale)} CNY
+              </Text>
+            )}
             {!!account && (
               <Text style={s.meta} testID="buy-big-account">
                 {t('bigBuy.payoutAccount', { account })}
@@ -362,6 +381,14 @@ export default function BuyBigScreen() {
                 amount: formatUnits(order.amountRaw, 6, locale),
                 big: formatUnits(order.bigAmountRaw, 6, locale),
               })}
+            </Text>
+            {order.feeRaw > 0n && (
+              <Text style={s.meta} testID="buy-big-order-fee">
+                {t('bigBuy.fee')}: {formatUnits(order.feeRaw, 6, locale)} CNY
+              </Text>
+            )}
+            <Text style={s.meta} testID="buy-big-order-total">
+              {t('bigBuy.total')}: {formatUnits(order.chargeRaw, 6, locale)} CNY
             </Text>
             <Text style={s.hash}>{order.orderId}</Text>
             {!!order.error && <Text style={s.meta}>{order.error}</Text>}

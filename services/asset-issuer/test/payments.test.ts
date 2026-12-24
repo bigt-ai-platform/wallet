@@ -42,7 +42,7 @@ class FakeStripe implements PaymentGateway {
     this.state = {
       providerIntentId: 'cs_test_1',
       status: 'requires_action',
-      amountRaw: request.amountRaw,
+      amountRaw: request.chargeRaw ?? request.amountRaw,
       currency: 'USD',
       metadata: { intentId: request.intentId, account: request.account },
     };
@@ -334,6 +334,102 @@ describe('instant payment intents', () => {
     });
     expect((second.json() as { duplicate: boolean }).duplicate).toBe(true);
     expect((await store.getReserve('usd'))?.reserveRaw).toBe(97_100_000n);
+  });
+
+  it('adds the Stripe processing fee on top of the credit and verifies the gross capture', async () => {
+    const feePayments = new PaymentService({
+      store,
+      assets: DEFAULT_ASSETS,
+      gateways: [gateway],
+      methods: [{
+        method: 'card',
+        provider: 'stripe',
+        minRaw: 5_000_000n,
+        maxRaw: 1_000_000_000n,
+        feeBps: 290,
+        providerFeeBps: 350,
+        providerFeeFixedRaw: 300_000n,
+        instant: true,
+      }],
+      instantMaxRaw: 1_000_000_000n,
+      instantAllowed: async () => true,
+      returnUrl: 'https://wallet.test/return',
+      cancelUrl: 'https://wallet.test/cancel',
+    });
+    const feeApp = buildServer({
+      store,
+      assets: DEFAULT_ASSETS,
+      payments: feePayments,
+      bankToken: 'bank-secret',
+    });
+    try {
+      const methods = await feeApp.inject({ method: 'GET', url: '/payment-methods?assetId=usd' });
+      const card = (methods.json() as {
+        methods: Array<{
+          method: string;
+          providerFeeBps: number;
+          providerFeeFixedRaw: string;
+        }>;
+      }).methods.find((entry) => entry.method === 'card');
+      expect(card).toMatchObject({
+        providerFeeBps: 350,
+        providerFeeFixedRaw: '300000',
+      });
+
+      const created = await feeApp.inject({
+        method: 'POST',
+        url: '/payment-intents',
+        payload: { assetId: 'usd', account: L1_A, amount: '100.00', method: 'card' },
+      });
+      expect(created.statusCode).toBe(200);
+      const intent = created.json() as {
+        intentId: string;
+        amountRaw: string;
+        feeRaw: string;
+        providerFeeRaw: string;
+        chargeRaw: string;
+        netRaw: string;
+      };
+      expect(intent.amountRaw).toBe(USDC(100));
+      expect(intent.feeRaw).toBe(USDC(2.9));
+      expect(intent.providerFeeRaw).toBe(USDC(3.94));
+      expect(intent.chargeRaw).toBe(USDC(103.94));
+      expect(intent.netRaw).toBe(USDC(97.1));
+      expect(gateway.state.amountRaw).toBe(103_940_000n);
+
+      // A capture of only the credit (without the fee) is not accepted.
+      gateway.state = {
+        ...gateway.state,
+        status: 'succeeded',
+        amountRaw: 100_000_000n,
+        metadata: { intentId: intent.intentId, account: L1_A },
+      };
+      const under = await feeApp.inject({
+        method: 'POST',
+        url: '/webhooks/stripe',
+        payload: { id: 'evt_under', intentId: intent.intentId },
+      });
+      expect(under.statusCode).toBe(200);
+      expect((under.json() as { ignored: boolean }).ignored).toBe(true);
+      expect((await store.getReserve('usd'))?.reserveRaw ?? 0n).toBe(0n);
+
+      gateway.state = {
+        ...gateway.state,
+        status: 'succeeded',
+        amountRaw: 103_940_000n,
+        metadata: { intentId: intent.intentId, account: L1_A },
+      };
+      const ok = await feeApp.inject({
+        method: 'POST',
+        url: '/webhooks/stripe',
+        payload: { id: 'evt_gross', intentId: intent.intentId },
+      });
+      expect(ok.statusCode).toBe(200);
+      expect((ok.json() as { credited: boolean }).credited).toBe(true);
+      expect((await store.getReserve('usd'))?.reserveRaw).toBe(97_100_000n);
+    } finally {
+      await feeApp.close();
+    }
   });
 
   it('allows a redelivery after a retryable provider failure', async () => {

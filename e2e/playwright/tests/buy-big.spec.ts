@@ -27,6 +27,8 @@ const CONFIG = {
   maxAmountRaw: '10000000000',
   minAmount: '1',
   maxAmount: '10000',
+  feeBps: 500,
+  feeFixedRaw: '2000000',
 };
 
 function order(status: string, extra: Record<string, unknown> = {}) {
@@ -42,6 +44,10 @@ function order(status: string, extra: Record<string, unknown> = {}) {
     currency: 'CNY',
     amountRaw: '100000000',
     amount: '100',
+    feeRaw: '7370000',
+    fee: '7.37',
+    chargeRaw: '107370000',
+    charge: '107.37',
     bigAmountRaw: '10000000000',
     bigAmount: '10000',
     priceRawPerBig: '10000',
@@ -117,6 +123,8 @@ test.describe('direct BIG purchase', () => {
 
     await page.getByTestId('buy-big-amount').fill('100');
     await expect(page.getByTestId('buy-big-receive')).toContainText('10,000');
+    await expect(page.getByTestId('buy-big-fee')).toContainText('7.37');
+    await expect(page.getByTestId('buy-big-total')).toContainText('107.37');
     await page.getByTestId('buy-big-submit').click();
 
     await expect(page.getByTestId('buy-big-order')).toBeVisible();

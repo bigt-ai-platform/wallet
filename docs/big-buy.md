@@ -38,6 +38,8 @@ BIG_SALE_ENABLED=1
 BIG_SALE_PRICE_CNY=0.01
 BIG_SALE_MIN_CNY=1
 BIG_SALE_MAX_CNY=10000
+BIG_SALE_FEE_BPS=500
+BIG_SALE_FEE_FIXED_CNY=2
 BIG_SALE_ASSET_ID=big-sale
 ALLOW_LIVE_L1=1
 L1_URL=https://ordereu1.bigtangle.org
@@ -47,6 +49,13 @@ L1_MINT_COMMAND=/usr/local/bin/l1-mint
 
 Notes:
 
+- The Stripe processing fee is added on top of the CNY price and paid by the
+  buyer: `charge = ceil((price + fixed) * 10000 / (10000 - BIG_SALE_FEE_BPS))`
+  (defaults 5% + CNY 2.00, covering WeChat Pay's 3% + EUR 0.25 and the 2%
+  CNY->EUR conversion). The quoted BIG amount is unchanged; Checkout charges the
+  total and the webhook verifies the gross capture against `charge_raw`. Set
+  `BIG_SALE_FEE_BPS=0` and `BIG_SALE_FEE_FIXED_CNY=0` to absorb the fee. The
+  wallet shows the fee and total charged before checkout.
 - WeChat Pay on a German Stripe account supports **CNY** (not USD), which is
   why the direct sale is priced and charged in CNY. Stripe account settings must
   have WeChat Pay active; Checkout requests explicitly set

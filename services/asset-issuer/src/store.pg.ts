@@ -191,6 +191,8 @@ interface PaymentIntentRow {
   method: PaymentIntentRecord['method'];
   amount_raw: string;
   fee_raw: string;
+  provider_fee_raw: string;
+  charge_raw: string | null;
   net_raw: string;
   currency: 'USD';
   status: PaymentIntentRecord['status'];
@@ -216,6 +218,8 @@ function toPaymentIntent(row: PaymentIntentRow): PaymentIntentRecord {
     method: row.method,
     amountRaw: row.amount_raw,
     feeRaw: row.fee_raw,
+    providerFeeRaw: row.provider_fee_raw ?? '0',
+    chargeRaw: row.charge_raw ?? row.amount_raw,
     netRaw: row.net_raw,
     currency: row.currency,
     status: row.status,
@@ -240,6 +244,8 @@ interface BigSaleRow {
   method: BigSaleRecord['method'];
   currency: 'CNY';
   amount_raw: string;
+  fee_raw: string;
+  charge_raw: string | null;
   big_amount_raw: string;
   price_raw_per_big: string;
   status: BigSaleRecord['status'];
@@ -262,6 +268,8 @@ function toBigSale(row: BigSaleRow): BigSaleRecord {
     method: row.method,
     currency: row.currency,
     amountRaw: row.amount_raw,
+    feeRaw: row.fee_raw ?? '0',
+    chargeRaw: row.charge_raw ?? row.amount_raw,
     bigAmountRaw: row.big_amount_raw,
     priceRawPerBig: row.price_raw_per_big,
     status: row.status,
@@ -982,17 +990,19 @@ export class PgStore implements Store {
     }
     const inserted = await this.pool.query<PaymentIntentRow>(
       `INSERT INTO payment_intents
-         (id, account, asset_id, provider, method, amount_raw, fee_raw, net_raw,
-          currency, status, provider_intent_id, provider_charge_id, checkout_url,
+         (id, account, asset_id, provider, method, amount_raw, fee_raw,
+          provider_fee_raw, charge_raw, net_raw, currency, status,
+          provider_intent_id, provider_charge_id, checkout_url,
           idempotency_key, instant, metadata, operation_id, created_at, updated_at,
           expires_at, error)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        ON CONFLICT (id) DO NOTHING
        RETURNING *`,
       [
         record.id, record.account, record.assetId, record.provider, record.method,
-        record.amountRaw, record.feeRaw, record.netRaw, record.currency, record.status,
-        record.providerIntentId ?? null, record.providerChargeId ?? null,
+        record.amountRaw, record.feeRaw, record.providerFeeRaw ?? '0',
+        record.chargeRaw ?? record.amountRaw, record.netRaw, record.currency,
+        record.status, record.providerIntentId ?? null, record.providerChargeId ?? null,
         record.checkoutUrl ?? null, record.idempotencyKey ?? null, record.instant,
         JSON.stringify(record.metadata ?? {}), record.operationId ?? null,
         record.createdAt, record.updatedAt, record.expiresAt ?? null, record.error ?? null,
@@ -1179,16 +1189,18 @@ export class PgStore implements Store {
     }
     const inserted = await this.pool.query<BigSaleRow>(
       `INSERT INTO big_sales
-         (id, account, provider, method, currency, amount_raw, big_amount_raw,
-          price_raw_per_big, status, provider_intent_id, provider_charge_id,
+         (id, account, provider, method, currency, amount_raw, fee_raw,
+          charge_raw, big_amount_raw, price_raw_per_big, status,
+          provider_intent_id, provider_charge_id,
           checkout_url, idempotency_key, operation_id, created_at, updated_at,
           expires_at, error)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
        ON CONFLICT DO NOTHING
        RETURNING *`,
       [
         record.id, record.account, record.provider, record.method, record.currency,
-        record.amountRaw, record.bigAmountRaw, record.priceRawPerBig, record.status,
+        record.amountRaw, record.feeRaw ?? '0', record.chargeRaw ?? record.amountRaw,
+        record.bigAmountRaw, record.priceRawPerBig, record.status,
         record.providerIntentId ?? null, record.providerChargeId ?? null,
         record.checkoutUrl ?? null, record.idempotencyKey ?? null,
         record.operationId ?? null, record.createdAt, record.updatedAt,

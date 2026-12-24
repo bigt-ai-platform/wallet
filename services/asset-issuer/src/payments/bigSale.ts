@@ -13,7 +13,7 @@
 import type { AssetConfig } from '../config.js';
 import { formatAmount, type Operation } from '../domain.js';
 import type { Store } from '../store.js';
-import { formatCny6, parseCny6 } from './amount.js';
+import { formatCny6, grossUpChargeRaw, parseCny6 } from './amount.js';
 import { PaymentError } from './service.js';
 import type {
   BigSaleConfigView,
@@ -33,6 +33,9 @@ export interface BigSaleConfig {
   /** CNY 6-decimal raw; must be a whole number of fen (2 decimals). */
   minAmountRaw: bigint;
   maxAmountRaw: bigint;
+  /** Stripe processing fee grossed up and added on top, paid by the buyer. */
+  feeBps: number;
+  feeFixedRaw: bigint;
   returnUrl: string;
   cancelUrl: string;
 }
@@ -40,8 +43,23 @@ export interface BigSaleConfig {
 const DEFAULT_PRICE_CNY = '0.01';
 const DEFAULT_MIN_CNY = '1';
 const DEFAULT_MAX_CNY = '10000';
+// Covers Stripe's WeChat Pay EUR fee (3% + EUR 0.25) plus the 2% CNY->EUR
+// conversion, expressed in CNY: 5% + CNY 2.00. Override with BIG_SALE_FEE_BPS /
+// BIG_SALE_FEE_FIXED_CNY (0/0 absorbs the fee).
+const DEFAULT_FEE_BPS = 500;
+const DEFAULT_FEE_FIXED_CNY = '2';
 const DEFAULT_RETURN_URL = 'https://wallet.bigt.ai/buy-big?status=return';
 const DEFAULT_CANCEL_URL = 'https://wallet.bigt.ai/buy-big?status=cancel';
+
+function feeBpsEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = (env[name] ?? String(fallback)).trim();
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 10_000) {
+    throw new Error(`${name} must be an integer between 0 and 10000`);
+  }
+  if (value === 10_000) throw new Error(`${name} must be less than 10000`);
+  return value;
+}
 
 function cny6Env(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint {
   const raw = (env[name] ?? fallback).trim();
@@ -50,6 +68,17 @@ function cny6Env(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint
   } catch {
     throw new Error(`${name} must be a positive CNY decimal with at most 6 decimals`);
   }
+}
+
+/** Like `cny6Env` but allows 0 (a disabled fixed fee). */
+function nonNegativeCny6Env(env: NodeJS.ProcessEnv, name: string, fallback: string): bigint {
+  const raw = (env[name] ?? fallback).trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(raw)) {
+    throw new Error(`${name} must be a non-negative CNY decimal with at most 6 decimals`);
+  }
+  const [whole, fraction = ''] = raw.split('.');
+  const padded = `${fraction}${'0'.repeat(6 - fraction.length)}`;
+  return BigInt(whole) * 1_000_000n + BigInt(padded || '0');
 }
 
 /** Parse the direct-sale env config. Invalid values fail startup, never guess. */
@@ -71,12 +100,19 @@ export function bigSaleConfigFromEnv(env: NodeJS.ProcessEnv): BigSaleConfig {
   if (minAmountRaw > maxAmountRaw) {
     throw new Error('BIG_SALE_MIN_CNY must not exceed BIG_SALE_MAX_CNY');
   }
+  const feeBps = feeBpsEnv(env, 'BIG_SALE_FEE_BPS', DEFAULT_FEE_BPS);
+  const feeFixedRaw = nonNegativeCny6Env(env, 'BIG_SALE_FEE_FIXED_CNY', DEFAULT_FEE_FIXED_CNY);
+  if (feeFixedRaw % 10_000n !== 0n) {
+    throw new Error('BIG_SALE_FEE_FIXED_CNY must have at most 2 decimal places (fen)');
+  }
   return {
     enabled: rawEnabled === '1',
     assetId,
     priceRawPerBig,
     minAmountRaw,
     maxAmountRaw,
+    feeBps,
+    feeFixedRaw,
     returnUrl: (env.BIG_SALE_RETURN_URL ?? DEFAULT_RETURN_URL).trim() || DEFAULT_RETURN_URL,
     cancelUrl: (env.BIG_SALE_CANCEL_URL ?? DEFAULT_CANCEL_URL).trim() || DEFAULT_CANCEL_URL,
   };
@@ -195,6 +231,8 @@ export class BigSaleService {
       maxAmountRaw: config.maxAmountRaw.toString(),
       minAmount: formatCny6(config.minAmountRaw),
       maxAmount: formatCny6(config.maxAmountRaw),
+      feeBps: config.feeBps,
+      feeFixedRaw: config.feeFixedRaw.toString(),
       ...(reason ? { reason } : {}),
     };
   }
@@ -223,6 +261,10 @@ export class BigSaleService {
       currency: record.currency,
       amountRaw: record.amountRaw,
       amount: formatCny6(BigInt(record.amountRaw)),
+      feeRaw: record.feeRaw ?? '0',
+      fee: formatCny6(BigInt(record.feeRaw ?? '0')),
+      chargeRaw: record.chargeRaw ?? record.amountRaw,
+      charge: formatCny6(BigInt(record.chargeRaw ?? record.amountRaw)),
       bigAmountRaw: record.bigAmountRaw,
       bigAmount: formatAmount(record.bigAmountRaw, 6),
       priceRawPerBig: record.priceRawPerBig,
@@ -263,6 +305,12 @@ export class BigSaleService {
     } catch (error) {
       throw new PaymentError(400, error instanceof Error ? error.message : String(error));
     }
+    const providerFeeRaw = grossUpChargeRaw(
+      quote.amountRaw,
+      config.feeBps,
+      config.feeFixedRaw,
+    ) - quote.amountRaw;
+    const chargeRaw = quote.amountRaw + providerFeeRaw;
     const now = this.now();
     const record: BigSaleRecord = {
       id: this.newId(),
@@ -271,6 +319,8 @@ export class BigSaleService {
       method: 'wechat_pay',
       currency: 'CNY',
       amountRaw: quote.amountRaw.toString(),
+      feeRaw: providerFeeRaw.toString(),
+      chargeRaw: chargeRaw.toString(),
       bigAmountRaw: quote.bigAmountRaw.toString(),
       priceRawPerBig: quote.priceRawPerBig.toString(),
       status: 'created',
@@ -286,7 +336,8 @@ export class BigSaleService {
         account,
         assetId: config.assetId,
         amountRaw: quote.amountRaw,
-        feeRaw: 0n,
+        chargeRaw,
+        feeRaw: providerFeeRaw,
         netRaw: quote.amountRaw,
         currency: 'CNY',
         method: 'wechat_pay',
@@ -383,7 +434,7 @@ export class BigSaleService {
       const verdict = await gateway.verifyCapture(providerIntentId, {
         intentId: sale.id,
         account: sale.account,
-        amountRaw: BigInt(sale.amountRaw),
+        amountRaw: BigInt(sale.chargeRaw ?? sale.amountRaw),
         currency: 'CNY',
       });
       if (!verdict.ok) {
@@ -430,7 +481,7 @@ export class BigSaleService {
     const verdict = await gateway.verifyCapture(sale.providerIntentId, {
       intentId: sale.id,
       account: sale.account,
-      amountRaw: BigInt(sale.amountRaw),
+      amountRaw: BigInt(sale.chargeRaw ?? sale.amountRaw),
       currency: 'CNY',
     });
     if (!verdict.ok) throw new PaymentError(409, verdict.reason, verdict.retryable === true);

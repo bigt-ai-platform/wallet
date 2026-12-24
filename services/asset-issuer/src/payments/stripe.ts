@@ -195,7 +195,9 @@ export class StripeGateway implements PaymentGateway {
   ) {}
 
   async createIntent(request: CreatePaymentIntent): Promise<CreatedPaymentIntent> {
-    const cents = rawToCents(request.amountRaw);
+    const cents = rawToCents(request.chargeRaw);
+    const baseCents = rawToCents(request.amountRaw);
+    const providerFeeCents = cents - baseCents;
     const currency = request.currency.toLowerCase();
     const params: Record<string, string | number | undefined> = {
       mode: 'payment',
@@ -219,9 +221,19 @@ export class StripeGateway implements PaymentGateway {
         : {}),
       'line_items[0][quantity]': 1,
       'line_items[0][price_data][currency]': currency,
-      'line_items[0][price_data][unit_amount]': cents.toString(),
+      'line_items[0][price_data][unit_amount]': baseCents.toString(),
       'line_items[0][price_data][product_data][name]':
         request.productName ?? `${request.currency} deposit ${request.intentId}`,
+      ...(providerFeeCents > 0
+        // Added on top of the deposit/price so the customer sees the Stripe
+        // fee as its own line; the total still equals `chargeRaw`.
+        ? {
+          'line_items[1][quantity]': 1,
+          'line_items[1][price_data][currency]': currency,
+          'line_items[1][price_data][unit_amount]': providerFeeCents.toString(),
+          'line_items[1][price_data][product_data][name]': 'Stripe processing fee',
+        }
+        : {}),
       'payment_intent_data[metadata][intentId]': request.intentId,
       'payment_intent_data[metadata][account]': request.account,
       'payment_intent_data[metadata][assetId]': request.assetId,

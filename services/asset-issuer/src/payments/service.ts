@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto';
 import type { AssetConfig } from '../config.js';
 import type { Operation } from '../domain.js';
 import type { Store } from '../store.js';
-import { feeFromBps, parseUsd6, rawToCents } from './amount.js';
+import { feeFromBps, grossUpChargeRaw, parseUsd6, rawToCents } from './amount.js';
 import type {
   DepositIntentRecord,
   PaymentGateway,
@@ -48,6 +48,9 @@ export interface PaymentMethodView {
   minRaw: string;
   maxRaw: string;
   feeBps: number;
+  /** Provider fee surcharge added on top of the deposit amount. */
+  providerFeeBps: number;
+  providerFeeFixedRaw: string;
 }
 
 export interface BigSaleWebhookHandler {
@@ -69,6 +72,8 @@ export interface PaymentServiceOptions {
     minRaw: bigint;
     maxRaw: bigint;
     feeBps: number;
+    providerFeeBps?: number;
+    providerFeeFixedRaw?: bigint;
     instant: boolean;
   }>;
   instantMaxRaw: bigint;
@@ -304,6 +309,15 @@ export class PaymentService {
     const feeRaw = feeFromBps(amountRaw, config.feeBps);
     const netRaw = amountRaw - feeRaw;
     if (netRaw <= 0n) throw new PaymentError(400, 'fee leaves no amount to mint');
+    // The provider (Stripe) processing fee is grossed up and added on top of
+    // the credit amount, so the customer pays it and the issuer still receives
+    // the full `amountRaw` from the provider.
+    const providerFeeRaw = grossUpChargeRaw(
+      amountRaw,
+      config.providerFeeBps ?? 0,
+      config.providerFeeFixedRaw ?? 0n,
+    ) - amountRaw;
+    const chargeRaw = amountRaw + providerFeeRaw;
 
     // Fail closed: without a KYC/risk hook a captured payment stays
     // `processing` and an operator confirms settlement before the ledger mints.
@@ -322,6 +336,8 @@ export class PaymentService {
       method: config.method,
       amountRaw: amountRaw.toString(),
       feeRaw: feeRaw.toString(),
+      providerFeeRaw: providerFeeRaw.toString(),
+      chargeRaw: chargeRaw.toString(),
       netRaw: netRaw.toString(),
       currency: 'USD',
       status: 'created',
@@ -342,6 +358,7 @@ export class PaymentService {
         account,
         assetId: asset.assetId,
         amountRaw,
+        chargeRaw,
         feeRaw,
         netRaw,
         currency: 'USD',
@@ -475,7 +492,7 @@ export class PaymentService {
       const verdict = await gateway.verifyCapture(providerIntentId, {
         intentId: intent.id,
         account: intent.account,
-        amountRaw: BigInt(intent.amountRaw),
+        amountRaw: BigInt(intent.chargeRaw ?? intent.amountRaw),
         currency: 'USD',
       });
       if (!verdict.ok) {
@@ -542,7 +559,7 @@ export class PaymentService {
     const verdict = await gateway.verifyCapture(intent.providerIntentId, {
       intentId: intent.id,
       account: intent.account,
-      amountRaw: BigInt(intent.amountRaw),
+      amountRaw: BigInt(intent.chargeRaw ?? intent.amountRaw),
       currency: 'USD',
     });
     if (!verdict.ok) throw new PaymentError(409, verdict.reason, verdict.retryable === true);
@@ -599,6 +616,8 @@ export class PaymentService {
         minRaw: (this.options.bankMinRaw ?? 5_000_000n).toString(),
         maxRaw: (this.options.bankMaxRaw ?? 1_000_000_000n).toString(),
         feeBps: 0,
+        providerFeeBps: 0,
+        providerFeeFixedRaw: '0',
       });
     }
     for (const config of this.options.methods) {
@@ -610,6 +629,8 @@ export class PaymentService {
         minRaw: config.minRaw.toString(),
         maxRaw: config.maxRaw.toString(),
         feeBps: config.feeBps,
+        providerFeeBps: config.providerFeeBps ?? 0,
+        providerFeeFixedRaw: (config.providerFeeFixedRaw ?? 0n).toString(),
       });
     }
     return methods;

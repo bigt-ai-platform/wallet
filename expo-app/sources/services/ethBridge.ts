@@ -414,6 +414,9 @@ export interface DepositMethod {
   minRaw: string;
   maxRaw: string;
   feeBps: number;
+  /** Provider (Stripe) fee gross-up added on top and paid by the customer. */
+  providerFeeBps: number;
+  providerFeeFixedRaw: string;
 }
 
 export interface DepositIntent {
@@ -442,6 +445,10 @@ export interface PaymentIntent {
   method: 'card' | 'google_pay' | 'apple_pay' | 'stripe';
   amountRaw: string;
   feeRaw: string;
+  /** Provider (Stripe) processing fee added on top and paid by the customer. */
+  providerFeeRaw?: string;
+  /** Total charged by the provider (amountRaw + providerFeeRaw). */
+  chargeRaw?: string;
   netRaw: string;
   currency: 'USD';
   status: PaymentIntentStatus;
@@ -495,6 +502,18 @@ export async function getDepositMethods(assetId: string, account: string): Promi
     if (!['bank', 'stripe'].includes(provider)) continue;
     if (typeof item.minRaw !== 'string' || typeof item.maxRaw !== 'string') continue;
     if (typeof item.feeBps !== 'number' || !Number.isSafeInteger(item.feeBps)) continue;
+    const providerFeeBps =
+      typeof item.providerFeeBps === 'number' &&
+      Number.isSafeInteger(item.providerFeeBps) &&
+      item.providerFeeBps >= 0 &&
+      item.providerFeeBps < 10_000
+        ? item.providerFeeBps
+        : 0;
+    const providerFeeFixedRaw =
+      typeof item.providerFeeFixedRaw === 'string' &&
+      /^\d+$/.test(item.providerFeeFixedRaw)
+        ? item.providerFeeFixedRaw
+        : '0';
     out.push({
       method: method as DepositMethod['method'],
       provider: provider as DepositMethod['provider'],
@@ -502,6 +521,8 @@ export async function getDepositMethods(assetId: string, account: string): Promi
       minRaw: item.minRaw,
       maxRaw: item.maxRaw,
       feeBps: item.feeBps,
+      providerFeeBps,
+      providerFeeFixedRaw,
     });
   }
   return out;

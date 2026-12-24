@@ -318,15 +318,32 @@ operator calls `POST /payment-intents/:id/settle`; the demo-only
 
 ### 6.3 Fees
 
-Store and display three amounts:
+Store and display four amounts:
 
-- `amount_raw` — total charged to the card/PayPal.
-- `fee_raw` — provider + platform fee.
+- `amount_raw` — credit value before the Stripe processing fee.
+- `fee_raw` — platform fee, deducted from `amount_raw`.
+- `provider_fee_raw` — Stripe's processing fee, grossed up and **added on top**
+  and paid by the customer. `charge_raw = amount_raw + provider_fee_raw` is the
+  total charged by Stripe (legacy rows have no provider fee, so `charge_raw =
+  amount_raw`).
 - `net_raw` — `amount_raw - fee_raw`, the USD-X minted.
 
-Example: user pays $100.00, fee $3.20, receives 96.80 USD-X. The wallet must show
-the exact USD-X amount before checkout. Do not mint the gross amount unless the
-fee is charged separately.
+The provider fee is grossed up so the issuer still receives the full
+`amount_raw` after Stripe deducts its fee:
+
+```
+provider_fee_raw = ceil((amount_raw_cents + fixed_cents) * 10000 / (10000 - bps)) - amount_raw_cents
+```
+
+Configured by `PAYMENT_PROVIDER_FEE_BPS_<METHOD>` (defaults 350 for cards/wallets,
+500 for generic Stripe) and `PAYMENT_PROVIDER_FEE_FIXED_RAW` (default 300000 =
+$0.30); set both to 0 to absorb the fee. Defaults cover Stripe's EUR processing
+fee plus 2% USD->EUR conversion. Example: $100.00 credit, 3.5% + $0.30 ->
+Stripe charges $103.94, the platform fee is $2.90, and the user receives
+97.10 USD-X; the issuer nets $100.00 after Stripe's fee. The wallet previews the
+platform fee, Stripe fee, total charged and net from `/payment-methods`, and the
+webhook verifies the captured amount against `charge_raw`. Do not mint the gross
+amount.
 
 ### 6.4 Refunds and chargebacks
 
@@ -736,10 +753,10 @@ it.
 GET /payment-methods?assetId=usd&account=<l1>
 -> {
   "methods": [
-    { "method": "bank",       "instant": false, "min": "20",   "max": "100000", "feeBps": 0 },
-    { "method": "card",       "instant": true,  "min": "5",    "max": "1000",   "feeBps": 290 },
-    { "method": "google_pay", "instant": true,  "min": "5",    "max": "1000",   "feeBps": 290 },
-    { "method": "paypal",     "instant": true,  "min": "5",    "max": "1000",   "feeBps": 350 }
+    { "method": "bank",       "instant": false, "min": "20",   "max": "100000", "feeBps": 0,   "providerFeeBps": 0,   "providerFeeFixedRaw": "0" },
+    { "method": "card",       "instant": true,  "min": "5",    "max": "1000",   "feeBps": 290, "providerFeeBps": 350, "providerFeeFixedRaw": "300000" },
+    { "method": "google_pay", "instant": true,  "min": "5",    "max": "1000",   "feeBps": 290, "providerFeeBps": 350, "providerFeeFixedRaw": "300000" },
+    { "method": "stripe",     "instant": true,  "min": "5",    "max": "1000",   "feeBps": 290, "providerFeeBps": 500, "providerFeeFixedRaw": "300000" }
   ],
   "kyc": { "status": "verified", "instantLimitRaw": "500000000" }
 }

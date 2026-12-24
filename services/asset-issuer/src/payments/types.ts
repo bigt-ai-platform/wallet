@@ -37,10 +37,14 @@ export interface PaymentIntentRecord {
   assetId: string;
   provider: PaymentProviderId;
   method: PaymentMethod;
-  /** Total charged to the provider (USD, 6 dp). */
+  /** Credit value before fees (USD, 6 dp). Platform fee applies to it; the provider fee is added on top. */
   amountRaw: string;
-  /** Provider + platform fee (USD, 6 dp). */
+  /** Platform fee (USD, 6 dp), deducted from `amountRaw`. */
   feeRaw: string;
+  /** Payment-provider (Stripe) processing fee added on top and paid by the customer (USD, 6 dp). Absent/0 on legacy rows. */
+  providerFeeRaw?: string;
+  /** Total charged by the provider: `amountRaw + providerFeeRaw` (USD, 6 dp). Absent on legacy rows (= amountRaw). */
+  chargeRaw?: string;
   /** `amountRaw - feeRaw`, the USD-X minted. */
   netRaw: string;
   currency: 'USD';
@@ -101,7 +105,10 @@ export interface CreatePaymentIntent {
   intentId: string;
   account: string;
   assetId: string;
+  /** Credit value before the provider fee. */
   amountRaw: bigint;
+  /** Total charged to the customer: amountRaw + providerFeeRaw. */
+  chargeRaw: bigint;
   feeRaw: bigint;
   netRaw: bigint;
   currency: PaymentCurrency;
@@ -181,6 +188,10 @@ export interface PaymentIntentView {
   method: PaymentMethod;
   amountRaw: string;
   feeRaw: string;
+  /** Payment-provider processing fee added on top and paid by the customer. */
+  providerFeeRaw: string;
+  /** Total charged by the provider (amountRaw + providerFeeRaw). */
+  chargeRaw: string;
   netRaw: string;
   currency: 'USD';
   status: PaymentIntentStatus;
@@ -228,8 +239,12 @@ export interface BigSaleRecord {
   provider: PaymentProviderId;
   method: Extract<PaymentMethod, 'wechat_pay'>;
   currency: 'CNY';
-  /** CNY 6-decimal raw charged to the buyer. */
+  /** CNY 6-decimal raw credit value (what buys BIG; before the provider fee). */
   amountRaw: string;
+  /** CNY 6-decimal payment-provider fee added on top and paid by the buyer. Absent/0 on legacy rows. */
+  feeRaw?: string;
+  /** CNY 6-decimal total charged by the provider (amountRaw + feeRaw). Absent on legacy rows (= amountRaw). */
+  chargeRaw?: string;
   /** BIG 6-decimal raw delivered after capture. */
   bigAmountRaw: string;
   /** Snapshot of the CNY-per-BIG price (6-decimal raw per whole BIG). */
@@ -262,6 +277,12 @@ export interface BigSaleView {
   currency: 'CNY';
   amountRaw: string;
   amount: string;
+  /** CNY 6-decimal payment-provider fee added on top. */
+  feeRaw: string;
+  fee: string;
+  /** CNY 6-decimal total charged by the provider (amountRaw + feeRaw). */
+  chargeRaw: string;
+  charge: string;
   bigAmountRaw: string;
   bigAmount: string;
   priceRawPerBig: string;
@@ -292,6 +313,9 @@ export interface BigSaleConfigView {
   maxAmountRaw: string;
   minAmount: string;
   maxAmount: string;
+  /** Provider fee surcharge preview (charge = ceil((base+fixed)*10000/(10000-bps))). */
+  feeBps: number;
+  feeFixedRaw: string;
   reason?: string;
 }
 
@@ -304,6 +328,8 @@ export function paymentIntentView(record: PaymentIntentRecord): PaymentIntentVie
     method: record.method,
     amountRaw: record.amountRaw,
     feeRaw: record.feeRaw,
+    providerFeeRaw: record.providerFeeRaw ?? '0',
+    chargeRaw: record.chargeRaw ?? record.amountRaw,
     netRaw: record.netRaw,
     currency: record.currency,
     status: record.status,

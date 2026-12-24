@@ -5,6 +5,8 @@
  * payout is validated here before the UI offers the action.
  */
 
+import { grossUpChargeRaw } from './paymentFees';
+
 export type BigBuyStatus =
   | 'created'
   | 'requires_action'
@@ -24,6 +26,9 @@ export interface BigBuyConfig {
   priceRawPerBig: bigint;
   minRaw: bigint;
   maxRaw: bigint;
+  /** Stripe processing fee gross-up added on top and paid by the buyer. */
+  feeBps: number;
+  feeFixedRaw: bigint;
   reason?: string;
 }
 
@@ -32,8 +37,12 @@ export interface BigBuyOrder {
   account: string;
   assetId: string;
   status: BigBuyStatus;
-  /** CNY 6-decimal raw charged. */
+  /** CNY 6-decimal raw price of the BIG (before the provider fee). */
   amountRaw: bigint;
+  /** CNY 6-decimal provider fee added on top. */
+  feeRaw: bigint;
+  /** CNY 6-decimal total charged by Stripe (amountRaw + feeRaw). */
+  chargeRaw: bigint;
   /** BIG 6-decimal raw delivered. */
   bigAmountRaw: bigint;
   priceRawPerBig: bigint;
@@ -96,6 +105,17 @@ export function normalizeBigBuyConfig(raw: unknown): BigBuyConfig | null {
   const minRaw = positiveBigInt(body.minAmountRaw);
   const maxRaw = positiveBigInt(body.maxAmountRaw);
   if (priceRawPerBig === null || minRaw === null || maxRaw === null || minRaw > maxRaw) return null;
+  const feeBps = body.feeBps === undefined ? 0 : body.feeBps;
+  const feeFixedRaw = body.feeFixedRaw === undefined ? 0n : nonNegativeBigInt(body.feeFixedRaw);
+  if (
+    typeof feeBps !== 'number' ||
+    !Number.isSafeInteger(feeBps) ||
+    feeBps < 0 ||
+    feeBps >= 10_000 ||
+    feeFixedRaw === null
+  ) {
+    return null;
+  }
   const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
   return {
     enabled: body.enabled,
@@ -104,6 +124,8 @@ export function normalizeBigBuyConfig(raw: unknown): BigBuyConfig | null {
     priceRawPerBig,
     minRaw,
     maxRaw,
+    feeBps,
+    feeFixedRaw,
     ...(reason ? { reason } : {}),
   };
 }
@@ -121,7 +143,10 @@ export function normalizeBigBuyOrder(raw: unknown): BigBuyOrder | null {
   const amountRaw = positiveBigInt(body.amountRaw);
   const bigAmountRaw = positiveBigInt(body.bigAmountRaw);
   const priceRawPerBig = positiveBigInt(body.priceRawPerBig);
+  const feeRaw = body.feeRaw === undefined ? 0n : nonNegativeBigInt(body.feeRaw);
+  const chargeRaw = body.chargeRaw === undefined ? amountRaw : nonNegativeBigInt(body.chargeRaw);
   if (amountRaw === null || bigAmountRaw === null || priceRawPerBig === null) return null;
+  if (feeRaw === null || chargeRaw === null) return null;
   if (typeof body.createdAt !== 'string' || typeof body.updatedAt !== 'string') return null;
   const optionalString = (value: unknown): string | undefined =>
     typeof value === 'string' && value.trim() ? value.trim() : undefined;
@@ -137,6 +162,8 @@ export function normalizeBigBuyOrder(raw: unknown): BigBuyOrder | null {
     assetId: body.assetId.trim(),
     status: body.status,
     amountRaw,
+    feeRaw,
+    chargeRaw,
     bigAmountRaw,
     priceRawPerBig,
     ...(checkoutUrl ? { checkoutUrl } : {}),
@@ -165,6 +192,16 @@ export function parseBigBuyCny(value: string): bigint | null {
   const [whole, fraction = ''] = text.split('.');
   const raw = BigInt(whole) * 1_000_000n + BigInt(fraction.padEnd(6, '0'));
   return raw > 0n ? raw : null;
+}
+
+/** Total CNY raw charged (price + grossed-up provider fee). */
+export function bigBuyChargeRaw(amountRaw: bigint, config: BigBuyConfig): bigint {
+  return grossUpChargeRaw(amountRaw, config.feeBps, config.feeFixedRaw);
+}
+
+/** Provider fee added on top of the CNY price. */
+export function bigBuyFeeRaw(amountRaw: bigint, config: BigBuyConfig): bigint {
+  return bigBuyChargeRaw(amountRaw, config) - amountRaw;
 }
 
 /** BIG raw to deliver for a CNY raw amount (floored to 6 decimals). */

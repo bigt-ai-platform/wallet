@@ -10,6 +10,7 @@ import { StyleSheet } from 'react-native-unistyles';
 import { useWallet } from '@/state/wallet';
 import { MONO_FONT } from '@/constants/fonts';
 import { USD, formatExternalAmount, parseExternalAmount } from '@/lib/externalAssets';
+import { grossUpChargeRaw } from '@/lib/paymentFees';
 import {
   createDepositIntent,
   createPaymentIntent,
@@ -150,7 +151,17 @@ export default function UsdDepositScreen() {
   const preview = React.useMemo(() => {
     if (!selected || !amountRaw) return null;
     const fee = (amountRaw * BigInt(selected.feeBps)) / 10_000n;
-    return { fee, net: amountRaw - fee };
+    let charge: bigint;
+    try {
+      charge = grossUpChargeRaw(
+        amountRaw,
+        selected.providerFeeBps,
+        BigInt(selected.providerFeeFixedRaw),
+      );
+    } catch {
+      return null;
+    }
+    return { fee, providerFee: charge - amountRaw, charge, net: amountRaw - fee };
   }, [selected, amountRaw]);
 
   const openCheckout = async (url: string) => {
@@ -265,6 +276,8 @@ export default function UsdDepositScreen() {
           {!!preview && selected && selected.method !== 'bank' && (
             <View style={s.preview}>
               <Text style={s.meta}>{t('extAsset.fee')}: {formatExternalAmount(preview.fee, USD, locale)} USD</Text>
+              <Text style={s.meta} testID="usd-provider-fee">{t('extAsset.providerFee')}: {formatExternalAmount(preview.providerFee, USD, locale)} USD</Text>
+              <Text style={s.meta} testID="usd-charge-total">{t('extAsset.total')}: {formatExternalAmount(preview.charge, USD, locale)} USD</Text>
               <Text style={s.previewNet}>{t('extAsset.net')}: {formatExternalAmount(preview.net, USD, locale)} USD</Text>
             </View>
           )}
@@ -306,6 +319,8 @@ export default function UsdDepositScreen() {
                   : t('extAsset.waiting')}
             </Text>
             <Text style={s.meta}>{t('extAsset.fee')}: {formatExternalAmount(intent.feeRaw, USD, locale)} USD</Text>
+            <Text style={s.meta} testID="usd-intent-provider-fee">{t('extAsset.providerFee')}: {formatExternalAmount(intent.providerFeeRaw ?? '0', USD, locale)} USD</Text>
+            <Text style={s.meta} testID="usd-intent-total">{t('extAsset.total')}: {formatExternalAmount(intent.chargeRaw ?? intent.amountRaw, USD, locale)} USD</Text>
             <Text style={s.previewNet}>{t('extAsset.net')}: {formatExternalAmount(intent.netRaw, USD, locale)} USD</Text>
             {!!intent.checkoutUrl && PENDING.includes(intent.status) && (
               <TouchableOpacity style={s.btn} onPress={() => void openCheckout(intent.checkoutUrl as string)} testID="usd-reopen">

@@ -640,6 +640,8 @@ async function main() {
     method: 'card',
     amountRaw: '100000000',
     feeRaw: '2900000',
+    providerFeeRaw: '3940000',
+    chargeRaw: '103940000',
     netRaw: '97100000',
     currency: 'USD',
     status: 'created',
@@ -654,6 +656,28 @@ async function main() {
   });
   check('payment intent client key is idempotent',
     payment.created && !replayPayment.created && replayPayment.record.id === 'smoke_pay_1');
+  const storedPayment = await store.getPaymentIntent('smoke_pay_1');
+  check('payment intent provider fee and gross charge round-trip',
+    storedPayment?.providerFeeRaw === '3940000' && storedPayment?.chargeRaw === '103940000');
+
+  const bigSale = await store.createBigSale({
+    id: 'smoke_big_1',
+    account: 'w1',
+    provider: 'stripe',
+    method: 'wechat_pay',
+    currency: 'CNY',
+    amountRaw: '100000000',
+    feeRaw: '7370000',
+    chargeRaw: '107370000',
+    bigAmountRaw: '10000000000',
+    priceRawPerBig: '10000',
+    status: 'created',
+    createdAt: now(),
+    updatedAt: now(),
+  });
+  const storedSale = await store.getBigSale('smoke_big_1');
+  check('big sale provider fee and gross charge round-trip',
+    bigSale.created && storedSale?.feeRaw === '7370000' && storedSale?.chargeRaw === '107370000');
 
   const paymentOp = {
     ...op,

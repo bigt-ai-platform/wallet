@@ -25,7 +25,21 @@ describe('Stripe gateway', () => {
     expect(config.methods.map((entry) => entry.method)).toEqual([
       'card', 'google_pay', 'apple_pay', 'stripe',
     ]);
-    expect(config.methods.find((entry) => entry.method === 'stripe')?.provider).toBe('stripe');
+    const stripe = config.methods.find((entry) => entry.method === 'stripe');
+    expect(stripe?.provider).toBe('stripe');
+    expect(stripe).toMatchObject({ providerFeeBps: 500, providerFeeFixedRaw: 300_000n });
+    expect(config.methods.find((entry) => entry.method === 'card'))
+      .toMatchObject({ providerFeeBps: 350, providerFeeFixedRaw: 300_000n });
+
+    const custom = paymentsConfigFromEnv({
+      PAYMENTS_LIVE: '1',
+      STRIPE_SECRET_KEY: 'sk_test',
+      STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      PAYMENT_PROVIDER_FEE_BPS_CARD: '0',
+      PAYMENT_PROVIDER_FEE_FIXED_RAW: '0',
+    });
+    expect(custom.methods.find((entry) => entry.method === 'card'))
+      .toMatchObject({ providerFeeBps: 0, providerFeeFixedRaw: 0n });
   });
 
   it('creates a hosted Checkout Session in cents with the issuer intent metadata', async () => {
@@ -42,6 +56,7 @@ describe('Stripe gateway', () => {
       account: 'acct_1',
       assetId: 'usd',
       amountRaw: 100_000_000n,
+      chargeRaw: 103_940_000n,
       feeRaw: 2_900_000n,
       netRaw: 97_100_000n,
       currency: 'USD',
@@ -56,7 +71,9 @@ describe('Stripe gateway', () => {
     });
     const body = String(captured?.init?.body ?? '');
     expect(captured?.url).toContain('/v1/checkout/sessions');
-    expect(body).toContain('unit_amount%5D=10000');
+    expect(body).toContain('line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=10000');
+    expect(body).toContain('line_items%5B1%5D%5Bprice_data%5D%5Bunit_amount%5D=394');
+    expect(body).toContain('line_items%5B1%5D%5Bprice_data%5D%5Bproduct_data%5D%5Bname%5D=Stripe+processing+fee');
     expect(body).toContain('client_reference_id=pi_local_1');
     expect(body).toContain('metadata%5BintentId%5D=pi_local_1');
   });
@@ -75,7 +92,8 @@ describe('Stripe gateway', () => {
       account: 'acct_1',
       assetId: 'big-sale',
       amountRaw: 100_000_000n, // 100 CNY = 10,000 fen
-      feeRaw: 0n,
+      chargeRaw: 105_000_000n,
+      feeRaw: 5_000_000n,
       netRaw: 100_000_000n,
       currency: 'CNY',
       method: 'wechat_pay',
@@ -91,6 +109,7 @@ describe('Stripe gateway', () => {
     const body = String(captured?.init?.body ?? '');
     expect(body).toContain('line_items%5B0%5D%5Bprice_data%5D%5Bcurrency%5D=cny');
     expect(body).toContain('line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=10000');
+    expect(body).toContain('line_items%5B1%5D%5Bprice_data%5D%5Bunit_amount%5D=500');
     expect(body).toContain('payment_method_types%5B0%5D=wechat_pay');
     expect(body).toContain('payment_method_options%5Bwechat_pay%5D%5Bclient%5D=web');
     expect(body).toContain('%5Bname%5D=Buy+BIG+%2810000+BIG%29');

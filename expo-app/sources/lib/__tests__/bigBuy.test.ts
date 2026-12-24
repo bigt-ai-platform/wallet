@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   bigBuyAmountError,
+  bigBuyChargeRaw,
+  bigBuyFeeRaw,
   canReopenBigBuyCheckout,
   isPendingBigBuy,
   normalizeBigBuyConfig,
@@ -22,6 +24,8 @@ const CONFIG_RAW = {
   priceRawPerBig: '10000',
   minAmountRaw: '1000000',
   maxAmountRaw: '10000000000',
+  feeBps: 500,
+  feeFixedRaw: '2000000',
 };
 
 const ORDER_RAW = {
@@ -35,6 +39,8 @@ const ORDER_RAW = {
   method: 'wechat_pay',
   currency: 'CNY',
   amountRaw: '100000000',
+  feeRaw: '7370000',
+  chargeRaw: '107370000',
   bigAmountRaw: '10000000000',
   priceRawPerBig: '10000',
   status: 'requires_action',
@@ -53,7 +59,15 @@ describe('direct BIG purchase helpers', () => {
       priceRawPerBig: 10_000n,
       minRaw: 1_000_000n,
       maxRaw: 10_000_000_000n,
+      feeBps: 500,
+      feeFixedRaw: 2_000_000n,
     });
+    // An older issuer without fee fields is treated as no surcharge.
+    const { feeBps: _bps, feeFixedRaw: _fixed, ...noFee } = CONFIG_RAW;
+    expect(normalizeBigBuyConfig(noFee)).toMatchObject({ feeBps: 0, feeFixedRaw: 0n });
+    expect(normalizeBigBuyConfig({ ...CONFIG_RAW, feeBps: 10_000 })).toBeNull();
+    expect(normalizeBigBuyConfig({ ...CONFIG_RAW, feeBps: -1 })).toBeNull();
+    expect(normalizeBigBuyConfig({ ...CONFIG_RAW, feeFixedRaw: '1.5' })).toBeNull();
     expect(normalizeBigBuyConfig({ ...CONFIG_RAW, symbol: 'USDT' })).toBeNull();
     expect(normalizeBigBuyConfig({ ...CONFIG_RAW, l1TokenId: 'usdt' })).toBeNull();
     expect(normalizeBigBuyConfig({ ...CONFIG_RAW, method: 'card' })).toBeNull();
@@ -72,9 +86,19 @@ describe('direct BIG purchase helpers', () => {
       orderId: 'bigbuy_1',
       status: 'requires_action',
       amountRaw: 100_000_000n,
+      feeRaw: 7_370_000n,
+      chargeRaw: 107_370_000n,
       bigAmountRaw: 10_000_000_000n,
       checkoutUrl: 'https://checkout.stripe.test/cs_1',
     });
+    // Legacy order without fee fields falls back to charging the price only.
+    const { feeRaw: _fee, chargeRaw: _charge, ...legacyOrder } = ORDER_RAW;
+    expect(normalizeBigBuyOrder(legacyOrder)).toMatchObject({
+      feeRaw: 0n,
+      chargeRaw: 100_000_000n,
+    });
+    expect(normalizeBigBuyOrder({ ...ORDER_RAW, feeRaw: 'x' })).toBeNull();
+    expect(normalizeBigBuyOrder({ ...ORDER_RAW, chargeRaw: '-1' })).toBeNull();
     expect(normalizeBigBuyOrder({ ...ORDER_RAW, status: 'unknown' })).toBeNull();
     expect(normalizeBigBuyOrder({ ...ORDER_RAW, checkoutUrl: 'javascript:alert(1)' })).toBeNull();
     expect(normalizeBigBuyOrder({ ...ORDER_RAW, currency: 'USD' })).toBeNull();
@@ -93,6 +117,18 @@ describe('direct BIG purchase helpers', () => {
     expect(quoteBigBuyBigRaw(100_000_000n, 10_000n)).toBe(10_000_000_000n);
     expect(quoteBigBuyBigRaw(0n, 10_000n)).toBeNull();
     expect(quoteBigBuyBigRaw(100n, 0n)).toBeNull();
+  });
+
+  it('grosses the Stripe fee up on top of the CNY price', () => {
+    const config = normalizeBigBuyConfig(CONFIG_RAW)!;
+    // (100 + 2) / 0.95 = 107.3684 CNY -> 107.37
+    expect(bigBuyChargeRaw(100_000_000n, config)).toBe(107_370_000n);
+    expect(bigBuyFeeRaw(100_000_000n, config)).toBe(7_370_000n);
+    const noFee = normalizeBigBuyConfig({
+      ...CONFIG_RAW, feeBps: 0, feeFixedRaw: '0',
+    })!;
+    expect(bigBuyChargeRaw(100_000_000n, noFee)).toBe(100_000_000n);
+    expect(bigBuyFeeRaw(100_000_000n, noFee)).toBe(0n);
   });
 
   it('validates limits and tells pending from terminal or reopenable states', () => {
